@@ -2,7 +2,7 @@
 
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-最新原生正式版 **1.10.5** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.10.5)
+最新原生正式版 **1.12.0** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.12.0)
 
 本 `main` 分支保留 1.0.0 源码与下方历史说明；下载最新源码请使用上方开发分支。
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
@@ -91,7 +91,7 @@
 
 ## 安装
 
-当前本地安装版为 `0.2.25-native.20261107-local.2`。插件管理器安装、宿主重启、跨会话召回、项目隔离、遗忘以及 5 万条缓存重开的结果见 [验收记录 §73](docs/verification.md#73-大库启动原句补查与真实宿主验收2026-11-07)。实际打包使用 `python3 scripts/pack-plugin.py`。Obsidian 自动同步的验收见 §69，历史提炼任务恢复见 §70。
+2026-11-07 的本地安装实测使用 `0.2.25-native.20261107-local.2`。插件管理器安装、宿主重启、跨会话召回、项目隔离、遗忘以及 5 万条缓存重开的结果见 [验收记录 §73](docs/verification.md#73-大库启动原句补查与真实宿主验收2026-11-07)。实际打包使用 `python3 scripts/pack-plugin.py`。Obsidian 自动同步的验收见 §69，历史提炼任务恢复见 §70。
 
 ## 开发
 
