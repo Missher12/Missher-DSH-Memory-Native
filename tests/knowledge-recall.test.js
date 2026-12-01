@@ -433,3 +433,13 @@ test('a cached eligible period cannot grant dated recall for undated Markdown', 
   assert.deepEqual(warm.search('PostgreSQL', { projectKey: PROJECT, now, asOf: Date.UTC(2025, 2, 2) }), [])
   assert.equal(warm.search('PostgreSQL', { projectKey: PROJECT, now }).length, 1)
 })
+
+test('semantic candidates use the conversation clock’s millisecond precision for newly saved notes', t => {
+  const { file, index } = setup(t)
+  const fractional = (Date.UTC(2026, 0, 1) + 0.5) / 1000
+  utimesSync(file, fractional, fractional)
+  const observedAt = Math.floor(statSync(file).mtimeMs)
+  index.refresh()
+  assert.equal(index.candidates(PROJECT, { now: observedAt }).length, 1)
+  assert.equal(index.candidates(PROJECT, { now: observedAt - 1 }).length, 0)
+})

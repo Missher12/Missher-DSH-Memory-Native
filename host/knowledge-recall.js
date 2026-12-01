@@ -435,7 +435,8 @@ export class KnowledgeRecallIndex {
     const files = this.#visibleFiles(projectKey, visible, period => times.some(at => matchesKnowledgePeriod(period, now, at)),
       eligible !== null || times.some(Number.isFinite))
       .map(file => this.#files.get(file).header)
-      .filter(note => note.mtimeMs <= now)
+      // Filesystem timestamps can include sub-millisecond precision.
+      .filter(note => Math.floor(note.mtimeMs) <= now)
       .sort((left, right) => right.mtimeMs - left.mtimeMs || left.file.localeCompare(right.file))
     for (const note of files) {
       const value = this.#hydrate(cache, note.file, visible)
