@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="3360" height="2952" viewBox="0 0 1680 1476" role="img" aria-labelledby="diagram-title diagram-desc">
 <title id="diagram-title">DSH Memory 记忆架构</title>
-<desc id="diagram-desc">DeepSeek Harness 本机 正式版 1.13.2 的架构。L1 原文、L2 结构化记忆、L3 主题与知识、L4 偏好与项目档案。按项目和全局范围查找证据，在模型回答前注入。同时展示 Obsidian 同步、遗忘、空闲整理、备份和当前记录数量。</desc>
+<desc id="diagram-desc">DeepSeek Harness 正式版 1.13.3 的记忆架构。L1 原文、L2 结构化记忆、L3 主题与知识、L4 偏好与项目档案。图中展示按轮禁存、项目范围检索、最新进度接续、来源撤权、Obsidian 同步和恢复。</desc>
 <rect x="0" y="0" width="1680" height="1476" rx="0" fill="#f8f6ef"/>
 <text x="64" y="104" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="57" font-weight="700" fill="#24221d" text-anchor="start">DSH Memory 记忆架构</text>
-<text x="66" y="147" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="24" font-weight="450" fill="#514e46" text-anchor="start">原话追溯、空闲预建与同项目接续</text>
-<text x="1616" y="98" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="end">正式版 1.13.2</text>
+<text x="66" y="147" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="24" font-weight="450" fill="#514e46" text-anchor="start">本轮禁存、来源撤权与最新进度接续</text>
+<text x="1616" y="98" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="end">正式版 1.13.3</text>
 <text x="1616" y="130" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="450" fill="#656155" text-anchor="end">DeepSeek Harness · 长期记忆</text>
 <line x1="64" y1="180" x2="1616" y2="180" stroke="#d7d1c4" stroke-width="1.5"/>
 <rect x="64" y="218" width="252" height="251" rx="15" fill="none" stroke="#bdb5a7" stroke-width="1.5" stroke-dasharray="7 6"/>
@@ -24,8 +24,8 @@
 <rect x="394" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
 <text x="414" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">01</text>
 <text x="445" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">保存前检查</text>
-<text x="396" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">检查项目与保存权限</text>
-<text x="396" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">排除禁存和敏感输入</text>
+<text x="396" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">检查项目和敏感内容</text>
+<text x="396" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">「本轮不保存」跳过入库</text>
 <rect x="685" y="253" width="291" height="142" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
 <rect x="703" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
 <text x="723" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">02</text>
@@ -160,7 +160,7 @@
 <polygon points="1305,1087 1295.0,1092.2 1295.0,1081.8" fill="#556447"/>
 <rect x="86" y="1143" width="1142" height="39" rx="9" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
 <text x="104" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="650" fill="#556447" text-anchor="start">同项目首轮接续</text>
-<text x="271" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">说「接着做」后选同一条用户进度，带上停点、下一步和待确认事项。</text>
+<text x="271" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">说「接着做」后选最新可核实的进度原话，下一步和待确认事项取自同一条。</text>
 <text x="1210" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="650" fill="#556447" text-anchor="end">最多 96 Token</text>
 <rect x="64" y="1245" width="1552" height="193" rx="15" fill="none" stroke="#a3ad91" stroke-width="1.5" stroke-dasharray="7 6"/>
 <rect x="79" y="1229" width="239" height="30" rx="0" fill="#f8f6ef"/>
@@ -172,9 +172,9 @@
 <rect x="596" y="1282" width="488" height="129" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
 <text x="616" y="1319" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">遗忘</text>
 <text x="616" y="1348" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">撤销相关来源和召回报告</text>
-<text x="616" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">已忘记的内容在同步和恢复时继续被挡住</text>
+<text x="616" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">按原话身份拦截旧导入和旧备份</text>
 <rect x="1106" y="1282" width="488" height="129" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
 <text x="1126" y="1319" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">备份与恢复</text>
 <text x="1126" y="1348" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">本机备份原文、记忆和设置</text>
-<text x="1126" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">校验后恢复，并可重建检索索引</text>
+<text x="1126" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">沿用撤权记录，恢复后可重建索引</text>
 </svg>
