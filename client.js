@@ -443,6 +443,7 @@ window.__ModuleLoader__.load({
         'idle.unknown': "Session state unavailable",
         'idle.disabled': "Off",
         'idle.organizing': "Organizing project quotes",
+        'idle.indexing-originals': 'Preparing original text index',
         'idle.maintaining': "Maintaining local files",
         'idle.deferred': "Waiting for a longer idle period",
         'idle.done': "Up to date",
@@ -481,6 +482,8 @@ window.__ModuleLoader__.load({
         'recall.answer.no-evidence': 'No matching memory found',
         'recall.answer.not-injected': 'Matching evidence was not injected',
         'recall.answer.aborted': 'Turn cancelled; not assessed',
+        'recall.recordOnly': 'Stored record only',
+        'recall.original': 'Original quote',
         'recall.memorySource': '{kind} · {scope}',
         'recall.localDeepUsage': 'Local deep search · {count} gaps · {tokens} / {limit} tokens',
         'recall.coverage': '{covered}/{total} supported',
@@ -895,6 +898,7 @@ window.__ModuleLoader__.load({
         'idle.unknown': "暂时无法读取会话状态",
         'idle.disabled': "已关闭",
         'idle.organizing': "正在整理项目原句",
+        'idle.indexing-originals': '正在预建原文索引',
         'idle.maintaining': "正在维护本地文件",
         'idle.deferred': "等待更长空闲时段",
         'idle.done': "已整理",
@@ -933,6 +937,8 @@ window.__ModuleLoader__.load({
         'recall.answer.no-evidence': '未找到匹配记忆',
         'recall.answer.not-injected': '匹配依据未注入',
         'recall.answer.aborted': '本轮已取消，未评估',
+        'recall.recordOnly': '仅有条目正文',
+        'recall.original': '来源原话',
         'recall.memorySource': '{kind} · {scope}',
         'recall.localDeepUsage': '本地深查 · {count} 项缺口 · {tokens} / {limit} Token',
         'recall.coverage': '{covered}/{total} 项有证据',
@@ -2161,11 +2167,15 @@ window.__ModuleLoader__.load({
         const source = evidence.noteTitle ?? t('recall.memorySource', {
           kind: evidence.kind ?? 'memory', scope: evidence.scope === 'global' ? t('library.scope.global') : (evidence.projectKey ?? t('library.scope.project')),
         })
+        const original = evidence.provenance === 'original' ? refs.find(ref => ref.excerpt && ref.sourceId && ref.from != null) : null
+        const provenance = evidence.provenance === 'record' ? t('recall.recordOnly') : null
         return h('div', { key: evidence.id },
           showInjected && evidence.text ? h('blockquote', null, evidence.text) : null,
-          h('p', { className: 'dsh-memory-muted' }, [evidence.verified === false ? t('recall.answer.unverified') : null, source].filter(Boolean).join(' · ')),
-          showInjected ? null : evidence.selectedQuote ? h('blockquote', null, evidence.selectedQuote)
-            : refs.map((ref, index) => ref.excerpt ? h('blockquote', { key: index }, ref.excerpt) : null),
+          h('p', { className: 'dsh-memory-muted' }, [evidence.verified === false ? t('recall.answer.unverified') : null, source, provenance].filter(Boolean).join(' · ')),
+          showInjected ? original && !evidence.text?.includes(original.excerpt)
+            ? h('details', null, h('summary', null, t('recall.original')), h('blockquote', null, original.excerpt)) : null
+            : evidence.selectedQuote ? h('blockquote', null, evidence.selectedQuote)
+              : provenance ? null : refs.map((ref, index) => ref.excerpt ? h('blockquote', { key: index }, ref.excerpt) : null),
           evidence.kind === 'source' ? h('div', { className: 'dsh-memory-danger-actions' }, h('button', {
             type: 'button', className: 'dsh-memory-button', 'data-danger': 'true', disabled: busy,
             onClick: () => forget(evidence),
@@ -2244,7 +2254,8 @@ window.__ModuleLoader__.load({
             : Number.isFinite(item.validTo) && item.validTo <= Date.now() ? 'brief.expired'
               : Number.isFinite(item.validFrom) && item.validFrom > Date.now() ? 'brief.pending' : 'status.active'
           const sources = (item.sourceRefs ?? []).map((ref, index) => h('div', { key: index },
-            ref.excerpt ? h('blockquote', null, ref.excerpt) : h('p', null, t('brief.noQuote')),
+            item.provenance === 'original' && ref.from != null && ref.excerpt
+              ? h('blockquote', null, ref.excerpt) : h('p', null, t('recall.recordOnly')),
             h('p', { className: 'dsh-memory-muted' }, [ref.role === 'user' ? t('brief.user') : ref.role, ref.sessionId].filter(Boolean).join(' · '))))
           return h('li', { key: relatedTo ? JSON.stringify([item.id, item.content]) : item.id, className: 'dsh-memory-history-item' },
             item.relatedTopic ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(item.id) } }, t('brief.related', { topic: item.relatedTopic })) : null,
@@ -2256,7 +2267,7 @@ window.__ModuleLoader__.load({
                   Number.isFinite(item.validFrom) ? h('span', null, t('brief.since', { time: formatTime(item.validFrom, locale) })) : null,
                   Number.isFinite(item.validTo) ? h('span', null, t('brief.until', { time: formatTime(item.validTo, locale) })) : null),
                 h('span', { className: 'dsh-memory-brief-toggle' }, t('brief.sources'), sources.length ? ' · ' + sources.length : '')),
-              sources.length ? sources : h('p', { className: 'dsh-memory-muted' }, t('brief.noQuote'))))
+              sources.length ? sources : h('p', { className: 'dsh-memory-muted' }, t('recall.recordOnly'))))
         })
         return h('section', { key: section.id, className: 'dsh-memory-brief-section' },
           h('h3', { className: 'dsh-memory-section-title' }, t('brief.' + section.id)),

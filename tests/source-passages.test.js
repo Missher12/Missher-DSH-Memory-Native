@@ -236,3 +236,70 @@ test('the batch reader does not publish an original revoked while fetching its g
   assert.deepEqual(await pull(), [allowed.id])
   assert.deepEqual(await pull(), [allowed.id])
 })
+
+test('idle prebuilding yields to new work, resumes, and continues to respect revocation', async t => {
+  const { root, projectKey, save } = fixture(t)
+  const sources = Array.from({ length: 70 }, (_, n) => save('Archive rack ' + n + ' passed the cobalt checksum.'))
+  for (const source of sources) assert.ok(grantSourceRecall(root, source, projectKey))
+  const index = new SourcePassageIndex(root)
+  let checks = 0
+  assert.equal(await index.prewarmRecent(() => ++checks < 6, projectKey), false)
+  assert.ok(checks >= 6, 'the gate is checked during preparation')
+  assert.equal(await index.prewarmRecent(() => true, projectKey), true)
+  assert.equal(await index.prewarmRecent(() => true, projectKey), null, 'a ready project needs no rebuild')
+  const last = sources.at(-1)
+  assert.ok(index.search(last.text, { projectKey, limit: 3 }).some(hit => hit.record.content === last.text))
+  blockSourceRecall(root, { sourceRefs: [{ sourceId: last.id }] })
+  assert.ok(index.search(last.text, { projectKey, limit: 3 }).every(hit => hit.record.content !== last.text))
+})
+
+test('foreground recall can use a prewarmed index before its derived cache finishes writing', async t => {
+  const { default: files } = await import('node:fs/promises')
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { setTimeout: delay } = await import('node:timers/promises')
+  const { root, projectKey } = fixture(t)
+  const grants = join(root, 'capture', 'recall-grants', projectKey)
+  const originals = join(root, 'capture', 'sources')
+  for (const dir of [grants, originals]) mkdirSync(dir, { recursive: true })
+  const needle = 'Citrine archives store the checksum in the signed manifest.'
+  for (let n = 0; n < 4096; n++) {
+    const id = 'src_' + n.toString(16).padStart(24, '0')
+    const text = n === 0 ? needle : 'Ordinary shift archive ' + n + ' reached the backup store.'
+    const textHash = createHash('sha256').update(text).digest('hex')
+    writeFileSync(join(originals, id + '.json'), JSON.stringify({
+      id, text, projectKey, sessionId: 'archive-source', messageId: 'message-' + n, role: 'user', sourceKind: 'user', at: 1,
+    }))
+    writeFileSync(join(grants, id + '.json'), JSON.stringify({ version: 1, sourceId: id, projectKey, textHash }))
+  }
+  const started = Promise.withResolvers(), release = Promise.withResolvers()
+  const write = files.writeFile
+  const mock = t.mock.method(files, 'writeFile', async (path, ...args) => {
+    if (typeof path === 'string' && path.includes('.derived-source-passages') && path.endsWith('.tmp')) {
+      started.resolve()
+      await release.promise
+    }
+    return write(path, ...args)
+  })
+  syncBuiltinESMExports()
+  const index = new SourcePassageIndex(root)
+  let idle = true
+  const warming = index.prewarmRecent(() => idle, projectKey)
+  try {
+    await Promise.race([started.promise, warming.then(() => assert.fail('the derived cache was not written'))])
+    const ready = await Promise.race([index.prepare(projectKey), delay(300, false, { ref: false })])
+    assert.equal(ready, true, 'the in-memory index must be usable while a disk write is pending')
+    assert.ok(index.search(needle, { projectKey }).some(hit => hit.record.content === needle))
+    idle = false
+  } finally {
+    release.resolve()
+    await warming
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+  const cachePath = join(root, '.derived-source-passages')
+  assert.deepEqual((await files.readdir(cachePath)).filter(name => name.endsWith('.bin') || name.endsWith('.tmp')), [])
+  assert.equal(await index.prewarmRecent(() => true, projectKey), true)
+  const reopened = new SourcePassageIndex(root)
+  assert.ok(await reopened.prepare(projectKey))
+  assert.equal(reopened.hasProjection(projectKey), true)
+})

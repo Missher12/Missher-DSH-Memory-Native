@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { on } from 'node:events'
 import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
@@ -155,7 +155,8 @@ export class SourcePassageIndex {
   }
   #emptyProject() {
     return { index: new MemoryIndex(), records: new Map(), sources: new Map(), sessions: new Map(),
-      stamp: null, intent: null, pending: null, invalidated: new Set(), projection: null, listsReady: true }
+      stamp: null, intent: null, pending: null, demand: 0, needsCache: true,
+      invalidated: new Set(), projection: null, listsReady: true }
   }
   #newProject(projectKey) {
     const cached = this.#emptyProject()
@@ -179,6 +180,7 @@ export class SourcePassageIndex {
   }
 
   #attachCache(cached, projection, state) {
+    cached.needsCache = false
     cached.projection = projection
     cached.index = projection.index
     cached.listsReady = false
@@ -205,14 +207,18 @@ export class SourcePassageIndex {
     cached.listsReady = true
   }
 
-  async #persistCache(projectKey, cached, authority) {
+  async #persistCache(projectKey, cached, authority, shouldContinue) {
     if (cached.sources.size < 4096 || !authority) return
     await yieldToHost()
-    if (this.#projects.get(projectKey) !== cached || sourceCacheAuthority(this.#root, projectKey) !== authority) return
+    if (shouldContinue?.() === false || this.#projects.get(projectKey) !== cached ||
+        sourceCacheAuthority(this.#root, projectKey) !== authority) return
     const snapshot = cached.index.snapshot()
     const immutable = { ...snapshot, slots: snapshot.slots.slice(), lengths: snapshot.lengths.slice(),
       termNames: snapshot.termNames.slice(), df: snapshot.df.slice(), slotById: new Map(snapshot.slotById) }
-    await writeSourceCache(this.#root, projectKey, authority, immutable, cached.sources.size, cached.projection?.key)
+    const written = await writeSourceCache(this.#root, projectKey, authority, immutable, cached.sources.size,
+      cached.projection?.key, shouldContinue)
+    // A paused write can be attempted again during the next idle window.
+    if (written || shouldContinue?.() !== false) cached.needsCache = false
   }
 
   #currentGrants(grants, originals) {
@@ -299,10 +305,10 @@ export class SourcePassageIndex {
     }
   }
 
-  async *#readMissing(cached, projectKey, ids, installed = cached) {
+  async *#readMissing(cached, projectKey, ids, installed, cooperative) {
     const cores = availableParallelism()
     if (!this.#workers.size && ids.length >= 4096 && cores > 2) {
-      const width = cores >= 8 && ids.length >= 32768 ? 4 : 2
+      const width = cooperative ? 1 : cores >= 8 && ids.length >= 32768 ? 4 : 2
       try {
         yield* this.#readInWorkers(projectKey, ids, width)
         return
@@ -349,9 +355,10 @@ export class SourcePassageIndex {
     return cached
   }
 
-  async #build(projectKey, cached, installed = cached) {
+  async #build(projectKey, cached, installed = cached, shouldContinue) {
     const materializing = installed !== cached
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (shouldContinue?.() === false) return false
       const state = this.#state(projectKey)
       if (!state || this.#projects.get(projectKey) !== installed) return false
       if (this.#current(cached, state, projectKey)) return true
@@ -362,7 +369,7 @@ export class SourcePassageIndex {
       if (cached.projection && !sameSourceCacheDirectories(cached.projection.authority, authority)) return false
       if (authority && fresh && !materializing) {
         const projection = await readSourceCacheAsync(this.#root, projectKey, authority)
-        if (this.#projects.get(projectKey) !== installed) return false
+        if (this.#projects.get(projectKey) !== installed || shouldContinue?.() === false) return false
         if (projection) {
           this.#attachCache(cached, projection, state)
           if (projection.authority === authority) return true
@@ -373,15 +380,16 @@ export class SourcePassageIndex {
       try {
         const [files, originals] = await Promise.all([
           state.stamp === 'absent' ? [] : readdir(directory(this.#root, projectKey)),
-          cached.projection || materializing ? readdir(originalDirectory(this.#root)) : null,
+          cached.projection || materializing || shouldContinue ? readdir(originalDirectory(this.#root)) : null,
         ])
-        if (this.#projects.get(projectKey) !== installed) return false
+        if (this.#projects.get(projectKey) !== installed || shouldContinue?.() === false) return false
         const newIds = this.#unseenGrants(cached, this.#currentGrants(files, originals))
-        for await (const source of this.#readMissing(cached, projectKey, newIds, installed)) {
+        for await (const source of this.#readMissing(cached, projectKey, newIds, installed, shouldContinue !== undefined)) {
           if (this.#projects.get(projectKey) !== installed) return false
           this.#addSource(cached, source)
           if (++checked < 64 && performance.now() < deadline) continue
           await yieldToHost()
+          if (shouldContinue?.() === false) return false
           checked = 0
           deadline = performance.now() + 12
         }
@@ -390,14 +398,17 @@ export class SourcePassageIndex {
         continue
       }
       const after = this.#state(projectKey)
-      if (this.#projects.get(projectKey) !== installed) return false
+      if (this.#projects.get(projectKey) !== installed || shouldContinue?.() === false) return false
       if (after?.stamp === state.stamp && after.intent === state.intent &&
-          (!cached.projection && !materializing || sourceCacheAuthority(this.#root, projectKey) === authority)) {
+          (!cached.projection && !materializing && !shouldContinue || sourceCacheAuthority(this.#root, projectKey) === authority)) {
         cached.stamp = state.stamp
         cached.intent = state.intent
         if (cached.projection) cached.projection.authority = authority
         if (materializing) this.#projects.set(projectKey, cached)
-        else if (fresh || cached.projection) void this.#persistCache(projectKey, cached, authority).catch(() => {})
+        else if (cached.needsCache || cached.projection) {
+          cached.needsCache = true
+          if (!shouldContinue) void this.#persistCache(projectKey, cached, authority).catch(() => {})
+        }
         return true
       }
     }
@@ -405,18 +416,63 @@ export class SourcePassageIndex {
   }
 
   /** Prepare original passages without monopolizing the native host's event loop. */
-  async prepare(projectKey, signal) {
-    if (!isValidProjectKey(projectKey) || signal?.aborted) return false
+  async prepare(projectKey, signal, shouldContinue) {
+    if (!isValidProjectKey(projectKey) || signal?.aborted || shouldContinue?.() === false) return false
     let cached = this.#projects.get(projectKey)
     if (!cached || cached.projection &&
         !sameSourceCacheDirectories(cached.projection.authority, sourceCacheAuthority(this.#root, projectKey))) {
       cached = this.#newProject(projectKey)
     }
-    cached.pending ??= this.#build(projectKey, cached).finally(() => {
-      cached.pending = null
-      cached.invalidated.clear()
-    })
-    return waitForPreparation(cached.pending, signal)
+    const foreground = shouldContinue === undefined
+    if (foreground) cached.demand++
+    try {
+      const pending = cached.pending
+      const start = gate => this.#build(projectKey, cached, cached, gate).finally(() => {
+        cached.pending = null
+        cached.invalidated.clear()
+      })
+      cached.pending ??= start(foreground ? undefined : () => cached.demand > 0 || shouldContinue())
+      const result = await waitForPreparation(cached.pending, signal)
+      // Demand may arrive just as a cooperative builder reports a pause.
+      if (!result && foreground && pending && !signal?.aborted && this.#projects.get(projectKey) === cached) {
+        cached.pending ??= start()
+        return await waitForPreparation(cached.pending, signal)
+      }
+      return result
+    } finally {
+      if (foreground) cached.demand--
+    }
+  }
+
+  /** Warm at most one recent project per idle tick, keeping the cache within its normal working set. */
+  async prewarmRecent(shouldContinue, preferredProjectKey) {
+    if (!shouldContinue()) return false
+    let entries
+    try { entries = await readdir(join(this.#root, 'capture', 'recall-grants'), { withFileTypes: true }) }
+    catch (error) { if (error?.code === 'ENOENT') return null; throw error }
+    const candidates = []
+    for (const entry of entries) {
+      if (!shouldContinue()) return false
+      if (!entry.isDirectory() || !isValidProjectKey(entry.name)) continue
+      try {
+        const info = await stat(directory(this.#root, entry.name))
+        candidates.push({ key: entry.name, priority: entry.name === preferredProjectKey ? Infinity : info.mtimeMs })
+      } catch (error) { if (error?.code !== 'ENOENT') throw error }
+    }
+    candidates.sort((a, b) => b.priority - a.priority)
+    for (const { key } of candidates.slice(0, 3)) {
+      const state = this.#state(key)
+      const cached = this.#projects.get(key)
+      if (!state) continue
+      const ready = this.#current(cached, state, key)
+      if (ready && (!cached.needsCache || cached.sources.size < 4096)) continue
+      if (!ready && !await this.prepare(key, undefined, shouldContinue)) return false
+      // The foreground only waits for the in-memory preparation above.
+      const prepared = this.#projects.get(key)
+      if (prepared?.needsCache) await this.#persistCache(key, prepared, sourceCacheAuthority(this.#root, key), shouldContinue)
+      return true
+    }
+    return null
   }
 
   hasProjection(projectKey) { return Boolean(this.#projects.get(projectKey)?.projection) }

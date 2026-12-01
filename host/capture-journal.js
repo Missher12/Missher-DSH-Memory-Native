@@ -159,6 +159,18 @@ export function sourceIdOf(input) {
   ].join('\u0000')).slice(0, 24)}`
 }
 
+/** Recover only an exact old message-id identity. Never search other projects or guess a paraphrase. */
+export function legacyMessageSourceId(record, ref, body) {
+  if (ref?.sourceId !== undefined || ref?.role !== 'user' || ref.sourceKind !== 'user' ||
+      !ref.sessionId || !ref.messageId || record?.quoted ||
+      (record?.evidenceRole != null && record.evidenceRole !== 'user')) return null
+  const text = body ?? record?.content
+  if (typeof text !== 'string' || text.length < 4 || text.length > 240) return null
+  const excerpt = ref.excerpt
+  if (excerpt != null && excerpt !== text) return null
+  return sourceIdOf({ ...ref, text })
+}
+
 /**
  * Persist one full source message and verify it can be read back.
  * @returns {{ id: string, sessionId: string, messageId: string | null, role: string, at: number, chars: number, identityKind: string }}

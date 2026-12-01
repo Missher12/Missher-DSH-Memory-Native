@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3360" height="2952" viewBox="0 0 1680 1476" role="img" aria-labelledby="diagram-title diagram-desc">
+<title id="diagram-title">DSH Memory 记忆架构</title>
+<desc id="diagram-desc">DeepSeek Harness 本机 正式版 1.13.1 的架构。L1 原文、L2 结构化记忆、L3 主题与知识、L4 偏好与项目档案。按项目和全局范围查找证据，在模型回答前注入。同时展示 Obsidian 同步、遗忘、空闲整理、备份和当前记录数量。</desc>
+<rect x="0" y="0" width="1680" height="1476" rx="0" fill="#f8f6ef"/>
+<text x="64" y="104" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="57" font-weight="700" fill="#24221d" text-anchor="start">DSH Memory 记忆架构</text>
+<text x="66" y="147" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="24" font-weight="450" fill="#514e46" text-anchor="start">原话追溯、空闲预建与同项目接续</text>
+<text x="1616" y="98" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="end">正式版 1.13.1</text>
+<text x="1616" y="130" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="450" fill="#656155" text-anchor="end">DeepSeek Harness · 长期记忆</text>
+<line x1="64" y1="180" x2="1616" y2="180" stroke="#d7d1c4" stroke-width="1.5"/>
+<rect x="64" y="218" width="252" height="251" rx="15" fill="none" stroke="#bdb5a7" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="79" y="202" width="100" height="30" rx="0" fill="#f8f6ef"/>
+<text x="87" y="225" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#514e46" text-anchor="start">会话输入</text>
+<rect x="355" y="218" width="1261" height="251" rx="15" fill="none" stroke="#c47a61" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="370" y="202" width="128" height="30" rx="0" fill="#f8f6ef"/>
+<text x="378" y="225" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#9d4b33" text-anchor="start">采集与写入</text>
+<rect x="84" y="253" width="212" height="85" rx="11" fill="#f0ede5" stroke="#ded9ce" stroke-width="1.3"/>
+<text x="104" y="285" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#24221d" text-anchor="start">普通对话</text>
+<text x="104" y="312" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="17" font-weight="400" fill="#514e46" text-anchor="start">按轮采集可保存的原文</text>
+<rect x="84" y="352" width="212" height="94" rx="11" fill="#f0ede5" stroke="#ded9ce" stroke-width="1.3"/>
+<text x="104" y="384" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#24221d" text-anchor="start">说「记住」</text>
+<text x="104" y="411" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="17" font-weight="400" fill="#514e46" text-anchor="start">立即保存指定内容</text>
+<text x="104" y="433" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="17" font-weight="400" fill="#514e46" text-anchor="start">只发这句时取上一条</text>
+<rect x="376" y="253" width="291" height="142" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="394" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="414" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">01</text>
+<text x="445" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">保存前检查</text>
+<text x="396" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">检查项目与保存权限</text>
+<text x="396" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">排除禁存和敏感输入</text>
+<rect x="685" y="253" width="291" height="142" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="703" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="723" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">02</text>
+<text x="754" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">保留完整原文</text>
+<text x="705" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">绑定会话、项目和来源</text>
+<text x="705" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">长消息可压缩保存</text>
+<rect x="994" y="253" width="291" height="142" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="1012" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="1032" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">03</text>
+<text x="1063" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">后台分段提炼</text>
+<text x="1014" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">对话轮结束后排队</text>
+<text x="1014" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">使用宿主配置的模型路由</text>
+<rect x="1303" y="253" width="291" height="142" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="1321" y="270" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="1341" y="290" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">04</text>
+<text x="1372" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">写入长期记忆</text>
+<text x="1323" y="330" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">保留可回看的原句</text>
+<text x="1323" y="358" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">分为生效和候选等状态</text>
+<line x1="296" y1="399" x2="335" y2="399" stroke="#656155" stroke-width="2.2"/>
+<line x1="335" y1="296" x2="335" y2="399" stroke="#656155" stroke-width="2.2"/>
+<polyline points="296,296 335,296 335,324 366.0,324.0" fill="none" stroke="#656155" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="376,324 366.0,329.2 366.0,318.8" fill="#656155"/>
+<text x="946" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="650" fill="#3e5d6c" text-anchor="end">L1</text>
+<text x="1564" y="292" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="650" fill="#3e5d6c" text-anchor="end">L2</text>
+<polyline points="667,324 675.0,324.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="685,324 675.0,329.2 675.0,318.8" fill="#9d4b33"/>
+<polyline points="976,324 984.0,324.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="994,324 984.0,329.2 984.0,318.8" fill="#9d4b33"/>
+<polyline points="1285,324 1293.0,324.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="1303,324 1293.0,329.2 1293.0,318.8" fill="#9d4b33"/>
+<text x="377" y="438" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#656155" text-anchor="start">说「记住」后，后续会话可先查到获准保存的原文。提炼任务单独记录进度。</text>
+<rect x="64" y="514" width="1187" height="355" rx="15" fill="none" stroke="#afc1c9" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="79" y="498" width="212" height="30" rx="0" fill="#f8f6ef"/>
+<text x="87" y="521" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#3e5d6c" text-anchor="start">本机记忆 · L1–L4</text>
+<rect x="1283" y="514" width="333" height="687" rx="15" fill="none" stroke="#a3ad91" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="1298" y="498" width="196" height="30" rx="0" fill="#f8f6ef"/>
+<text x="1306" y="521" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#556447" text-anchor="start">查看、同步与作答</text>
+<polyline points="819,469 819.0,504.0" fill="none" stroke="#3e5d6c" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="819,514 813.8,504.0 824.2,504.0" fill="#3e5d6c"/>
+<text x="834" y="497" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="600" fill="#3e5d6c" text-anchor="start">写入</text>
+<rect x="86" y="551" width="270" height="131" rx="11" fill="#edf3f5" stroke="#afc1c9" stroke-width="1.3"/>
+<rect x="103" y="570" width="38" height="28" rx="7" fill="#dbe7ed"/>
+<text x="122" y="589" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#3e5d6c" text-anchor="middle">L1</text>
+<text x="152" y="591" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#3e5d6c" text-anchor="start">会话原文</text>
+<text x="105" y="625" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="500" fill="#514e46" text-anchor="start">capture/sources</text>
+<text x="105" y="653" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">完整消息、来源与授权</text>
+<rect x="378" y="551" width="278" height="131" rx="11" fill="#edf3f5" stroke="#afc1c9" stroke-width="1.3"/>
+<rect x="395" y="570" width="38" height="28" rx="7" fill="#dbe7ed"/>
+<text x="414" y="589" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#3e5d6c" text-anchor="middle">L2</text>
+<text x="444" y="591" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#3e5d6c" text-anchor="start">结构化记忆</text>
+<text x="397" y="625" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="500" fill="#514e46" text-anchor="start">全局 / 项目 · JSONL</text>
+<text x="397" y="653" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">偏好、事实、决定、经历</text>
+<rect x="678" y="551" width="260" height="131" rx="11" fill="#edf3f5" stroke="#afc1c9" stroke-width="1.3"/>
+<rect x="695" y="570" width="38" height="28" rx="7" fill="#dbe7ed"/>
+<text x="714" y="589" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#3e5d6c" text-anchor="middle">L3</text>
+<text x="744" y="591" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#3e5d6c" text-anchor="start">主题与知识</text>
+<text x="697" y="625" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="500" fill="#514e46" text-anchor="start">按主题归组原句</text>
+<text x="697" y="653" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">知识笔记保存为 Markdown</text>
+<rect x="960" y="551" width="268" height="131" rx="11" fill="#f4f6f5" stroke="#afc1c9" stroke-width="1.3" stroke-dasharray="5 4"/>
+<rect x="977" y="570" width="38" height="28" rx="7" fill="#dbe7ed"/>
+<text x="996" y="589" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#3e5d6c" text-anchor="middle">L4</text>
+<text x="1026" y="591" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="23" font-weight="650" fill="#3e5d6c" text-anchor="start">偏好与项目档案</text>
+<text x="979" y="625" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="500" fill="#514e46" text-anchor="start">偏好汇总、项目现况与历史</text>
+<text x="979" y="653" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">基于已有记录即时生成</text>
+<rect x="86" y="703" width="1142" height="48" rx="9" fill="#e8f0f3" stroke="#afc1c9" stroke-width="1.3"/>
+<text x="105" y="734" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="20" font-weight="650" fill="#3e5d6c" text-anchor="start">原话追溯</text>
+<text x="214" y="733" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">旧条目核对同一条获准原话。能核对的附上出处，其余显示「仅有条目正文」。</text>
+<rect x="86" y="763" width="1142" height="48" rx="9" fill="#f2f5f5" stroke="#afc1c9" stroke-width="1.3" stroke-dasharray="5 4"/>
+<text x="105" y="794" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="20" font-weight="650" fill="#3e5d6c" text-anchor="start">检索索引</text>
+<text x="214" y="793" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">关键词、语义与原文分段，可重建。空闲时预建原文索引，取证与落盘分别运行。</text>
+<text x="86" y="849" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#656155" text-anchor="start">按 DSH 配置隔离。同名项目按完整目录路径区分。</text>
+<rect x="1305" y="551" width="289" height="119" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="1325" y="588" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">DSH 界面</text>
+<text x="1325" y="617" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">活动 / 记忆 / 项目档案 / 设置</text>
+<rect x="1305" y="697" width="289" height="119" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="1325" y="734" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">Obsidian</text>
+<text x="1325" y="763" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">指定目录双向增量同步</text>
+<text x="1325" y="789" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">有冲突时保留改动</text>
+<polyline points="1251,610 1295.0,610.0" fill="none" stroke="#556447" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="1305,610 1295.0,615.2 1295.0,604.8" fill="#556447"/>
+<polyline points="1278,786 1295.0,786.0" fill="none" stroke="#556447" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="1305,786 1295.0,791.2 1295.0,780.8" fill="#556447"/>
+<polyline points="1278,786 1261.0,786.0" fill="none" stroke="#556447" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="1251,786 1261.0,780.8 1261.0,791.2" fill="#556447"/>
+<rect x="1305" y="843" width="289" height="119" rx="11" fill="#f4f2ea" stroke="#ded9ce" stroke-width="1.3"/>
+<text x="1325" y="880" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#514e46" text-anchor="start">本机网页与 MCP</text>
+<text x="1325" y="909" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">网页共享可按需开启</text>
+<text x="1325" y="935" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">MCP 按需连接</text>
+<rect x="1305" y="1038" width="289" height="122" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="1325" y="1075" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">模型回答与报告</text>
+<text x="1325" y="1104" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">由当前宿主模型回答</text>
+<text x="1325" y="1130" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">报告可核对原句与作答</text>
+<rect x="64" y="914" width="1187" height="287" rx="15" fill="none" stroke="#c47a61" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="79" y="898" width="178" height="30" rx="0" fill="#f8f6ef"/>
+<text x="87" y="921" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#9d4b33" text-anchor="start">召回与证据注入</text>
+<polyline points="819,869 819.0,904.0" fill="none" stroke="#3e5d6c" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="819,914 813.8,904.0 824.2,904.0" fill="#3e5d6c"/>
+<text x="834" y="898" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="600" fill="#3e5d6c" text-anchor="start">读取证据</text>
+<rect x="86" y="954" width="270" height="169" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="104" y="971" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="124" y="991" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">05</text>
+<text x="155" y="993" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">新问题拆项</text>
+<text x="106" y="1031" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">按当前项目与全局范围</text>
+<text x="106" y="1059" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">逐项查找对应的证据</text>
+<rect x="378" y="954" width="278" height="169" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="396" y="971" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="416" y="991" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">06</text>
+<text x="447" y="993" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">检索并核对</text>
+<text x="398" y="1031" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">关键词检索，按需加用语义</text>
+<text x="398" y="1059" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">核对原句及记忆版本</text>
+<rect x="678" y="954" width="260" height="169" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="696" y="971" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="716" y="991" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">07</text>
+<text x="747" y="993" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">只补证据缺项</text>
+<text x="698" y="1031" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">按需深查本机历史原文</text>
+<rect x="960" y="954" width="268" height="169" rx="11" fill="#fffdfa" stroke="#c47a61" stroke-width="1.65"/>
+<rect x="978" y="971" width="40" height="28" rx="14" fill="#f5e5da"/>
+<text x="998" y="991" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="16" font-weight="700" fill="#9d4b33" text-anchor="middle">08</text>
+<text x="1029" y="993" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="start">回答前注入</text>
+<text x="980" y="1031" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="450" fill="#514e46" text-anchor="start">按模型剩余上下文分配</text>
+<polyline points="356,1035 368.0,1035.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="378,1035 368.0,1040.2 368.0,1029.8" fill="#9d4b33"/>
+<polyline points="656,1035 668.0,1035.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="678,1035 668.0,1040.2 668.0,1029.8" fill="#9d4b33"/>
+<polyline points="938,1035 950.0,1035.0" fill="none" stroke="#9d4b33" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="960,1035 950.0,1040.2 950.0,1029.8" fill="#9d4b33"/>
+<line x1="698" y1="1057" x2="916" y2="1057" stroke="#ecdbcd" stroke-width="1"/>
+<text x="698" y="1091" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="600" fill="#9d4b33" text-anchor="start">约 50,000 Token 上限</text>
+<line x1="980" y1="1057" x2="1208" y2="1057" stroke="#ecdbcd" stroke-width="1"/>
+<text x="980" y="1091" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="600" fill="#9d4b33" text-anchor="start">随模型与可用上下文调整</text>
+<polyline points="1228,1087 1295.0,1087.0" fill="none" stroke="#556447" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="1305,1087 1295.0,1092.2 1295.0,1081.8" fill="#556447"/>
+<rect x="86" y="1143" width="1142" height="39" rx="9" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="104" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="650" fill="#556447" text-anchor="start">同项目首轮接续</text>
+<text x="271" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="400" fill="#514e46" text-anchor="start">说「接着做」后选同一条用户进度，带上停点、下一步和待确认事项。</text>
+<text x="1210" y="1169" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="650" fill="#556447" text-anchor="end">最多 96 Token</text>
+<rect x="64" y="1245" width="1552" height="193" rx="15" fill="none" stroke="#a3ad91" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="79" y="1229" width="239" height="30" rx="0" fill="#f8f6ef"/>
+<text x="87" y="1252" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="22" font-weight="600" fill="#556447" text-anchor="start">空闲整理、遗忘与备份</text>
+<rect x="86" y="1282" width="488" height="129" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="106" y="1319" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">空闲整理与预建</text>
+<text x="106" y="1348" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">约 15 分钟后分批整理并预建原文索引</text>
+<text x="106" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">优先近期项目，有新活动时让路</text>
+<rect x="596" y="1282" width="488" height="129" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="616" y="1319" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">遗忘</text>
+<text x="616" y="1348" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">撤销相关来源和召回报告</text>
+<text x="616" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">已忘记的内容在同步和恢复时继续被挡住</text>
+<rect x="1106" y="1282" width="488" height="129" rx="11" fill="#f5f6ed" stroke="#a3ad91" stroke-width="1.3"/>
+<text x="1126" y="1319" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#556447" text-anchor="start">备份与恢复</text>
+<text x="1126" y="1348" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">本机备份原文、记忆和设置</text>
+<text x="1126" y="1374" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="19" font-weight="400" fill="#514e46" text-anchor="start">校验后恢复，并可重建检索索引</text>
+</svg>

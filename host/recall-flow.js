@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { memoryBudgetFor } from './context-budget.js'
 import { projectIdentity } from './paths.js'
-import { selectOpeningBrief } from './project-brief.js'
+import { selectOpeningBrief, selectProjectHandoff } from './project-brief.js'
+import { resolveLegacyOriginal, verifyOriginalRef } from './record-evidence.js'
 import { describeQuantities, quantityEvidence, quantityProofKey, quantityResultCovered, unsupportedQuantityResult } from './quantity-recall.js'
 import { deliveredDiscountFact, describeDiscount, discountEvidenceRows, findDiscountEvidence } from './purchase-recall.js'
 import { recallReportReferences, recallReportSessionKey } from './recall-reports.js'
@@ -29,7 +30,7 @@ import { DEEP_RECALL_TOKEN_LIMIT, isRecallSourceStatement, sourceStatementExcerp
 import { writeGateLog } from './gate-log.js'
 import { deriveProfile, formatProfileLines } from './profile.js'
 import { appendUsage } from './usage-log.js'
-import { looksSensitive } from './records.js'
+import { directQuoteRef, looksSensitive } from './records.js'
 import { contextualRecallQuote, recallSelectionSlotDigest, recoverRecallSelectionRefs } from './recall-selection.js'
 import { estimateTokens, MAX_RECALL_LOOKUPS, recallUnitProperty } from './recall.js'
 import { assessAnswerCoverage } from './answer-coverage.js'
@@ -288,8 +289,9 @@ function isRecallQuestion(query) {
 
 function openingContinuationSubject(query, session, step) {
   if (isRecallQuestion(query) || (step !== undefined && step !== 1)) return null
-  const subject = /^(?:(?:继续|接着)(?:改(?:一下)?|做|处理|调整|优化|完善)?\s*|(?:continue|resume|get back to)\s+(?:(?:working on|with|the)\s+)*)([\p{L}\p{N}][\p{L}\p{N} ._/-]{1,47})[。.!！]?$/iu.exec(query)?.[1]?.trim()
-  if (!subject || typeof session?.snapshotEvents !== 'function' ||
+  const bare = /^(?:继续(?:上次的工作)?|接着做|(?:continue|resume))[。.!！]?$/iu.test(query)
+  const subject = bare ? '' : /^(?:(?:继续|接着)(?:改(?:一下)?|做|处理|调整|优化|完善)?\s*|(?:continue|resume|get back to)\s+(?:(?:working on|with|the)\s+)*)([\p{L}\p{N}][\p{L}\p{N} ._/-]{1,47})[。.!！]?$/iu.exec(query)?.[1]?.trim()
+  if ((!bare && !subject) || typeof session?.snapshotEvents !== 'function' ||
       session.inheritedEventCount > 0 || !Number.isInteger(session.seq) || session.seq > 64) return null
   // The native log survives reopening and compaction. The incoming user message
   // may still be in the claimed batch when the first pre-step runs.
@@ -785,8 +787,12 @@ function appendPassageEvidence(hitsById, hit, plan, verified = hit.record.rememb
   return saved
 }
 
-function recallEvidenceReport(hit, filterSourceRefs, noteAuthority) {
+function recallEvidenceReport(hit, filterSourceRefs, noteAuthority, readOriginal) {
   const record = hit.record
+  let refs = filterSourceRefs(record.sourceRefs ?? [])
+  const memory = record.kind !== 'source' && record.kind !== 'knowledge'
+  const original = memory && readOriginal ? readOriginal(record, refs) : null
+  if (original) refs = filterSourceRefs([original, ...refs.filter(ref => ref !== original)])
   return {
     id: record.id,
     revision: record.revision,
@@ -796,7 +802,8 @@ function recallEvidenceReport(hit, filterSourceRefs, noteAuthority) {
     observedAt: record.observedAt ?? null,
     validFrom: record.validFrom ?? null,
     validTo: record.validTo ?? null,
-    sourceRefs: filterSourceRefs(record.sourceRefs ?? []).slice(0, 3).map(ref => ({
+    ...(memory && readOriginal ? { provenance: refs.includes(original) ? 'original' : 'record' } : {}),
+    sourceRefs: refs.slice(0, 3).map(ref => ({
       sourceId: ref.sourceId, sessionId: ref.sessionId ?? null, messageId: ref.messageId ?? null,
       role: ref.role ?? null, sourceKind: ref.sourceKind ?? null, from: ref.from ?? null,
       to: ref.to ?? null, at: ref.at ?? null, excerpt: ref.excerpt ?? null,
@@ -841,7 +848,8 @@ function occurrenceRecallReport({ timeline, identity, query, turnKey, now, seman
             : timeline.eventLocation ? { detail: 'event-location', eventLocation: timeline.eventLocation }
               : timeline.declaredCount ? { detail: 'declared-count', declaredCount: timeline.declaredCount }
                 : timeline.elapsed !== undefined ? { detail: 'elapsed-interval', elapsed: timeline.elapsed }
-                  : { detail: 'timeline', timeline: { complete: timeline.complete, order: timeline.order } }),
+                  : timeline.handoff ? { detail: 'project-handoff' }
+                    : { detail: 'timeline', timeline: { complete: timeline.complete, order: timeline.order } }),
       hits, injected, notInjected: hits.filter(item => !delivered.has(item.id)),
       answerCoverage: 'pending', answerExcerpt: null,
     }],
@@ -851,7 +859,7 @@ function occurrenceRecallReport({ timeline, identity, query, turnKey, now, seman
     budgetOmitted: timeline.budgetOmitted ? [query] : [], deferred: [],
     providerState: 'not-needed', completionState: 'not-needed',
     provider: null, usage: null, estimatedPromptTokens: null, reason: null, semantic,
-    localDeepRecall: { queries: [query], tokens: timeline.scannedTokens, limit: DEEP_RECALL_TOKEN_LIMIT },
+    localDeepRecall: timeline.handoff ? null : { queries: [query], tokens: timeline.scannedTokens, limit: DEEP_RECALL_TOKEN_LIMIT },
   }
 }
 
@@ -1016,7 +1024,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     activeRecallGeneration = turnGeneration
     const controls = analyzeUserMessageControls(query)
     const followUp = previousQuery !== undefined && isFollowUpQuery(controls.retrievalQuery)
-    const openingSubject = config.inject.openingProjectKey === identity.key && userTexts.length === 1
+    const openingSubject = userTexts.length === 1
       ? openingContinuationSubject(controls.retrievalQuery, session, payload.step) : null
     let originalsPrepared = false
     const prepareOriginals = async ({ requireReady = false } = {}) => {
@@ -1045,9 +1053,10 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     const deliverOriginalReport = timeline => {
       if (payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
       const proofs = new Map(timeline.hits.map(hit => [hit.record.id, {
-        ...recallEvidenceReport(hit, refs => recallReportStore.filterSourceRefs(refs), noteAuthority), verified: true,
+        ...recallEvidenceReport(hit, refs => recallReportStore.filterSourceRefs(refs), noteAuthority,
+          timeline.handoff ? (_record, refs) => refs.find(directQuoteRef) ?? null : undefined), verified: true,
       }]))
-      if ([...proofs.values()].some(proof => proof.kind === 'source' && !proof.sourceRefs.length)) return withoutPrevious
+      if ([...proofs.values()].some(proof => (timeline.handoff || proof.kind === 'source') && !proof.sourceRefs.length)) return withoutPrevious
       const hits = [...proofs.values()]
       const injected = timeline.injected.map(({ row, period, text, selectedQuote }) => ({
         ...proofs.get(row.hit.record.id), text, ...(period ? { eventPeriod: period } : {}),
@@ -1064,6 +1073,20 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         ids: [...new Set(injected.map(item => item.id))], profileIds: [], text: timeline.text,
         estimatedTokens: estimateTokens(timeline.text), itemCount: injected.length,
       }, { beforeQuestion: true, gate: { auto: hits.length, gray: 0 } })
+    }
+    if (openingSubject !== null && !controls.noSaveDirective && !payload.signal?.aborted && !activeTurn?.invalidated) {
+      const base = '<memory-context source="dsh-memory" note="历史项目接续资料。">'
+      const ending = '\n</memory-context>'
+      const limit = Math.min(96, contextBudget) - 4
+      runtime.synchronize(identity.key)
+      const handoff = selectProjectHandoff(store, index, {
+        projectKey: identity.key, subject: openingSubject, now, maxTokens: limit - estimateTokens(base + ending),
+        eligible: record => isSafeRecallRecord(record, identity.key, { kind: 'current', at: now }, now),
+      })
+      if (handoff) {
+        const text = base + '\n' + handoff.text + ending
+        if (estimateTokens(text) <= limit) return deliverOriginalReport({ ...handoff, text, handoff: true, complete: true })
+      }
     }
     const originalOptions = { projectKey: identity.key, now, maxTokens: availableMemoryTokens,
       maxItems: config.inject.maxItems, scanLimit: DEEP_RECALL_TOKEN_LIMIT, skipCapture: controls.noSaveDirective }
@@ -1960,7 +1983,15 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     } : undefined
     const updateLastRecall = (injectedIds = [], quantityCheck = null, calendarCheck = null, calendarEvidence = null,
       renderedWindowLines = null) => {
-      const reportEvidence = hit => recallEvidenceReport(hit, sourceRefs => recallReportStore.filterSourceRefs(sourceRefs), noteAuthority)
+      const recovered = new Map()
+      const reportEvidence = hit => recallEvidenceReport(hit, sourceRefs => recallReportStore.filterSourceRefs(sourceRefs), noteAuthority, (record, refs) => {
+        if (!recovered.has(record.id)) {
+          const quote = refs.find(ref => verifyOriginalRef(root, ref, identity.key, now)) ??
+            resolveLegacyOriginal(root, record, identity.key, now)
+          recovered.set(record.id, quote)
+        }
+        return recovered.get(record.id)
+      })
       coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
       missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       if (!isRecallQuestion(query) && hitsById.size === 0) return

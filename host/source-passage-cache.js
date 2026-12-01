@@ -119,8 +119,8 @@ export async function readSourceCacheAsync(root, projectKey, authority) {
   } catch { return null }
 }
 
-export async function writeSourceCache(root, projectKey, authority, snapshot, count, encodedKey = null) {
-  if (count < MIN_SOURCES || !authority || sourceCacheAuthority(root, projectKey) !== authority ||
+export async function writeSourceCache(root, projectKey, authority, snapshot, count, encodedKey = null, shouldContinue) {
+  if (shouldContinue?.() === false || count < MIN_SOURCES || !authority || sourceCacheAuthority(root, projectKey) !== authority ||
       snapshot.slots.some(record => record === null)) return false
   let temp
   try {
@@ -130,21 +130,28 @@ export async function writeSourceCache(root, projectKey, authority, snapshot, co
     const nameHashes = [], rows = []
     for (let i = 0; i < termNames.length; i++) {
       nameHashes.push(encodedKey ? termNames[i] : opaqueTerm(key, termNames[i]))
-      if (i % 1024 === 1023) await yieldToHost()
+      if (i % 1024 === 1023) {
+        await yieldToHost()
+        if (shouldContinue?.() === false) return false
+      }
     }
     for (let i = 0; i < slots.length; i++) {
       const record = slots[i], ref = record.sourceRefs[0]
       rows.push([record.id, ref.sourceId, ref.from, ref.to, record.contentHash, record.sourceHash, record.sourceLength,
         record.observedAt, ref.sessionId, ref.messageId, ref.at, ref.eventTime, ref.eventSeq, ref.timeZone, record.previousUserSourceId])
-      if (i % 1024 === 1023) await yieldToHost()
+      if (i % 1024 === 1023) {
+        await yieldToHost()
+        if (shouldContinue?.() === false) return false
+      }
     }
+    if (shouldContinue?.() === false) return false
     const payload = serialize({ version: VERSION, v8: process.versions.v8, authority, projectKey, rows,
       index: { ...index, termNames: nameHashes } })
     if (payload.length + 32 > MAX_BYTES) return false
     const path = indexFile(root, projectKey)
     temp = path + '.' + randomUUID() + '.tmp'
     await writeFile(temp, Buffer.concat([mac(key, payload), payload]), { mode: 0o600, flag: 'wx' })
-    if (sourceCacheAuthority(root, projectKey) !== authority || !readKey(root)?.equals(key)) return false
+    if (shouldContinue?.() === false || sourceCacheAuthority(root, projectKey) !== authority || !readKey(root)?.equals(key)) return false
     await rename(temp, path)
     temp = undefined
     return true

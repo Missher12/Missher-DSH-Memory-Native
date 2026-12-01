@@ -172,6 +172,7 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
     enabled: () => !settingsIssue && config.maintenance.enabled,
     organize: ready => topics.organize(ready),
     needsOrganization: () => topics.dirty,
+    prepareOriginals: ready => config.inject.enabled ? passageIndex.prewarmRecent(ready, config.inject.openingProjectKey) : null,
     heavyDue: at => !lastMaintenance || lastMaintenance.skipped || lastMaintenance.backupError ||
       hasBackupCheckpoint(root) || hasBackupCheckpoint(root, 'fast') || at < lastMaintenance.at ||
       at - lastMaintenance.at >= config.maintenance.intervalHours * 3_600_000,

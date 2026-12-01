@@ -17,7 +17,7 @@ export function hostWorkState(ctx) {
 // Both clocks are deliberate: elapsed idle time is monotone, while the local
 // low-traffic window and persisted maintenance time use wall time.
 export function createIdleMaintenance({ state, enabled, organize, needsOrganization = () => false, maintain, heavyDue,
-  now = Date.now, elapsed = () => performance.now(), logger }) {
+  prepareOriginals, now = Date.now, elapsed = () => performance.now(), logger }) {
   let quietSince = elapsed(), organized = false, running = false, disposed = false
   let phase = 'waiting', retryAt = 0, wasBusy = false
   function activity() {
@@ -42,6 +42,11 @@ export function createIdleMaintenance({ state, enabled, organize, needsOrganizat
         await organize(ready)
         if (!ready()) return
         organized = true
+      }
+      if (prepareOriginals) {
+        phase = 'indexing-originals'
+        await prepareOriginals(ready)
+        if (!ready()) return
       }
       const at = now()
       if (heavyDue(at)) {

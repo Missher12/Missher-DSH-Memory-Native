@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { blockSourceRecall, canReadSource } from './capture-journal.js'
+import { blockSourceRecall, canReadSource, legacyMessageSourceId } from './capture-journal.js'
 import { authorityAppend, authorityIdentity, clearAuthorityIntent, prepareAuthorityIntent, readAuthorityIntent,
   recoverAuthorityWrite, visibleAuthorityBytes } from './authority-intent.js'
 
@@ -506,7 +506,8 @@ export class MemoryStore {
       }
       for (const entry of [revokePrevious ? previous : null, forget ? record : null]) {
         for (const ref of entry?.sourceRefs ?? []) {
-          if (/^src_[a-f0-9]{24}$/u.test(ref?.sourceId ?? '')) sourceIds.add(ref.sourceId)
+          const id = ref?.sourceId ?? legacyMessageSourceId(entry, ref)
+          if (/^src_[a-f0-9]{24}$/u.test(id ?? '')) sourceIds.add(id)
         }
       }
     }
@@ -556,7 +557,8 @@ export class MemoryStore {
         this.#refreshState(state)
         const changes = []
         for (const previous of state.records.values()) {
-          if (hotRecord(previous).status !== 'deleted' && previous.sourceRefs?.some(ref => ref?.sourceId === sourceId)) {
+          if (hotRecord(previous).status !== 'deleted' && previous.sourceRefs?.some(ref =>
+            (ref?.sourceId ?? legacyMessageSourceId(previous, ref)) === sourceId)) {
             changes.push({ previous, record: nextRevision(previous, { status: 'deleted' }, this.#clock()) })
           }
         }

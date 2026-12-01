@@ -162,3 +162,55 @@ test('idle topics bring scoped, authorized snapshot conditions together and rech
   assert.equal(homeRow(current.record.id), undefined)
   assert.equal(browse().total, 0)
 })
+
+test('the archive recovers an exact authorized original from a legacy message reference', async t => {
+  const { saveSource, readSource, blockSourceRecall } = await import('../host/capture-journal.js')
+  const { grantSourceRecall } = await import('../host/source-passages.js')
+  const { store, write } = fixture(t)
+  const text = '晚班核对时保留七天的恢复副本。'
+  const message = { sessionId: 'old-project-session', messageId: 'confirmed-line', role: 'user', sourceKind: 'user' }
+  const saved = saveSource(store.root, { ...message, text, projectKey, at: now - 1 })
+  assert.ok(grantSourceRecall(store.root, readSource(store.root, saved.id), projectKey))
+  const record = write('mem_legacy_archive', { content: text, evidenceRole: 'user', sourceRefs: [message] })
+  const other = write('mem_legacy_other', { content: text, evidenceRole: 'user', sourceRefs: [message], projectKey: 'another-project' })
+  const read = (key, id) => items(deriveProjectBrief(store, { projectKey: key, now })).find(item => item.id === id)
+  const [quote] = read(projectKey, record.id).sourceRefs
+  assert.equal(quote.sourceId, saved.id)
+  assert.equal(quote.excerpt, text)
+  assert.equal(quote.from, 0)
+  assert.equal(quote.to, text.length)
+  assert.equal(read(projectKey, record.id).provenance, 'original')
+  assert.equal(read('another-project', other.id).provenance, 'record')
+  const edited = write('mem_legacy_changed', { content: '晚班核对时保留九天的恢复副本。', evidenceRole: 'user', sourceRefs: [message] })
+  assert.equal(read(projectKey, edited.id).provenance, 'record')
+  blockSourceRecall(store.root, { sourceRefs: [{ sourceId: saved.id }] })
+  assert.equal(read(projectKey, record.id).provenance, 'record')
+  assert.deepEqual(store.history(record.id, [{ scope: 'project', projectKey }])[0].sourceRefs, [message])
+})
+
+test('a higher-ranked unrelated record from the same source does not hide a verified handoff', async t => {
+  const { selectProjectHandoff } = await import('../host/project-brief.js')
+  const { saveSource, readSource } = await import('../host/capture-journal.js')
+  const { grantSourceRecall } = await import('../host/source-passages.js')
+  const { store, write } = fixture(t)
+  const rule = '备份结果需要复核。'
+  const progress = '备份停点：新快照已经生成。'
+  const next = '下一步：演练恢复。'
+  const text = rule + progress + next
+  const user = { sessionId: 'shared-message', messageId: 'progress-42', role: 'user', sourceKind: 'user' }
+  const saved = saveSource(store.root, { ...user, text, projectKey, at: now - 1 })
+  assert.ok(grantSourceRecall(store.root, readSource(store.root, saved.id), projectKey))
+  const note = (id, excerpt) => {
+    const from = text.indexOf(excerpt)
+    return write(id, { content: excerpt, topic: '备份', evidenceRole: 'user',
+      sourceRefs: [{ ...user, sourceId: saved.id, from, to: from + excerpt.length, excerpt }] })
+  }
+  const records = [note('mem_handoff_rule', rule), note('mem_handoff_progress', progress), note('mem_handoff_next', next)]
+  const index = { search: () => records.map(record => ({ record })) }
+  const result = selectProjectHandoff(store, index, { projectKey, subject: '备份', now, maxTokens: 96, eligible: () => true })
+  assert.ok(result, 'the verified progress from the same message remains eligible')
+  assert.match(result.text, /新快照已经生成。/)
+  assert.match(result.text, /演练恢复。/)
+  assert.doesNotMatch(result.text, /需要复核/)
+  assert.equal(result.hits.length, 1)
+})

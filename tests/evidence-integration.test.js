@@ -3149,3 +3149,59 @@ test('verified differences reject a right result stated with wrong operands', as
     assert.equal(report.quantityCheck.answerCoverage, expected, id)
   }
 })
+
+test('an explicit new-session continuation carries a single verified project handoff within 96 tokens', async t => {
+  const status = '备份停点：快照已写完。'
+  const next = '下一步：校验恢复。'
+  const pending = '待确认：清理窗口。'
+  const text = status + next + pending
+  const message = { sessionId: 'handoff-source-session', messageId: 'handoff-user-update', role: 'user', sourceKind: 'user' }
+  const { cwd, key, panel, prepare, handlers, store, dataDir } = await setup(t)
+  const saved = saveSource(dataDir, { ...message, text, projectKey: key })
+  assert.ok(grantSourceRecall(dataDir, readSource(dataDir, saved.id), key))
+  const record = store.write({ kind: 'fact', scope: 'project', projectKey: key, topic: '备份', content: status,
+    confidence: .95, evidenceRole: 'user', sourceRefs: [{ ...message, sourceId: saved.id, from: 0, to: status.length, excerpt: status }] }).record
+  const opening = { type: 'user/message', data: { source: { kind: 'user' } } }
+  const firstTurn = { seq: 1, snapshotEvents: () => [opening] }
+  const first = await prepare('接着改备份', 'handoff-first', firstTurn)
+  for (const line of [status, next, pending]) assert.ok(first.block.includes(line), first.block)
+  assert.ok(estimateTokens(first.block) + 4 <= 96, first.block)
+  completeAnswer(handlers, first.session, '下一步校验恢复。')
+  const report = await panel('stats', { scope: 'project', projectKey: key, sessionId: first.session.id })
+  assert.ok(report.lastRecall.questions.flatMap(q => q.injected).some(item =>
+    item.id === record.id && item.sourceRefs.some(ref => ref.sourceId === saved.id) && item.text.includes(next)))
+  const outside = await prepare('接着做', 'handoff-other', { ...firstTurn, header: { cwd: join(cwd, '..', 'peer', 'project') } })
+  assert.doesNotMatch(outside.block, /快照已写完|清理窗口/u)
+  await panel('removeMemory', { scope: 'project', projectKey: key, id: record.id })
+  const forgotten = await prepare('接着做', 'handoff-forgotten', firstTurn)
+  assert.doesNotMatch(forgotten.block, /快照已写完|清理窗口/u)
+})
+
+test('a legacy preference cites its exact original only in the authorized project and source forgetting removes the record', async t => {
+  const { root, cwd, key, dataDir, store, prepare, panel, handlers } = await setup(t)
+  const text = '回答风格优先用简单易懂的中文，需要时再深入。'
+  const message = { sessionId: 'old-preference-origin', messageId: 'existing-user-message', role: 'user', sourceKind: 'user' }
+  const source = saveSource(dataDir, { ...message, text, projectKey: key })
+  assert.ok(grantSourceRecall(dataDir, readSource(dataDir, source.id), key))
+  const record = store.write({ scope: 'global', kind: 'preference', content: text, evidenceRole: 'user',
+    sourceRefs: [message], confidence: .95 }).record
+  const read = async (sessionId, ancestor = cwd) => {
+    const first = await prepare('我偏好的回答风格是什么？', sessionId, { header: { cwd: ancestor } })
+    assert.match(first.block, /简单易懂/u)
+    completeAnswer(handlers, first.session, text)
+    const stats = await panel('stats', { scope: 'project', projectKey: projectIdentity(ancestor).key, sessionId })
+    return stats.lastRecall.questions.flatMap(question => question.injected).find(item => item.id === record.id)
+  }
+  const here = await read('legacy-aligned')
+  assert.equal(here.provenance, 'original')
+  assert.equal(here.sourceRefs[0].sourceId, source.id)
+  const outside = await read('legacy-foreign', join(root, 'foreign', 'project'))
+  assert.equal(outside.provenance, 'record')
+  assert.ok(outside.sourceRefs.every(ref => ref.sourceId !== source.id))
+  const writer = new MemoryStore({ root: dataDir }).open()
+  assert.deepEqual(writer.revokeSource(source.id, key).map(row => row.id), [record.id])
+  const forgotten = await prepare('我偏好的回答风格是什么？', 'legacy-forgotten')
+  assert.doesNotMatch(forgotten.block, /简单易懂/u)
+  const stats = await panel('stats', { scope: 'project', projectKey: key, sessionId: 'legacy-aligned' })
+  assert.equal(stats.lastRecall, null)
+})
