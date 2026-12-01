@@ -2,12 +2,16 @@
 
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-最新原生正式版 **1.12.0** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.12.0)
+最新原生正式版 **1.13.0** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.13.0)
 
 本 `main` 分支保留 1.0.0 源码与下方历史说明；下载最新源码请使用上方开发分支。
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
 
 [仓库](https://github.com/Missher12/Missher-DSH-Memory-Native) · [Releases 下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases) · [设计文档](docs/design.md) · [验证记录](docs/verification.md)
+
+## 记忆架构
+
+![DSH Memory L1–L4 记忆架构](docs/images/memory-architecture.svg)
 
 ## 能做什么
 
