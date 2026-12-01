@@ -1260,3 +1260,52 @@ test('the packaged recovery CLI restores a verified snapshot and rejects a trave
   await assert.rejects(restoreBackup(backup, join(parent, 'refused')), /校验/u)
   assert.equal(fs.existsSync(join(parent, 'refused')), false)
 })
+
+test('an early pause on restart sanitizes previously checkpointed plain and packed sources, retaining unrelated work', async t => {
+  const { root, store, parent } = setup(t)
+  seedSmallSources(root, 420)
+  const id = i => 'src_' + i.toString(16).padStart(24, '0')
+  // One large source uses the plain-file path. Two full packs are checkpointed.
+  const ids = [id(129), id(130)]
+  const turn = { id: turnIdOf({ sessionId: 'small-sources', sourceIds: ids }),
+    sessionId: 'small-sources', projectKey: 'pack-alpha', sourceIds: ids }
+  writeTurnIntake(root, { ...turn, status: 'done' })
+  const large = join(root, 'capture', 'sources', id(129) + '.json')
+  fs.appendFileSync(large, ' '.repeat(70_000))
+  const stage = join(root, 'backups', '.dsh-memory-snapshot.tmp')
+  const parts = join(stage, 'manifest-parts'), packs = join(stage, 'payloads')
+  await assert.rejects(store.backup('compatible', () => !fs.existsSync(join(parts, '00000001.json'))), { code: 'maintenance-paused' })
+  const before = fs.readdirSync(packs)
+  const deniedPack = before.find(name => fs.readFileSync(join(packs, name)).includes(id(130)))
+  const safePack = before.find(name => name !== deniedPack)
+  assert.ok(deniedPack && safePack)
+  const safeInode = fs.statSync(join(packs, safePack)).ino
+  const plainCopy = join(stage, 'files', 'capture', 'sources', id(129) + '.json')
+  assert.ok(fs.existsSync(plainCopy))
+  writeTurnIntake(root, { ...turn, status: 'skipped', noSave: true })
+  const reopened = new MemoryStore({ root }).open()
+  let samples = 0
+  await assert.rejects(reopened.backup('compatible', () => ++samples < 2), { code: 'maintenance-paused' })
+  assert.equal(fs.existsSync(plainCopy), false)
+  assert.equal(fs.existsSync(join(packs, deniedPack)), false)
+  assert.equal(fs.statSync(join(packs, safePack)).ino, safeInode)
+  assert.ok(hasBackupCheckpoint(root))
+  const backup = await reopened.backup('compatible')
+  assert.equal(fs.statSync(join(backup, 'payloads', safePack)).ino, safeInode)
+  const manifest = await verifyBackup(backup)
+  assert.ok(manifest.files.every(file => ids.every(id => !file.path.includes(id))))
+  const restored = join(parent, 'resumed')
+  await restoreBackup(backup, restored)
+  for (const denied of ids) assert.equal(readSource(restored, denied), null)
+  assert.ok(readSource(restored, id(300)))
+})
+
+test('manual backup takes over a same-format idle snapshot when the user becomes active', async t => {
+  const { root, store } = setup(t)
+  seedSmallSources(root, 160)
+  let idle = true
+  const running = store.backup('compatible', () => idle)
+  idle = false
+  assert.equal(store.backup(), running)
+  assert.ok((await verifyBackup(await running)).files.length >= 160)
+})

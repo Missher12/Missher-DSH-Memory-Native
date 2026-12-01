@@ -169,8 +169,17 @@ window.__ModuleLoader__.load({
         'settings.captureStorageChecking': 'Checking capture storage…',
         'settings.captureStorageUnavailable': 'Capture storage unavailable',
         'settings.captureRetry': 'Recover next task',
+        'settings.captureReviewUnconfirmed': 'Review unconfirmed task',
+        'settings.captureInspect': 'Task details',
+        'settings.captureNoReason': 'No reason recorded',
+        'settings.captureStopped': 'Completion stopped: {reason}',
+        'settings.captureErrorCode': 'Error code {code}',
+        'settings.captureRequestId': 'Request ID {id}',
+        'settings.captureNoTasks': 'No unfinished tasks to show.',
+        'settings.captureRecentTasks': 'Showing {shown} of {total} unfinished tasks.',
+        'settings.captureRetryCost': 'Recovery may make another model call.',
         'settings.captureUnknownConfirm': 'The previous request has no confirmed result. Retrying may charge again. Send a new request?',
-        'settings.captureNothing': 'No recoverable leaf remains. Check any in-flight or unresolved child task.',
+        'settings.captureNothing': 'There are no tasks to recover now.',
         'settings.captureRetried': 'Capture task queued for retry.',
         'settings.captureRetryFailed': 'Retry failed: {reason}',
         'settings.title': 'Memory settings',
@@ -366,29 +375,33 @@ window.__ModuleLoader__.load({
         "health.panel-unavailable": "The settings panel gateway is unavailable. Reload the plugin after checking the host extension service.",
         "health.panel-check-failed": "The settings panel could not complete its gateway check.",
         "health.hooks-unavailable": "A required session or pre-step hook is unavailable. Reload the plugin after checking host compatibility.",
-        "health.extraction-route-unavailable": "The extraction route is unavailable. Select a working model in the host and retry the queued task.",
-        "health.lexical-failed": "Keyword search encountered an error. Reload the plugin and retry.",
+        "health.extraction-route-unavailable": "Extraction could not use the session model. Check the model in the original chat.",
+        "health.lexical-failed": "Keyword search encountered an error. Check the search index.",
         'health.semantic-failed': 'Semantic search is using keyword fallback. Prepare the local model.',
-        "health.injection-failed": "Context injection encountered an error. Review capture and injection settings, then retry.",
+        "health.injection-failed": "Using memories in a reply failed. Check the recall setting.",
         "health.obsidian-failed": "Some Obsidian files need attention. Open sync settings to review or retry.",
         "health.component.storage": "Storage read/write",
         "health.component.panel": "Panel gateway",
         "health.component.hooks": "Host hooks",
-        "health.component.capture": "Capture",
-        "health.component.extraction": "Extraction route",
-        "health.component.lexical": "Keyword index",
-        "health.component.semantic": "Local semantic model",
-        "health.component.injection": "Pre-step injection",
+        "health.component.capture": "Remember conversations",
+        "health.component.extraction": "Extraction model",
+        "health.component.lexical": "Keyword search",
+        "health.component.semantic": "Local semantic search",
+        "health.component.injection": "Use memories in replies",
         "health.component.obsidian": "Obsidian sync",
         "health.state.ready": "Ready",
-        "health.state.waiting": "Waiting for first use",
+        "health.state.waiting": "Awaiting verification",
         "health.state.disabled": "Disabled",
         "health.state.running": "Working",
         "health.state.attention": "Needs attention",
         "health.state.unavailable": "Unavailable",
-        "health.action.capture": "Open capture settings",
-        "health.action.model": "Prepare model",
-        "health.action.obsidian": "Open sync settings",
+        "health.separator": ", ",
+        "health.action.capture": "Open memory settings",
+        "health.action.extraction": "View extraction details",
+        "health.action.index": "View search index",
+        "health.action.semantic": "View local model",
+        "health.action.injection": "Open recall setting",
+        "health.action.sync": "View sync status",
         "health.profile-unavailable": "The host profile identity is unavailable. Update the host or configure an independent data directory, then reload the plugin.",
         "health.storage-owner-conflict": "This directory belongs to another host profile. Choose a separate directory, then reload the plugin.",
         "health.storage-owner-invalid": "Directory ownership could not be verified. Check file permissions or restore a complete backup to a new directory.",
@@ -398,7 +411,7 @@ window.__ModuleLoader__.load({
         "health.profile-explicit": "This standalone directory was explicitly configured; native profile isolation is not verified.",
         "health.backup-failed": "The complete backup did not finish. Existing backups were retained; check storage or retry later.",
         'health.corrupt-lines': 'Unreadable records were skipped. Check quarantine or restore a backup.',
-        'health.capture-incomplete': 'Some extraction tasks need a retry.',
+        'health.capture-incomplete': 'Some extraction tasks did not finish.',
         'health.capture-unknown': 'Unknown requests are held to avoid duplicate charges.',
         'section.activity': "Activity",
         'section.settings': "Settings",
@@ -412,6 +425,7 @@ window.__ModuleLoader__.load({
         'activity.queue.pending': 'Queued {count}',
         'activity.queue.running': 'Running {count}',
         'activity.queue.partial': 'Incomplete {count}',
+        'activity.queue.stopped': 'Stopped {count}',
         'activity.queue.failed': 'Failed {count}',
         'activity.queue.unknown': 'Unverified {count}',
         'view.brief': "Project brief",
@@ -419,6 +433,20 @@ window.__ModuleLoader__.load({
         'sync.memories': "Memories",
         'sync.notes': "Knowledge notes",
         'brief.project': "Project",
+        'brief.related': "Related quotes · {topic}",
+        'brief.conflict': "Conflicting values",
+        'brief.all': "All records",
+        'idle.title': "Idle maintenance",
+        'idle.waiting': "Waiting for 15 idle minutes",
+        'idle.input': "Waiting for a reply or approval",
+        'idle.busy': "Session in progress",
+        'idle.unknown': "Session state unavailable",
+        'idle.disabled': "Off",
+        'idle.organizing': "Organizing project quotes",
+        'idle.maintaining': "Maintaining local files",
+        'idle.deferred': "Waiting for a longer idle period",
+        'idle.done': "Up to date",
+        'idle.failed': "Could not finish · will retry",
         'brief.choose': "Choose a project",
         'brief.hint': "Current facts, decisions and history, linked to their original evidence.",
         'brief.empty': "This project has no records yet.",
@@ -593,8 +621,17 @@ window.__ModuleLoader__.load({
         'settings.captureStorageChecking': '正在核验原文占用…',
         'settings.captureStorageUnavailable': '暂时无法核验原文占用',
         'settings.captureRetry': '恢复下一项',
+        'settings.captureReviewUnconfirmed': '核对待确认项',
+        'settings.captureInspect': '查看任务详情',
+        'settings.captureNoReason': '未记录原因',
+        'settings.captureStopped': '补全已停止：{reason}',
+        'settings.captureErrorCode': '错误码 {code}',
+        'settings.captureRequestId': '请求 ID {id}',
+        'settings.captureNoTasks': '暂无可显示的未完成任务。',
+        'settings.captureRecentTasks': '共 {total} 项未完成，当前显示 {shown} 项。',
+        'settings.captureRetryCost': '恢复可能再次调用模型计费。',
         'settings.captureUnknownConfirm': '上一次请求结果未知，重新发送可能再次计费。确认发送新请求？',
-        'settings.captureNothing': '没有可恢复的末级任务，请检查正在运行或结果未知的子任务。',
+        'settings.captureNothing': '当前没有可恢复的任务。',
         'settings.captureRetried': '已加入重试队列。',
         'settings.captureRetryFailed': '重试失败：{reason}',
         'settings.title': '\u8bb0\u5fc6\u8bbe\u7f6e',
@@ -672,29 +709,33 @@ window.__ModuleLoader__.load({
         "health.panel-unavailable": "设置面板网关不可用，请检查宿主扩展服务后重新加载插件。",
         "health.panel-check-failed": "设置面板未能完成网关核验。",
         "health.hooks-unavailable": "必要的会话或预处理钩子不可用，请检查宿主兼容性后重新加载插件。",
-        "health.extraction-route-unavailable": "提炼模型路由不可用，请在宿主选择可用模型后重试队列任务。",
-        "health.lexical-failed": "关键词检索遇到错误，请重新加载插件后重试。",
+        "health.extraction-route-unavailable": "提炼无法调用会话模型，请在原会话检查模型。",
+        "health.lexical-failed": "关键词检索出错，请检查搜索索引。",
         'health.semantic-failed': '语义检索已回退到关键词，可准备本地模型。',
-        "health.injection-failed": "上下文注入遇到错误，请检查捕获和注入设置后重试。",
+        "health.injection-failed": "回答时读取记忆失败，请检查召回开关。",
         "health.obsidian-failed": "部分 Obsidian 文件需要处理，请打开同步设置查看或重试。",
         "health.component.storage": "存储读写",
         "health.component.panel": "面板网关",
         "health.component.hooks": "宿主钩子",
-        "health.component.capture": "捕获",
-        "health.component.extraction": "提炼路由",
-        "health.component.lexical": "关键词索引",
-        "health.component.semantic": "本地语义模型",
-        "health.component.injection": "预处理注入",
+        "health.component.capture": "自动记住对话",
+        "health.component.extraction": "提炼模型",
+        "health.component.lexical": "关键词检索",
+        "health.component.semantic": "本地语义检索",
+        "health.component.injection": "回答时参考记忆",
         "health.component.obsidian": "Obsidian 同步",
         "health.state.ready": "可用",
-        "health.state.waiting": "等待首次使用",
+        "health.state.waiting": "待验证",
         "health.state.disabled": "已关闭",
         "health.state.running": "处理中",
         "health.state.attention": "需要处理",
         "health.state.unavailable": "不可用",
-        "health.action.capture": "打开捕获设置",
-        "health.action.model": "准备模型",
-        "health.action.obsidian": "打开同步设置",
+        "health.separator": "、",
+        "health.action.capture": "打开记忆设置",
+        "health.action.extraction": "查看提炼详情",
+        "health.action.index": "查看搜索索引",
+        "health.action.semantic": "查看本地模型",
+        "health.action.injection": "打开召回设置",
+        "health.action.sync": "查看同步状态",
         "health.profile-unavailable": "无法确认宿主配置身份。请更新宿主或配置独立数据目录后重新加载插件。",
         "health.storage-owner-conflict": "目录属于其他宿主配置。请选择独立目录后重新加载插件。",
         "health.storage-owner-invalid": "无法确认数据目录归属。请检查文件权限或从完整备份恢复到新目录。",
@@ -704,7 +745,7 @@ window.__ModuleLoader__.load({
         "health.profile-explicit": "当前目录由独立配置指定，尚未核验宿主配置隔离。",
         "health.backup-failed": "完整备份未完成，已有备份保留。请检查存储或稍后重试。",
         'health.corrupt-lines': '部分记录无法读取，请检查隔离文件或备份。',
-        'health.capture-incomplete': '部分提炼任务需恢复。',
+        'health.capture-incomplete': '部分提炼任务未完成。',
         'health.capture-unknown': '待核实任务暂停重发，避免重复计费。',
         'data.backup': '完整备份',
         'data.backupAction': '快速备份',
@@ -836,6 +877,7 @@ window.__ModuleLoader__.load({
         'activity.queue.pending': '待处理 {count}',
         'activity.queue.running': '处理中 {count}',
         'activity.queue.partial': '待补全 {count}',
+        'activity.queue.stopped': '已停止 {count}',
         'activity.queue.failed': '失败 {count}',
         'activity.queue.unknown': '待核实 {count}',
         'view.brief': "项目档案",
@@ -843,6 +885,20 @@ window.__ModuleLoader__.load({
         'sync.memories': "记忆记录",
         'sync.notes': "知识笔记",
         'brief.project': "项目",
+        'brief.related': "同主题原句 · {topic}",
+        'brief.conflict': "数值冲突，待确认",
+        'brief.all': "全部记录",
+        'idle.title': "空闲整理",
+        'idle.waiting': "等待连续空闲 15 分钟",
+        'idle.input': "等待回答或审批",
+        'idle.busy': "会话进行中",
+        'idle.unknown': "暂时无法读取会话状态",
+        'idle.disabled': "已关闭",
+        'idle.organizing': "正在整理项目原句",
+        'idle.maintaining': "正在维护本地文件",
+        'idle.deferred': "等待更长空闲时段",
+        'idle.done': "已整理",
+        'idle.failed': "整理未完成，稍后重试",
         'brief.choose': "选择项目",
         'brief.hint': "按当前事实、决定和历史整理，每项保留原始依据。",
         'brief.empty': "这个项目还没有记忆记录。",
@@ -1175,6 +1231,8 @@ window.__ModuleLoader__.load({
     .dsh-memory-activity-details { display: grid; gap: 8px; padding-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
     .dsh-memory-activity-details ul, .dsh-memory-activity-issues { margin: 0; padding-left: 20px; }
     .dsh-memory-activity-issues { margin-bottom: 8px; font-size: 12px; color: var(--memory-muted); overflow-wrap: anywhere; }
+    .dsh-memory-health-issue { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+    .dsh-memory-extraction-tasks > summary { width: fit-content; padding-block: 4px; }
     .dsh-memory-extraction-status .dsh-memory-activity-line { flex-wrap: wrap; }
     .dsh-memory-extraction-status > p { margin-bottom: 6px; }
     .dsh-memory-detail-actions {
@@ -1908,11 +1966,11 @@ window.__ModuleLoader__.load({
       ]
     }
 
-    function ActivityDisclosure({ title, value, warning, children }) {
+    function ActivityDisclosure({ title, value, warning, children, focusRef, initialOpen }) {
       const attrs = { className: 'dsh-memory-activity-disclosure dsh-memory-disclosure' }
       const heading = h(ActivityHeading, { title, value, warning })
       if (children == null) return h('div', { className: 'dsh-memory-activity-line' }, heading)
-      return h('details', attrs,
+      return h('details', { ...attrs, ref: focusRef, open: initialOpen },
         h('summary', { className: 'dsh-memory-activity-line dsh-memory-disclosure-head' }, heading),
         h('div', { className: 'dsh-memory-activity-details' }, children))
     }
@@ -2159,6 +2217,7 @@ window.__ModuleLoader__.load({
     }
 
     function ProjectBrief({ call, projectKeys, initialProject, t, locale }) {
+      const [relatedTo, setRelatedTo] = React.useState(null)
       const [project, setProject] = React.useState(initialProject ?? '')
       const [offset, setOffset] = React.useState(0)
       const [result, setResult] = React.useState(null)
@@ -2173,21 +2232,22 @@ window.__ModuleLoader__.load({
         if (!call || !project) return undefined
         let cancelled = false
         setLoading(true); setError(''); setResult(null)
-        call('projectBrief', { projectKey: project, offset, limit: 40 })
+        call('projectBrief', { projectKey: project, relatedTo, offset, limit: 40 })
           .then(next => { if (!cancelled) setResult(next) })
           .catch(failure => { if (!cancelled) setError(messageOf(failure)) })
           .finally(() => { if (!cancelled) setLoading(false) })
         return () => { cancelled = true }
-      }, [call, project, offset, refresh])
+      }, [call, project, relatedTo, offset, refresh])
       const sectionNodes = (result?.sections ?? []).map(section => {
         const items = section.items.map(item => {
-          const statusKey = item.status !== 'active' ? 'status.' + item.status
+          const statusKey = item.conflict ? 'brief.conflict' : item.status !== 'active' ? 'status.' + item.status
             : Number.isFinite(item.validTo) && item.validTo <= Date.now() ? 'brief.expired'
               : Number.isFinite(item.validFrom) && item.validFrom > Date.now() ? 'brief.pending' : 'status.active'
           const sources = (item.sourceRefs ?? []).map((ref, index) => h('div', { key: index },
             ref.excerpt ? h('blockquote', null, ref.excerpt) : h('p', null, t('brief.noQuote')),
             h('p', { className: 'dsh-memory-muted' }, [ref.role === 'user' ? t('brief.user') : ref.role, ref.sessionId].filter(Boolean).join(' · '))))
-          return h('li', { key: item.id, className: 'dsh-memory-history-item' },
+          return h('li', { key: relatedTo ? JSON.stringify([item.id, item.content]) : item.id, className: 'dsh-memory-history-item' },
+            item.relatedTopic ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(item.id) } }, t('brief.related', { topic: item.relatedTopic })) : null,
             h('p', { className: 'dsh-memory-history-content' }, item.content),
             h('details', { className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
               h('summary', null,
@@ -2205,9 +2265,10 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'dsh-memory-brief' },
         h('div', { className: 'dsh-memory-brief-tools' },
           h(Field, { label: t('brief.project') },
-            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setProject(event.target.value); setOffset(0) } },
+            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setRelatedTo(null); setOffset(0) } },
               !project ? h('option', { value: '' }, t('brief.choose')) : null,
               options.map(key => h('option', { key, value: key }, key)))),
+          relatedTo ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(null) } }, t('brief.all')) : null,
           h('button', { type: 'button', className: 'dsh-memory-button', disabled: loading || !project, onClick: () => setRefresh(value => value + 1) }, t('actions.refresh'))),
         loading ? h('p', { role: 'status', className: 'dsh-memory-muted' }, t('list.loading')) : null,
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,
@@ -2343,7 +2404,7 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsCard(props) {
-      const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, group = 'capture' } = props
+      const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, focusRef, group = 'capture' } = props
       const [capture, setCapture] = React.useState(true)
       const [inject, setInject] = React.useState(true)
       const [budget, setBudget] = React.useState('360')
@@ -2628,7 +2689,7 @@ window.__ModuleLoader__.load({
         finally { setBusy(false) }
       }
 
-      const switchRow = (label, checked, onChange, hint) => h(SettingRow, { label, hint },
+      const switchRow = (label, checked, onChange, hint, focusTarget) => h(SettingRow, { label, hint },
         description => h('button', {
           type: 'button',
           className: 'dsh-memory-switch',
@@ -2636,6 +2697,7 @@ window.__ModuleLoader__.load({
           'aria-checked': checked,
           'aria-label': label,
           'aria-describedby': description,
+          ref: focusRef?.(focusTarget),
           onClick: () => onChange(!checked),
         }, h('span', { className: 'dsh-memory-switch-knob' })))
       const numberRow = (label, value, unit, min, max, hint, error, onChange) => h(SettingRow, { label, hint, error },
@@ -2657,7 +2719,8 @@ window.__ModuleLoader__.load({
           onChange,
         }))
       const groupSection = (title, ...content) => h('section', { className: 'dsh-memory-settings-group' },
-        h('h3', { className: 'dsh-memory-settings-group-title' }, t('settings.group.' + title)), ...content)
+        h('h3', { className: 'dsh-memory-settings-group-title', ref: title === 'sync' ? focusRef?.('sync') : null,
+          tabIndex: title === 'sync' ? -1 : undefined }, t('settings.group.' + title)), ...content)
       const button = (label, onClick) => h('button', {
         type: 'button',
         className: 'dsh-memory-button',
@@ -2671,8 +2734,8 @@ window.__ModuleLoader__.load({
       const retentionError = !retentionValid && (dirtyFields.includes('retention') || repairing) ? t('settings.invalid.retention') : ''
       const behavior = h(React.Fragment, null,
         groupSection('capture',
-          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value, setCapture)),
-          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value, setInject)),
+          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value, setCapture), null, 'capture'),
+          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value, setInject), null, 'injection'),
           numberRow(t('settings.budget'), budget, 'Token', 100, 8000, t('settings.budgetHint'), budgetError,
             event => updateDraft('budget', event.target.value, setBudget))),
         groupSection('retention',
@@ -2680,7 +2743,7 @@ window.__ModuleLoader__.load({
             event => updateDraft('retention', event.target.value, setRetention)),
           switchRow(t('settings.maintenance'), maintenance, value => updateDraft('maintenance', value, setMaintenance)),
           h(SettingRow, { label: t('settings.index') },
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: onRebuild, disabled: busy || actionBusy },
+            h('button', { type: 'button', className: 'dsh-memory-button', ref: focusRef?.('index'), onClick: onRebuild, disabled: busy || actionBusy },
               t(rebuilding ? 'actions.rebuilding' : 'actions.rebuild')))))
       const dataSettings = h(React.Fragment, null,
         groupSection('records',
@@ -2988,33 +3051,58 @@ window.__ModuleLoader__.load({
       return { removed: before.slice(start, endBefore + 1), added: after.slice(start, endAfter + 1) }
     }
 
-    function ExtractionStatus({ stats, call, t, locale, onSaved }) {
+    function ExtractionStatus({ stats, call, t, locale, onSaved, focusRef }) {
       const [retrying, setRetrying] = React.useState(false)
       const [notice, setNotice] = React.useState('')
+      const [inspection, setInspection] = React.useState(null)
+      const inspectGeneration = React.useRef(0)
       const counts = stats.capture ?? {}
       const states = ['pending', 'running', 'partial', 'failed', 'unknown']
+      const inspectStates = ['partial', 'failed', 'pending', 'unknown']
+      const captureTasks = review => Array.isArray(review?.tasks) ? review.tasks : []
+      const nextRecovery = (review, unconfirmedOnly = false) => {
+        const eligible = captureTasks(review).filter(task => task.recovery?.eligible === true && !task.continuationTaskIds?.length)
+        if (unconfirmedOnly) return eligible.find(task => task.recovery.requiresConfirmation === true)
+        return inspectStates.map(state => eligible.find(task => task.status === state)).find(Boolean)
+      }
       const queued = states.filter(state => counts[state] > 0)
-      const canRetry = queued.some(state => state !== 'running')
-      const warning = queued.some(state => ['partial', 'failed', 'unknown'].includes(state))
+      const showTasks = queued.some(state => state !== 'running') || stats.health?.issues?.some(code => CAPTURE_HEALTH_ISSUES.includes(code))
+      const stopped = Math.min(counts.partial ?? 0, stats.captureStoppedPartial ?? 0)
+      const displayCounts = { ...counts, partial: (counts.partial ?? 0) - stopped, stopped }
+      const warning = ['partial', 'failed', 'unknown'].some(state => displayCounts[state] > 0)
       const value = [...(stats.captureEnabled ? [] : [t('activity.off')]),
-        ...queued.map(state => t('activity.queue.' + state, { count: counts[state] }))].join(' · ') || t('activity.idle')
+        ...[...states, 'stopped'].filter(state => displayCounts[state] > 0)
+          .map(state => t('activity.queue.' + state, { count: displayCounts[state] }))].join(' · ') || t('activity.idle')
       const budget = stats.captureBudget
-      const retryCapture = async () => {
+      const inspect = async () => {
+        if (!call) return
+        const generation = ++inspectGeneration.current
+        setInspection(null)
+        try {
+          const status = await call('captureStatus', {})
+          if (generation === inspectGeneration.current) setInspection({ status })
+        } catch (failure) {
+          if (generation === inspectGeneration.current) setInspection({ error: messageOf(failure) })
+        }
+      }
+      const retryCapture = async (unconfirmedOnly = false) => {
         if (call === null || retrying) return
         setRetrying(true)
         setNotice('')
         try {
           const status = await call('captureStatus', {})
-          const tasks = (Array.isArray(status?.tasks) ? status.tasks : []).filter(entry => !entry.continuationTaskIds?.length)
-          const task = ['partial', 'failed', 'pending', 'unknown'].map(state => tasks.find(entry => entry.status === state)).find(Boolean)
+          const task = nextRecovery(status, unconfirmedOnly)
           if (task === undefined) {
             setNotice(t('settings.captureNothing'))
             return
           }
-          if (task.status === 'unknown' && !window.confirm(t('settings.captureUnknownConfirm'))) return
-          await call('captureRetry', { taskId: task.id, confirmUnknown: task.status === 'unknown' })
+          const confirmUnknown = task.recovery.requiresConfirmation === true
+          if (confirmUnknown && !window.confirm(t('settings.captureUnknownConfirm'))) return
+          await call('captureRetry', { taskId: task.id, confirmUnknown,
+            ...(Number.isSafeInteger(task.revision) ? { expectedRevision: task.revision } : {}) })
           setNotice(t('settings.captureRetried'))
           onSaved()
+          void inspect()
         } catch (failure) {
           setNotice(t('settings.captureRetryFailed', { reason: messageOf(failure) }))
         } finally {
@@ -3022,16 +3110,54 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const reasons = new Map()
+      const review = inspection?.status
+      const next = nextRecovery(review)
+      const reviewUnconfirmed = next && next.recovery.requiresConfirmation !== true && nextRecovery(review, true)
+      let shown = 0
+      for (const task of captureTasks(review)) {
+        if (!inspectStates.includes(task.status)) continue
+        const state = task.status === 'partial' && task.recovery?.eligible === false ? 'stopped' : task.status
+        const statusReason = state === 'stopped'
+          ? t('settings.captureStopped', { reason: task.recovery.reason })
+          : task.reason || t('settings.captureNoReason')
+        const diagnostics = [
+          task.resultFailureCode ? t('settings.captureErrorCode', { code: task.resultFailureCode }) : null,
+          Number.isInteger(task.resultHttpStatus) ? 'HTTP ' + task.resultHttpStatus : null,
+          task.resultRequestId ? t('settings.captureRequestId', { id: task.resultRequestId }) : null,
+        ]
+        const reason = [statusReason, ...diagnostics].filter(Boolean).join(' · ')
+        const key = JSON.stringify([state, reason])
+        const group = reasons.get(key) ?? { state, reason, count: 0 }
+        group.count++
+        reasons.set(key, group)
+        shown++
+      }
+      const total = inspectStates.reduce((sum, state) => sum + (review?.counts?.[state] ?? 0), 0)
       return h('section', { className: 'dsh-memory-extraction-status' },
         h('div', { className: 'dsh-memory-activity-line' },
-          h(ActivityHeading, { title: t('activity.extraction'), value, warning }),
-          canRetry ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: retryCapture, disabled: retrying || !call },
-            t('settings.captureRetry')) : null),
+          h(ActivityHeading, { title: t('activity.extraction'), value, warning })),
         budget?.waiting > 0 ? h('p', { className: 'dsh-memory-muted', role: 'status' },
           t(budget.resumeAt ? 'settings.captureResume' : 'settings.capturePaused', {
             count: budget.waiting, time: formatTime(budget.resumeAt, locale),
           })) : null,
-        notice ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null)
+        showTasks && call ? h('details', { ref: focusRef, className: 'dsh-memory-disclosure dsh-memory-extraction-tasks',
+          onToggle: event => { if (event.currentTarget.open) void inspect() } },
+          h('summary', { className: 'dsh-memory-disclosure-head' }, t('settings.captureInspect')),
+          h('div', { className: 'dsh-memory-activity-details' },
+            inspection === null ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.loading')) : null,
+            inspection?.error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, inspection.error) : null,
+            review && (shown < total || shown === 0) ? h('p', { className: 'dsh-memory-muted' },
+              t(shown < total ? 'settings.captureRecentTasks' : 'settings.captureNoTasks', { shown, total })) : null,
+            reasons.size ? h('ul', { className: 'dsh-memory-activity-issues' }, [...reasons].map(([key, item]) =>
+              h('li', { key }, t('activity.queue.' + item.state, { count: item.count }), ' · ', item.reason))) : null,
+            next ? h('div', { className: 'dsh-memory-detail-actions' },
+              h('p', { className: 'dsh-memory-help' }, t('settings.captureRetryCost')),
+              h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => retryCapture(), disabled: retrying },
+                t('settings.captureRetry')),
+              reviewUnconfirmed ? h('button', { type: 'button', className: 'dsh-memory-button',
+                onClick: () => retryCapture(true), disabled: retrying }, t('settings.captureReviewUnconfirmed')) : null) : null,
+            notice ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null)) : null)
     }
 
     function ActivityTrends({ stats, activity, locale, t }) {
@@ -3053,7 +3179,14 @@ window.__ModuleLoader__.load({
             })) : storageNotice ? h('span', { role: 'status' }, t(storageNotice)) : null) : null) : null)
     }
 
-    function HealthStatus({ health, capture, t, onRepair }) {
+    const CAPTURE_HEALTH_ISSUES = ['capture-incomplete', 'capture-unknown', 'extraction-route-unavailable']
+    const HEALTH_DESTINATIONS = {
+      'capture-incomplete': 'extraction', 'capture-unknown': 'extraction', 'extraction-route-unavailable': 'extraction',
+      'lexical-failed': 'index', 'semantic-failed': 'semantic', 'injection-failed': 'injection',
+      'obsidian-failed': 'sync', 'settings-invalid': 'capture', 'settings-unreadable': 'capture',
+    }
+
+    function HealthStatus({ health, t, onNavigate, semanticAvailable }) {
       if (!health) return null
       const download = () => {
         const blob = new Blob([JSON.stringify(health, null, 2)], { type: 'application/json' })
@@ -3061,28 +3194,34 @@ window.__ModuleLoader__.load({
         anchor.href = url; anchor.download = 'dsh-memory-diagnostics.json'; anchor.click()
         setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
-      const queueNeedsRecovery = capture?.failed > 0 || capture?.partial > 0 || capture?.unknown > 0
-      const issues = health.issues.filter(code => code !== 'capture-incomplete' || !queueNeedsRecovery)
+      const unavailable = health.status === 'unavailable'
+      const checks = Object.entries(health.components ?? {}).filter(([key]) => key !== 'semantic' || !semanticAvailable)
+      const sections = ['waiting', 'running', 'disabled', 'ready'].flatMap(state => {
+        const labels = checks.filter(([, check]) => check.state === state).map(([key]) => t('health.component.' + key))
+        return labels.length ? [h('p', { key: state, className: 'dsh-memory-muted' },
+          t('health.state.' + state), ' · ', labels.join(t('health.separator')))] : []
+      })
+      const linked = new Set()
+      const issues = health.issues.length ? h('ul', { className: 'dsh-memory-activity-issues', role: 'status' },
+        health.issues.map(code => {
+          const target = HEALTH_DESTINATIONS[code]
+          const action = onNavigate && target && !linked.has(target) && (target !== 'semantic' || semanticAvailable)
+          if (action) linked.add(target)
+          return h('li', { key: code },
+            h('div', { className: 'dsh-memory-health-issue' }, h('span', null, t('health.' + code),
+              code === 'corrupt-lines' && health.counts?.corruptLines ? ' ' + t('health.corrupt', { count: health.counts.corruptLines }) : null),
+              action ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => onNavigate(target) },
+                t('health.action.' + target)) : null))
+        })) : null
       return h('section', null,
-        h(ActivityDisclosure, { title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok' },
-          health.isolation === 'unavailable' ? null : h('p', { className: 'dsh-memory-muted' }, t('health.' + health.isolation)),
-          health.status === 'unavailable' ? null : h('p', { className: 'dsh-memory-muted' }, t('health.memories', health.counts)),
-          h('div', { className: 'dsh-memory-settings-group' }, Object.entries(health.components ?? {}).map(([key, component]) => {
-            const repair = component.action !== 'none' && component.state !== 'disabled' && onRepair
-            const state = t('health.state.' + component.state)
-            return h(SettingRow, { key, label: t('health.component.' + key), hint: repair ? state : null },
-              repair ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => onRepair(component.action) }, t('health.action.' + component.action))
-                : h('span', { className: 'dsh-memory-muted' }, state))
-          })),
+        h(ActivityDisclosure, { title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok', initialOpen: health.status === 'attention' },
+          unavailable ? null : issues, sections,
           h('div', { className: 'dsh-memory-detail-actions' },
-            h('p', { className: 'dsh-memory-help' }, t('health.hint')),
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: download }, t('health.download')))),
-        issues.length ? h('ul', { className: 'dsh-memory-activity-issues', role: 'status' },
-          issues.map(code => h('li', { key: code }, t('health.' + code),
-            code === 'corrupt-lines' && health.counts?.corruptLines ? ' ' + t('health.corrupt', { count: health.counts.corruptLines }) : null))) : null)
+            h('button', { type: 'button', className: 'dsh-memory-button', title: t('health.hint'), onClick: download }, t('health.download')))),
+        unavailable ? issues : null)
     }
 
-    function SemanticModelControls({ call, initial, t }) {
+    function SemanticModelControls({ call, initial, t, focusRef }) {
       const [status, setStatus] = React.useState(initial)
       const [folder, setFolder] = React.useState('')
       const [busy, setBusy] = React.useState('')
@@ -3119,7 +3258,7 @@ window.__ModuleLoader__.load({
       const value = t('recall.semantic.' + (status?.state ?? 'idle'))
       if (!call || status?.state === 'disabled') return h(ActivityDisclosure, { title, value })
       const progress = status?.progress
-      return h(ActivityDisclosure, { title, value, warning: !!status?.error || status?.state === 'failed' },
+      return h(ActivityDisclosure, { title, value, warning: !!status?.error || status?.state === 'failed', focusRef },
         progress?.total ? h('p', { className: 'dsh-memory-muted', role: 'status' },
           t('recall.model.progress', { file: progress.asset ?? '', done: String(progress.downloaded ?? 0), total: String(progress.total) })) : null,
         progress?.total ? h('progress', { max: progress.total, value: Math.min(progress.total, progress.downloaded ?? 0), 'aria-label': t('recall.semantic') }) : null,
@@ -3163,6 +3302,15 @@ window.__ModuleLoader__.load({
       const [page, setPage] = React.useState(0)
       const [pageSize, setPageSize] = React.useState(10)
       const [view, setView] = React.useState('activity')
+      const [healthTarget, setHealthTarget] = React.useState(null)
+      const focusHealthTarget = React.useCallback(node => {
+        if (!node) return
+        if (node.tagName === 'DETAILS') node.open = true
+        const control = node.querySelector(':scope > summary') ?? node
+        control.scrollIntoView({ block: 'nearest' })
+        control.focus({ preventScroll: true })
+        setHealthTarget(null)
+      }, [])
       const [library, setLibrary] = React.useState(null)
       const [libraryLoading, setLibraryLoading] = React.useState(false)
       const [libraryError, setLibraryError] = React.useState('')
@@ -3297,7 +3445,7 @@ window.__ModuleLoader__.load({
             const stats = await call('stats', { scope })
             if (!disposed) setData(current => current?.stats && current.scope === scope
               ? { ...current, stats: { ...current.stats,
-                captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
+                idleMaintenance: stats?.idleMaintenance, captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
               : current)
           } catch {
             // A periodic storage read must not clear the existing activity view.
@@ -3592,22 +3740,22 @@ window.__ModuleLoader__.load({
         key: item.value, type: 'button', className: 'dsh-memory-view-tab',
         'aria-current': item.active ? 'page' : undefined,
         'data-active': item.active ? 'true' : 'false',
-        onClick: () => setView(item.value),
+        onClick: () => { setHealthTarget(null); setView(item.value) },
       }, item.label)))
       const viewTabs = h('div', { className: 'dsh-memory-navigation' },
         navButtons(sections.map(item => ({ value: item.views[0], label: t('section.' + item.key), active: item.key === section.key })), t('nav.sections')),
         section.views.length > 1 ? navButtons(section.views.map(value => ({ value, label: t('view.' + value), active: view === value })), t('section.' + section.key), true) : null)
       const pageTop = h('div', { className: 'dsh-memory-page-top' }, header, viewTabs)
-      const repairHealth = action => {
-        if (action === 'capture') setView('capture')
-        else if (action === 'obsidian') setView('obsidian')
-        else if (action === 'model' && call) {
-          setView('activity')
-          call('semanticModel', { action: 'prepare' }).then(() => load()).catch(value => setError(messageOf(value)))
-        }
+      const navigateHealth = target => {
+        const destination = { extraction: 'activity', semantic: 'activity', capture: 'capture',
+          index: 'capture', injection: 'capture', sync: 'obsidian' }[target]
+        if (!destination) return
+        setHealthTarget(target)
+        setView(destination)
       }
+      const healthRef = target => target === healthTarget ? focusHealthTarget : null
 
-      if (stats?.health?.status === 'unavailable') return h('div', { className: 'dsh-memory-root' }, header, h(HealthStatus, { health: stats.health, t, onRepair: repairHealth }))
+      if (stats?.health?.status === 'unavailable') return h('div', { className: 'dsh-memory-root' }, header, h(HealthStatus, { health: stats.health, t }))
 
       if (view === 'brief') {
         return h('div', { className: 'dsh-memory-root' }, pageTop,
@@ -3627,10 +3775,11 @@ window.__ModuleLoader__.load({
             h(ActivityTrends, { stats, activity: data?.activity, t, locale }),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
-              h(ExtractionStatus, { stats, call, t, locale, onSaved: load }),
+              stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
+              h(ExtractionStatus, { stats, call, t, locale, onSaved: load, focusRef: healthRef('extraction') }),
               h(RecallReport, { report: activeSessionPanel?.report ?? null, t, locale, call, onSaved: reloadAfterRecallChange }),
-              h(HealthStatus, { health: stats.health, capture: stats.capture, t, onRepair: repairHealth }),
-              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t }) : null)) : null)
+              h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
+              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null)) : null)
       }
 
       if (view === 'profile') {
@@ -3664,7 +3813,8 @@ window.__ModuleLoader__.load({
           pageTop,
           notice === '' ? null : h('p', { className: 'dsh-memory-notice', role: 'status' }, notice),
           error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error),
-          h(SettingsCard, { stats, call, t, onSaved: load, group: view, onRebuild: rebuild, rebuilding: busy === 'rebuild', actionBusy: busy !== '' }))
+          h(SettingsCard, { stats, call, t, onSaved: load, group: view, onRebuild: rebuild, rebuilding: busy === 'rebuild',
+            actionBusy: busy !== '', focusRef: healthRef }))
       }
 
       const suggestionItems = topicSuggestions !== null && Array.isArray(topicSuggestions.suggestions) ? topicSuggestions.suggestions : []

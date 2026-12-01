@@ -1,6 +1,6 @@
 import { hotRecord } from './cache-records.js'
 import { isValidProjectKey } from './paths.js'
-import { looksSensitive } from './records.js'
+import { directQuoteRef } from './records.js'
 import { MemoryIndex } from './search.js'
 
 /**
@@ -33,11 +33,7 @@ export class SourceCandidateIndex {
       if (record.evidenceRole !== 'user' || record.quoted || !record.captureTaskId ||
           !record.captureKey?.startsWith(record.captureTaskId + ':')) continue
       const refs = Array.isArray(record.sourceRefs) ? record.sourceRefs : []
-      const excerpts = refs.filter(ref => ref?.role === 'user' && ref.sourceKind === 'user' &&
-        typeof ref.sourceId === 'string' && typeof ref.excerpt === 'string' &&
-        Number.isSafeInteger(ref.from) && ref.from >= 0 && Number.isSafeInteger(ref.to) &&
-        ref.to > ref.from && ref.to - ref.from <= 240 && ref.excerpt.length === ref.to - ref.from &&
-        !looksSensitive(ref.excerpt)).map(ref => ref.excerpt)
+      const excerpts = refs.filter(directQuoteRef).map(ref => ref.excerpt)
       if (!excerpts.length) continue
       cached.index.upsert({
         id:meta.id,kind:meta.kind,scope:'project',projectKey,status:'active',

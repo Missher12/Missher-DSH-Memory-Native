@@ -157,3 +157,42 @@ test('ordinary short decisions use the normal budget; questions and an opt-out d
     if (task) { assert.equal(task.explicit, false); assert.equal(task.attempts, 0); assert.equal(task.status, 'pending') }
   }
 })
+
+test('project brief preserves an authorized message reference when capture finds the same sentence twice', async t => {
+  const { createPanelBackend } = await import('../host/remote.js')
+  const { ProjectTopics } = await import('../host/project-topics.js')
+  const { blockSourceRecall } = await import('../host/capture-journal.js')
+  const root = mkdtempSync(join(tmpdir(), 'memory-ambiguous-quote-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const statement = '潮汐快照保留十八天。', other = '潮汐快照使用晨间窗口。'
+  const text = statement + statement + other
+  const { store, pipeline, task, holder, sources } = await pending(root, [{ role: 'user', text }])
+  t.after(() => pipeline.dispose())
+  const source = sources[0]
+  await apply(root, task, pipeline, holder, { kind: 'fact', scope: 'project', topic: '潮汐快照',
+    content: statement, confidence: .95, quotes: [{ sourceId: source.id, text: statement }] }, [source.id])
+  const [record] = store.listAll(), ref = record.sourceRefs[0]
+  assert.equal(ref.messageId, source.messageId)
+  assert.equal(ref.excerpt, undefined)
+  const projectKey = record.projectKey
+  assert.ok(store.write({ kind: 'fact', scope: 'project', projectKey, topic: record.topic,
+    content: other, evidenceRole: 'user', sourceRefs: [{ ...ref, from: text.indexOf(other), to: text.length, excerpt: other }] }).ok)
+  const topics = new ProjectTopics(store)
+  t.after(() => topics.dispose())
+  await topics.organize(() => true)
+  const panel = createPanelBackend({ root, store, projectTopics: topics })
+  const find = () => panel.projectBrief({ projectKey }).sections.flatMap(s => s.items).find(row => row.id === record.id)
+  const home = find()
+  assert.equal(home.sourceRefs.length, 1)
+  const shown = home.sourceRefs[0]
+  assert.deepEqual([shown.sourceId, shown.sessionId, shown.messageId, shown.role, shown.sourceKind],
+    [source.id, source.sessionId, source.messageId, 'user', 'user'])
+  assert.equal(shown.excerpt, undefined)
+  assert.equal(shown.from, undefined)
+  assert.equal(shown.to, undefined)
+  assert.equal(home.relatedTopic, undefined)
+  assert.equal(panel.projectBrief({ projectKey, relatedTo: record.id }).total, 0)
+  blockSourceRecall(root, record)
+  assert.equal(find().content, statement)
+  assert.deepEqual(find().sourceRefs, [])
+})

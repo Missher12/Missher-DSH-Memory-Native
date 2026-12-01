@@ -123,6 +123,8 @@ export function createPanelBackend(options) {
     getGraphRecords: typeof options.getGraphRecords === 'function' ? options.getGraphRecords : null,
     root: options.root ?? null,
     syncService: options.obsidianSync ?? null,
+    projectTopics: options.projectTopics,
+    getIdleStatus: options.getIdleStatus,
     getLastInjection: typeof options.getLastInjection === 'function' ? options.getLastInjection : null,
     getContextUsage: options.getContextUsage,
     getLastExtraction: typeof options.getLastExtraction === 'function' ? options.getLastExtraction : null,

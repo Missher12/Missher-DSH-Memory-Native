@@ -10,6 +10,9 @@
  */
 
 import { readdirSync, readFileSync, rmSync, lstatSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
+import { checkMaintenance } from './idle-maintenance.js'
 import { join } from 'node:path'
 import { hasBackupCheckpoint, readBackupManifest, verifyBackup } from './backup.js'
 import { atomicWritePrivate } from './persistence.js'
@@ -35,20 +38,22 @@ function listBackups(root) {
   return entries.sort((a, b) => b.time - a.time)
 }
 
-async function* verifiedBackupsByFormat(entries) {
+async function* verifiedBackupsByFormat(entries, shouldContinue) {
   const found = new Set()
   for (const { path, directory } of entries) {
+    checkMaintenance(shouldContinue)
     if (!directory || !path.endsWith('.backup')) continue
     try {
       const version = readBackupManifest(path).version
       const compatible = version !== 4
       if (found.has(compatible)) continue
-      const manifest = await verifyBackup(path)
+      const manifest = await verifyBackup(path, shouldContinue)
       if (manifest.version !== version) continue
       found.add(compatible)
       yield { path, time: manifest.createdAt, compatible }
       if (found.size === 2) return
-    } catch {
+    } catch (error) {
+      if (error?.code === 'maintenance-paused') throw error
       // A damaged or unreadable snapshot cannot establish recovery coverage.
     }
   }
@@ -60,16 +65,19 @@ export async function newestBackupTime(root) {
 }
 
 /** Keep protected recovery points, then fill the remaining slots by recency. */
-export function pruneBackups(root, keep, ...preserve) {
+function obsoleteBackups(root, keep, preserve) {
   const entries = listBackups(root)
   const retained = new Set(preserve.filter(Boolean))
   for (const entry of entries) {
     if (retained.size >= keep) break
     retained.add(entry.path)
   }
+  return entries.filter(entry => !retained.has(entry.path))
+}
+
+export function pruneBackups(root, keep, ...preserve) {
   let removed = 0
-  for (const entry of entries) {
-    if (retained.has(entry.path)) continue
+  for (const entry of obsoleteBackups(root, keep, preserve)) {
     try {
       rmSync(entry.path, { recursive: entry.directory })
       removed += 1
@@ -102,45 +110,64 @@ export async function runMaintenance(options) {
     return summary
   }
 
+  const { shouldContinue } = options
+  checkMaintenance(shouldContinue)
+  let scanned = 0, batchStart = performance.now()
   const episodeDays = config?.retention?.episodeDays ?? 90
   if (episodeDays > 0) {
     const scopes = [{ scope: 'global', projectKey: null }]
     for (const projectKey of store.listProjects()) scopes.push({ scope: 'project', projectKey })
     for (const scope of scopes) {
-      for (const record of store.list(scope.scope, scope.projectKey)) {
+      for (const record of store.recordsInScope(scope.scope, scope.projectKey)) {
+        if (++scanned % 32 === 0 || performance.now() - batchStart >= 12) {
+          await yieldToHost()
+          checkMaintenance(shouldContinue)
+          batchStart = performance.now()
+        }
         if (record.kind !== 'episode' || record.status !== 'active') continue
         if (record.pinned === true) continue
         if ((record.confidence ?? 0.5) >= 0.75) continue
         const age = now - (record.updatedAt ?? record.observedAt ?? now)
         if (age <= episodeDays * DAY_MS) continue
-        const updated = store.update(record.id, { status: 'archived' }, [scope])
+        const updated = store.update(record.id, { status: 'archived' }, [scope], { expectedRevision: record.revision })
         if (updated !== undefined) summary.archived += 1
       }
     }
   }
 
   const recoveryPoints = []
-  for await (const backup of verifiedBackupsByFormat(listBackups(store.root))) recoveryPoints.push(backup)
+  for await (const backup of verifiedBackupsByFormat(listBackups(store.root), shouldContinue)) recoveryPoints.push(backup)
   const compatible = recoveryPoints.find(backup => backup.compatible)
   let newest = recoveryPoints[0]
   const pendingFormat = hasBackupCheckpoint(store.root) ? 'compatible'
     : hasBackupCheckpoint(store.root, 'fast') ? 'fast' : null
   if (pendingFormat !== null || !compatible || now < compatible.time || now - compatible.time > DAY_MS) {
     try {
-      const path = await store.backup(pendingFormat ?? 'compatible')
+      checkMaintenance(shouldContinue)
+      const path = await store.backup(pendingFormat ?? 'compatible', shouldContinue)
       newest = { path, compatible: readBackupManifest(path).version !== 4 }
       summary.backedUp = path
     } catch (error) {
+      if (error?.code === 'maintenance-paused') throw error
       summary.backupError = error?.code === 'backup-source-changed'
         ? { code: 'backup-source-changed', message: '记忆在备份期间有更新，稍后会复用已核验的文件继续备份。' }
         : { code: 'backup-failed', message: '完整备份未完成，已有备份保留。请稍后重试或检查磁盘与文件权限。' }
     }
   }
+  checkMaintenance(shouldContinue)
   if (!summary.backupError) {
     const keep = config?.maintenance?.backupKeep ?? 7
     const fallback = keep > 1 && newest && recoveryPoints.find(backup => backup.compatible !== newest.compatible)
-    summary.pruned = pruneBackups(store.root, keep, newest?.path, fallback?.path)
+    for (const entry of obsoleteBackups(store.root, keep, [newest?.path, fallback?.path])) {
+      checkMaintenance(shouldContinue)
+      try {
+        await rm(entry.path, { recursive: entry.directory })
+        summary.pruned++
+      } catch { /* Keep unreadable snapshots for the next pass. */ }
+    }
   }
+  await options.maintainSources?.(shouldContinue)
+  checkMaintenance(shouldContinue)
   writeSummary(store.root, summary)
   options.logger?.info?.(`[dsh-memory] maintenance: archived=${summary.archived} backup=${summary.backedUp === null ? 'skip' : 'ok'} pruned=${summary.pruned}`)
   return summary

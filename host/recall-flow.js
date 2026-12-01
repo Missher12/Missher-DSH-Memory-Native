@@ -5,7 +5,7 @@ import { selectOpeningBrief } from './project-brief.js'
 import { describeQuantities, quantityEvidence, quantityProofKey, quantityResultCovered, unsupportedQuantityResult } from './quantity-recall.js'
 import { deliveredDiscountFact, describeDiscount, discountEvidenceRows, findDiscountEvidence } from './purchase-recall.js'
 import { recallReportReferences, recallReportSessionKey } from './recall-reports.js'
-import { adaptiveInjectionBudget, classifyRecallHits, compileMemoryContext, conflictsRecallProject, explicitlyAsksCurrentTime, formatMemoryLine, hasContentMatch, isEffectiveAt, isFollowUpQuery, isHistoricalQuery, isPreferenceQuery, isQualifiedValueCandidate, matchesRecallAttribute, matchesRecallEntity, rankHits, recallAnchorTerms, recallDecisionAnswer, recallHasDecisionReasonEvidence, recallHasHandoffEvidence, recallNamedProjectTerms, recallSubjectTerms, recallQueryPlan, recallRelationAnswer, recallTimeIntent } from './recall.js'
+import { adaptiveInjectionBudget, classifyRecallHits, compileMemoryContext, conflictsRecallProject, explicitlyAsksCurrentTime, formatMemoryLine, hasContentMatch, isEffectiveAt, isFollowUpQuery, isHistoricalQuery, isPreferenceQuery, isQualifiedValueCandidate, matchesRecallAttribute, matchesRecallEntity, matchesResponseStylePreference, rankHits, recallAnchorTerms, recallDecisionAnswer, recallHasDecisionReasonEvidence, recallHasHandoffEvidence, recallNamedProjectTerms, recallSubjectTerms, recallQueryPlan, recallRelationAnswer, recallTimeIntent } from './recall.js'
 import { agreedCalendarDate, calendarDateKey, calendarEventEvidence, calendarEventWindow, calendarIntervalFromProofs, calendarOrderDateKey, calendarOrderEvidence, calendarOrderPeriod, calendarParticipant, calendarParticipantAnchor, calendarWindowEvidence, preferCalendarOrderEvidence } from './calendar-recall.js'
 import { openTimelineQuery, retrieveTimeline } from './timeline-recall.js'
 import { marketSalesQuery, retrieveMarketSales } from './market-sales-recall.js'
@@ -507,7 +507,7 @@ export function slotEvidence(plan, hits, hasSubquestions) {
       if (anchors.length === 0 && subjects.length > 0) {
         const text = String(evidenceHit.record.content).toLowerCase()
         const matched = subjects.filter(term => text.includes(term.toLowerCase())).length
-        if (matched / subjects.length < 0.6) return false
+        if (matched / subjects.length < 0.6 && !matchesResponseStylePreference(evidenceHit.record, slot.query)) return false
       }
       return (anchors.length === 0 || matchesRecallEntity(evidenceHit, anchors)) &&
         matchesRecallAttribute(evidenceHit, slot.query, slot.detail, anchors)
@@ -874,7 +874,7 @@ function verifiedKnowledgeConflicts(conflicts, hitsById) {
 
 export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, passageIndex,
   recallReportStore, capture, knowledgeIndex, sourceIndex, semanticIndex, hookHealth,
-  recallObserver, resolveSessionProjectKey }) {
+  onSessionActivity, recallObserver, resolveSessionProjectKey }) {
   const config = new Proxy({}, { get: (_target, key) => getConfig()?.[key] })
   let lastInjection = null
   let recallAttempts = 0
@@ -911,6 +911,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
   try {
     ctx.on('session/event', (session, event) => {
       hookHealth.events++
+      if (['turn/start', 'turn/end', 'user/message', 'approval/asked', 'approval/decided'].includes(event?.type)) onSessionActivity?.()
       try {
         completeRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, session, event,
           (sessionId, report) => recallReportStore.write(sessionId, report.projectKey, report), ctx.logger)
@@ -928,6 +929,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     hookHealth.sessionEventRegistered = true
   } catch { hookHealth.sessionEventRegistered = false }
 
+  try { ctx.on('agent/status', () => onSessionActivity?.(), { global: true }) } catch {}
   try {
     ctx.on('agent/pre-step', async (payload, next) => {
     const payloadMessages = Array.isArray(payload?.messages) ? payload.messages : []

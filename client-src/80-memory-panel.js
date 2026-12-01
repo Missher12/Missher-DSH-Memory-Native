@@ -23,6 +23,15 @@
       const [page, setPage] = React.useState(0)
       const [pageSize, setPageSize] = React.useState(10)
       const [view, setView] = React.useState('activity')
+      const [healthTarget, setHealthTarget] = React.useState(null)
+      const focusHealthTarget = React.useCallback(node => {
+        if (!node) return
+        if (node.tagName === 'DETAILS') node.open = true
+        const control = node.querySelector(':scope > summary') ?? node
+        control.scrollIntoView({ block: 'nearest' })
+        control.focus({ preventScroll: true })
+        setHealthTarget(null)
+      }, [])
       const [library, setLibrary] = React.useState(null)
       const [libraryLoading, setLibraryLoading] = React.useState(false)
       const [libraryError, setLibraryError] = React.useState('')
@@ -157,7 +166,7 @@
             const stats = await call('stats', { scope })
             if (!disposed) setData(current => current?.stats && current.scope === scope
               ? { ...current, stats: { ...current.stats,
-                captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
+                idleMaintenance: stats?.idleMaintenance, captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
               : current)
           } catch {
             // A periodic storage read must not clear the existing activity view.
@@ -452,22 +461,22 @@
         key: item.value, type: 'button', className: 'dsh-memory-view-tab',
         'aria-current': item.active ? 'page' : undefined,
         'data-active': item.active ? 'true' : 'false',
-        onClick: () => setView(item.value),
+        onClick: () => { setHealthTarget(null); setView(item.value) },
       }, item.label)))
       const viewTabs = h('div', { className: 'dsh-memory-navigation' },
         navButtons(sections.map(item => ({ value: item.views[0], label: t('section.' + item.key), active: item.key === section.key })), t('nav.sections')),
         section.views.length > 1 ? navButtons(section.views.map(value => ({ value, label: t('view.' + value), active: view === value })), t('section.' + section.key), true) : null)
       const pageTop = h('div', { className: 'dsh-memory-page-top' }, header, viewTabs)
-      const repairHealth = action => {
-        if (action === 'capture') setView('capture')
-        else if (action === 'obsidian') setView('obsidian')
-        else if (action === 'model' && call) {
-          setView('activity')
-          call('semanticModel', { action: 'prepare' }).then(() => load()).catch(value => setError(messageOf(value)))
-        }
+      const navigateHealth = target => {
+        const destination = { extraction: 'activity', semantic: 'activity', capture: 'capture',
+          index: 'capture', injection: 'capture', sync: 'obsidian' }[target]
+        if (!destination) return
+        setHealthTarget(target)
+        setView(destination)
       }
+      const healthRef = target => target === healthTarget ? focusHealthTarget : null
 
-      if (stats?.health?.status === 'unavailable') return h('div', { className: 'dsh-memory-root' }, header, h(HealthStatus, { health: stats.health, t, onRepair: repairHealth }))
+      if (stats?.health?.status === 'unavailable') return h('div', { className: 'dsh-memory-root' }, header, h(HealthStatus, { health: stats.health, t }))
 
       if (view === 'brief') {
         return h('div', { className: 'dsh-memory-root' }, pageTop,
@@ -487,10 +496,11 @@
             h(ActivityTrends, { stats, activity: data?.activity, t, locale }),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
-              h(ExtractionStatus, { stats, call, t, locale, onSaved: load }),
+              stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
+              h(ExtractionStatus, { stats, call, t, locale, onSaved: load, focusRef: healthRef('extraction') }),
               h(RecallReport, { report: activeSessionPanel?.report ?? null, t, locale, call, onSaved: reloadAfterRecallChange }),
-              h(HealthStatus, { health: stats.health, capture: stats.capture, t, onRepair: repairHealth }),
-              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t }) : null)) : null)
+              h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
+              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null)) : null)
       }
 
       if (view === 'profile') {
@@ -524,7 +534,8 @@
           pageTop,
           notice === '' ? null : h('p', { className: 'dsh-memory-notice', role: 'status' }, notice),
           error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error),
-          h(SettingsCard, { stats, call, t, onSaved: load, group: view, onRebuild: rebuild, rebuilding: busy === 'rebuild', actionBusy: busy !== '' }))
+          h(SettingsCard, { stats, call, t, onSaved: load, group: view, onRebuild: rebuild, rebuilding: busy === 'rebuild',
+            actionBusy: busy !== '', focusRef: healthRef }))
       }
 
       const suggestionItems = topicSuggestions !== null && Array.isArray(topicSuggestions.suggestions) ? topicSuggestions.suggestions : []

@@ -86,6 +86,18 @@ function normalizeTags(tags) {
   return out
 }
 
+export function directQuoteRef(ref) {
+  return ref?.role === 'user' && ref.sourceKind === 'user' && typeof ref.sourceId === 'string' &&
+    Number.isSafeInteger(ref.from) && ref.from >= 0 && Number.isSafeInteger(ref.to) &&
+    ref.to > ref.from && ref.to - ref.from <= 240 && typeof ref.excerpt === 'string' &&
+    ref.excerpt.length === ref.to - ref.from && !looksSensitive(ref.excerpt)
+}
+
+export function matchesSourceMessage(ref, source) {
+  return source != null && source.id === ref.sourceId && source.role === ref.role && source.sourceKind === ref.sourceKind &&
+    source.sessionId === ref.sessionId && (source.messageId ?? null) === (ref.messageId ?? null)
+}
+
 export function normalizeSourceRefs(refs) {
   if (!Array.isArray(refs)) return []
   const out = []

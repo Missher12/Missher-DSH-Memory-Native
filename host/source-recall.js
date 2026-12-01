@@ -1,6 +1,6 @@
 import { recallTaskLookup, readRecallSource } from './capture-journal.js'
 import { matchesRecallAttribute, recallSubjectTerms } from './recall.js'
-import { looksSensitive } from './records.js'
+import { directQuoteRef, matchesSourceMessage } from './records.js'
 import { analyzeUserMessageControls } from './user-controls.js'
 import { sourceAvailableAt, sourceTimeReference } from './source-time.js'
 import { sourceSentences, withoutEvidencePreface } from './sentences.js'
@@ -248,9 +248,7 @@ export function sourceResolver(root, store, projectKey, now) {
           record.evidenceRole !== 'user' || record.quoted || !record.captureTaskId ||
           !record.captureKey?.startsWith(record.captureTaskId + ':')) continue
       for (const ref of record.sourceRefs ?? []) {
-        if (ref.role !== 'user' || ref.sourceKind !== 'user' ||
-            !Number.isSafeInteger(ref.from) || ref.from < 0 || !Number.isSafeInteger(ref.to) ||
-            ref.to <= ref.from || ref.to - ref.from > 240 || !ref.excerpt || looksSensitive(ref.excerpt)) continue
+        if (!directQuoteRef(ref)) continue
         const key = record.captureTaskId + '/' + ref.sourceId
         if (!sources.has(key)) {
           if (remaining <= 0) continue
@@ -262,8 +260,7 @@ export function sourceResolver(root, store, projectKey, now) {
         const {source, task} = verified
         if (!task.sourceGrants?.some(g => g.id === record.id && g.revision === record.revision &&
             g.hash === record.contentHash && g.sourceId === ref.sourceId && g.from === ref.from && g.to === ref.to)) continue
-        if (source.sessionId !== ref.sessionId || (source.messageId ?? null) !== (ref.messageId ?? null) ||
-            source.text.slice(ref.from,ref.to) !== ref.excerpt || analyzeUserMessageControls(source.text).noSaveDirective ||
+        if (!matchesSourceMessage(ref, source) || source.text.slice(ref.from, ref.to) !== ref.excerpt || analyzeUserMessageControls(source.text).noSaveDirective ||
             !task.segment?.entries?.some(e => e.sourceId === ref.sourceId && e.from <= ref.from && e.to >= ref.to)) continue
         const timing = sourceTimeReference(source)
         if (!sourceAvailableAt(timing, now)) continue

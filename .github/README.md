@@ -18,7 +18,7 @@
 ---
 
 <!-- current-source -->
-当前开发源码：**1.10.5** · [分支 `codex/memory-evidence-navigation`](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation)。[同版正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.10.5)。
+开发版 **1.11.1** · [维护分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式版下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest)
 <!-- /current-source -->
 
 ## 功能一览
@@ -32,9 +32,9 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.10.5) 下载对应版本的 `.tgz` 安装包。
-2. 在 DSH **插件 → 添加插件** 中选择下载的文件，安装并启用；按宿主提示重新加载或正常重启。
-3. 打开 **设置 → 记忆**，检查自动捕获与注入设置，再浏览已有记忆。
+1. 从 [Releases](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest) 下载对应版本的 `.tgz` 安装包。
+2. 在 DSH **插件 → 添加插件** 中选择下载的文件，安装并启用。
+3. 打开 **设置 → 记忆 → 活动**。升级后从「运行状态」导出诊断摘要核对 `version`。如果还显示旧版本，完整退出并重新打开 DSH 后再核对。
 
 <!-- visual-guide -->
 <a id="visual-guide"></a>

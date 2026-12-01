@@ -144,3 +144,21 @@ test('a recent packed knowledge backup does not postpone the daily compatible ba
   assert.equal((await verifyBackup(result.backedUp)).version, 2)
   assert.deepEqual(readdirSync(join(root, 'backups')).sort(), [basename(fast), basename(result.backedUp)].sort())
 })
+
+test('a second writer pinning an episode after the scan wins over stale archival', async t => {
+  const { root, store, config } = setup(t)
+  const scopes = [{ scope: 'project', projectKey: KEY }]
+  const row = writeEpisode(store, '归档前有人改为置顶的旧记录。', { now: NOW - 200 * DAY })
+  const other = new MemoryStore({ root }).open()
+  const update = store.update.bind(store)
+  store.update = (...args) => {
+    other.update(row.id, { pinned: true }, scopes)
+    return update(...args)
+  }
+  const result = await runMaintenance({ store, config, now: NOW })
+  assert.equal(result.archived, 0)
+  const live = new MemoryStore({ root }).open().find(row.id, scopes)
+  assert.equal(live.pinned, true)
+  assert.equal(live.status, 'active')
+  assert.equal(live.revision, 2)
+})

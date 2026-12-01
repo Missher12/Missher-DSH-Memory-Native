@@ -2052,6 +2052,57 @@ test('a preference question matches its requested category instead of the common
   assert.equal(report.covered.length,1)
 })
 
+test('an explicit answer-style question recalls the saved preference without requiring the category label in its text', async t => {
+  const { ask, panel } = await setup(t, [
+    { id: 'mem_answer_style', kind: 'preference', scope: 'global', content: '用户偏好简短的中文回答。' },
+    { id: 'mem_color_pref', kind: 'preference', scope: 'global', content: '用户偏好浅色界面。' },
+    { id: 'mem_answer_time', kind: 'preference', scope: 'global', content: '用户偏好第二天早上回答消息。' },
+    { id: 'mem_answer_count', content: '统计最后一列记录回答次数。' },
+    { id: 'mem_foreign_style', kind: 'preference', projectKey: 'other-project', content: '用户偏好回答时加白榆编号。' },
+  ])
+  const question = '用户偏好什么回答风格？'
+  const block = await ask(question)
+  assert.match(block, /简短的中文回答/u)
+  assert.doesNotMatch(block, /浅色界面|第二天早上|回答次数|白榆编号/u)
+  const { lastRecall } = await panel('stats', { scope: 'global', sessionId: 'session-integration' })
+  assert.deepEqual(lastRecall.covered.flatMap(item => item.evidence.map(evidence => evidence.id)), ['mem_answer_style'])
+  await panel('removeMemory', { scope: 'global', id: 'mem_answer_style' })
+  assert.equal(await ask(question, 'after-forget'), '')
+})
+
+test('a snapshot keeps its named subject across paraphrased clock, retention and reason questions', async t => {
+  const { ask, panel } = await setup(t, [
+    { id: 'mem_snapshot_clock', content: '雾汀账本的方案快照每天 04:23 开始。' },
+    { id: 'mem_snapshot_retention', content: '雾汀账本的方案快照生成文件保留 37 天。' },
+    { id: 'mem_snapshot_reason', kind: 'decision', content: '雾汀账本把方案快照改到清晨，是为了避开夜间批量索引和日志轮转争用磁盘带宽。' },
+    { id: 'mem_unrelated_retention', content: '雾汀账本的审计日志保留 71 天。' },
+    { id: 'mem_other_snapshot', content: '沙岛账本的方案快照每天 11:20 开始。' },
+    { id: 'mem_longer_snapshot_name', content: '新雾汀账本的方案快照每天 14:11 开始。' },
+  ])
+  const block = await ask('雾汀账本方案快照现在安排在一天中的哪个时刻、生成文件会留存多少天、当初挪时间是出于什么考虑？不要调用工具，不要保存或提炼本轮问答。')
+  assert.match(block, /04:23/u)
+  assert.match(block, /37 天/u)
+  assert.match(block, /夜间批量索引和日志轮转争用磁盘带宽/u)
+  assert.doesNotMatch(block, /71 天|11:20|14:11/u)
+  const { lastRecall } = await panel('stats', { sessionId: 'session-integration' })
+  assert.equal(lastRecall.questions.length, 3)
+  for (const [index, id] of ['mem_snapshot_clock', 'mem_snapshot_retention', 'mem_snapshot_reason'].entries()) {
+    assert.ok(lastRecall.questions[index].injected.some(item => item.id === id))
+  }
+})
+
+test('a possessive reply-style question can recall a saved preference for simple answers with elaboration on request', async t => {
+  const trace = []
+  const { ask } = await setup(t, [
+    { id: 'mem_reply_style', kind: 'preference', content: '用户偏好先用简单易懂的方式回答，我要求时再深入。' },
+    { id: 'mem_reply_time', kind: 'preference', scope: 'global', content: '用户偏好第二天早上回答消息。' },
+    { id: 'mem_reply_style_foreign', kind: 'preference', projectKey: 'another-project', content: '用户偏好正式地回答，并以白榆编号开头。' },
+  ], undefined, { recallObserver: event => trace.push(event) })
+  const block = await ask('我偏好的回答风格是什么？没有依据就说不知道。请只根据已有记忆回答。不要调用工具，不要保存或提炼本轮问答。')
+  assert.match(block, /简单易懂.{0,20}要求时再深入/u, JSON.stringify(trace))
+  assert.doesNotMatch(block, /第二天早上|白榆编号/u)
+})
+
 test('an explicitly different project name blocks otherwise matching evidence while unnamed facts remain usable',async t=>{
   const query='霁海项目的离线构建识别码是什么？'
   const other=await setup(t,[{id:'mem_other_named_project',content:'夜航项目的离线构建识别码是云雀六号。'}])

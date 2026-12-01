@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildKnowledgeGraph, listKnowledgeNotes, promoteMemoryToKnowledge } from '../host/knowledge.js'
+import { buildKnowledgeGraph, listKnowledgeNotes, parseKnowledgeNote, promoteMemoryToKnowledge } from '../host/knowledge.js'
+
+test('vendored frontmatter retains Node YAML binary properties', () => {
+  for (const [encoded, expected] of [['SGVsbG8=', 'Hello'], ['SGVsbG8_', 'Hello?']]) {
+    const note = parseKnowledgeNote(`---\ndsh_knowledge: true\nattachment: !!binary ${encoded}\n---\n# Subject\n`)
+    assert.deepEqual(note.data.attachment, Buffer.from(expected))
+  }
+})
 
 function record(id, overrides = {}) {
   return {

@@ -29,7 +29,10 @@ import { SourcePassageIndex } from './host/source-passages.js'
 import { SemanticRecallIndex } from './host/semantic-index.js'
 import { KnowledgeRecallIndex } from './host/knowledge-recall.js'
 import { mergeConfigObjects, readSettings, repairSettings, settingsToConfig, writeSettings } from './host/settings.js'
-import { runMaintenance } from './host/maintenance.js'
+import { hasBackupCheckpoint } from './host/backup.js'
+import { ProjectTopics } from './host/project-topics.js'
+import { createIdleMaintenance, hostWorkState } from './host/idle-maintenance.js'
+import { readMaintenance, runMaintenance } from './host/maintenance.js'
 import { PANEL_NAMESPACE } from './host/remote-contract.js'
 import { wirePanel } from './host/remote.js'
 import { openMemoryRuntime } from './host/startup.js'
@@ -162,6 +165,31 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
     }),
   })
 
+  const topics = new ProjectTopics(store)
+  let lastMaintenance = readMaintenance(root)
+  const idle = createIdleMaintenance({
+    state: () => hostWorkState(ctx),
+    enabled: () => !settingsIssue && config.maintenance.enabled,
+    organize: ready => topics.organize(ready),
+    needsOrganization: () => topics.dirty,
+    heavyDue: at => !lastMaintenance || lastMaintenance.skipped || lastMaintenance.backupError ||
+      hasBackupCheckpoint(root) || hasBackupCheckpoint(root, 'fast') || at < lastMaintenance.at ||
+      at - lastMaintenance.at >= config.maintenance.intervalHours * 3_600_000,
+    maintain: async ready => {
+      lastMaintenance = await runMaintenance({ store, config, logger: ctx.logger, shouldContinue: ready,
+        maintainSources: gate => capture.maintainInBackground(gate) })
+      if (lastMaintenance.backupError) throw new Error(lastMaintenance.backupError.message)
+    },
+    logger: ctx.logger,
+  })
+  const maintenanceTimer = setInterval(idle.tick, 30_000)
+  maintenanceTimer.unref?.()
+  ctx.effect(() => () => {
+    clearInterval(maintenanceTimer)
+    idle.dispose()
+    topics.dispose()
+  }, 'dsh-memory.maintenance')
+
   const applySettings = (patch, expected) => {
     const previousObsidian = config.obsidian
     const validateObsidian = ({ current, merged }) => {
@@ -180,7 +208,9 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
       ? repairSettings(root, patch, validateObsidian)
       : writeSettings(root, patch, expected, validateObsidian)
     if (saved?.settingsConflict) return saved
+    const wasEnabled = config.maintenance.enabled
     config = resolveConfig(mergeConfigObjects(rawConfig, settingsToConfig(saved)))
+    if (wasEnabled !== config.maintenance.enabled) idle.activity()
     settingsIssue = null
     capture.setConfig(config)
     if (previousObsidian?.autoSync !== config.obsidian?.autoSync || previousObsidian?.vaultPath !== config.obsidian?.vaultPath ||
@@ -199,7 +229,7 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
 
   recallFlow = createRecallFlow({ ctx, getConfig: () => config, root, store, index, runtime,
     passageIndex, recallReportStore, capture, knowledgeIndex, sourceIndex, semanticIndex, hookHealth,
-    recallObserver, resolveSessionProjectKey: sessionId => hostSessionProjectKey(ctx, sessionId) })
+    onSessionActivity: idle.activity, recallObserver, resolveSessionProjectKey: sessionId => hostSessionProjectKey(ctx, sessionId) })
   recallFlow.registerHooks()
 
   try {
@@ -228,31 +258,6 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
   // The resolved transport + one gateway self-invocation are written to
   // `panel-transport.json`, the only way to observe the RPC binding from
   // outside the Host process.
-  // Self-maintenance: archive stale low-confidence episodes, write a daily
-  // backup, prune old backups and record the run for the panel. Timers are
-  // unref'd so they never keep the process alive.
-  let maintenanceRunning = false
-  const runSelfMaintenance = async () => {
-    if (settingsIssue || maintenanceRunning) return
-    maintenanceRunning = true
-    try {
-      await runMaintenance({ store, config, logger: ctx.logger })
-      await capture.maintainInBackground()
-    } catch (error) {
-      ctx.logger?.warn?.(`[dsh-memory] maintenance failed: ${error instanceof Error ? error.message : String(error)}`)
-    } finally {
-      maintenanceRunning = false
-    }
-  }
-  const initialMaintenance = setTimeout(runSelfMaintenance, 4000)
-  initialMaintenance.unref?.()
-  const maintenanceTimer = setInterval(runSelfMaintenance, Math.max(1, config.maintenance.intervalHours) * 3_600_000)
-  maintenanceTimer.unref?.()
-  ctx.effect(() => () => {
-    clearTimeout(initialMaintenance)
-    clearInterval(maintenanceTimer)
-  }, 'dsh-memory.maintenance')
-
   // Resume capture tasks that were journaled before a restart. Tasks whose
   // request was already sent stay `unknown` and are never retried automatically.
   const receiptCleanupAbort = new AbortController()
@@ -288,6 +293,8 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
         : startLocalSharing({ root, profileIdentity: storage.identity }),
     synchronize: runtime.synchronize,
     getProfile: runtime.profile,
+    projectTopics: topics,
+    getIdleStatus: idle.status,
     getGraphRecords: runtime.graph,
     obsidianSync,
     getConfig: () => config,
@@ -307,7 +314,7 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
         storage: storageHealth,
         panel: panelHealth,
         hooks: hookHealth,
-        capture: { enabled: config.capture.enabled, ...counts },
+        capture: { enabled: config.capture.enabled, ...counts, stoppedPartial: snapshot.stoppedPartial },
         extraction: { enabled: config.capture.enabled, running: counts.running ?? 0, routeUnavailable,
           lastStatus: ['done', 'failed', 'partial', 'unknown'].includes(lastExtraction?.status) ? lastExtraction.status : null },
         lexical: { runs: recallFlow.getMetrics().lexicalRuns, failures: recallFlow.getMetrics().lexicalFailures },

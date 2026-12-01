@@ -33,6 +33,7 @@ import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 import { nextRevision } from './records.js'
 import { atomicWritePrivate, syncDirectory, truncateFile } from './persistence.js'
+import { readRevocationLedger } from './revocation-ledger.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { normalizeClientTimeZone, sourceEventSequence, sourceEventTime } from './source-time.js'
 import { normalizeUsage } from './capture-budget.js'
@@ -476,6 +477,14 @@ export function readTurnIntakes(root, { strict = false } = {}) {
   }
 }
 
+export function deniedSourceIds(root) {
+  const turns = readTurnIntakes(root, { strict: true })
+  if (turns.corrupt) throw new Error('原文禁存记录有未确认的条目，暂不能安全读取原文。')
+  const denied = noSaveSourceIds(turns.intakes)
+  for (const id of readRevocationLedger(root).deniedSources) denied.add(id)
+  return denied
+}
+
 export function noSaveSourceIds(intakes) {
   return new Set(intakes.filter(intake => intake.reason === NO_SAVE_REASON || intake.noSave === true)
     .flatMap(intake => Array.isArray(intake.sourceIds) ? intake.sourceIds : []))
@@ -556,6 +565,12 @@ export function reconcileReplacements(root, store, now = Date.now()) {
   return updated
 }
 
+/** Host-side error details do not settle a request that may have been sent. */
+export function captureResultUnconfirmed(task) {
+  return task.status === 'unknown' || ['requested', 'unknown'].includes(task.callState) ||
+    (task.status === 'failed' && task.callState === 'completed' && ['error', 'aborted'].includes(task.resultFinishKind))
+}
+
 /**
  * Mark interrupted tasks after a restart. A request already marked `requested`
  * may have been billed, so it becomes `unknown` and is never retried
@@ -566,9 +581,8 @@ export function recoverCaptureTasks(root) {
   const tasks = readCaptureTasks(root)
   let recovered = 0
   for (const task of tasks) {
-    if (task.status === 'failed' && task.callState === 'completed' && !task.resultFailureCode &&
-        ['error', 'aborted'].includes(task.resultFinishKind)) {
-      // Older builds had no proof that a host-side error ended the paid call.
+    if (task.status === 'failed' && task.callState === 'completed' && captureResultUnconfirmed(task)) {
+      // Older builds sometimes treated an error code as a completed call.
       updateCaptureTask(root, task.id, {
         status: 'unknown',
         callState: 'unknown',
@@ -699,15 +713,16 @@ export async function compressCaptureSourcesInBatches(root, shouldContinue) {
   let names
   try { names = await readdir(dir) }
   catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  if (!shouldContinue()) return
   const work = compressCaptureFiles(root, dir, names)
   let checked = 0, deadline = performance.now() + 12
   for (const _ of work) {
     if (++checked >= 32 || performance.now() >= deadline) {
       await yieldToHost()
+      if (!shouldContinue()) return
       checked = 0
       deadline = performance.now() + 12
     }
-    if (!shouldContinue()) return
   }
 }
 

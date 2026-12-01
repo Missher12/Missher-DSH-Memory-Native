@@ -145,11 +145,11 @@
       ]
     }
 
-    function ActivityDisclosure({ title, value, warning, children }) {
+    function ActivityDisclosure({ title, value, warning, children, focusRef, initialOpen }) {
       const attrs = { className: 'dsh-memory-activity-disclosure dsh-memory-disclosure' }
       const heading = h(ActivityHeading, { title, value, warning })
       if (children == null) return h('div', { className: 'dsh-memory-activity-line' }, heading)
-      return h('details', attrs,
+      return h('details', { ...attrs, ref: focusRef, open: initialOpen },
         h('summary', { className: 'dsh-memory-activity-line dsh-memory-disclosure-head' }, heading),
         h('div', { className: 'dsh-memory-activity-details' }, children))
     }
@@ -396,6 +396,7 @@
     }
 
     function ProjectBrief({ call, projectKeys, initialProject, t, locale }) {
+      const [relatedTo, setRelatedTo] = React.useState(null)
       const [project, setProject] = React.useState(initialProject ?? '')
       const [offset, setOffset] = React.useState(0)
       const [result, setResult] = React.useState(null)
@@ -410,21 +411,22 @@
         if (!call || !project) return undefined
         let cancelled = false
         setLoading(true); setError(''); setResult(null)
-        call('projectBrief', { projectKey: project, offset, limit: 40 })
+        call('projectBrief', { projectKey: project, relatedTo, offset, limit: 40 })
           .then(next => { if (!cancelled) setResult(next) })
           .catch(failure => { if (!cancelled) setError(messageOf(failure)) })
           .finally(() => { if (!cancelled) setLoading(false) })
         return () => { cancelled = true }
-      }, [call, project, offset, refresh])
+      }, [call, project, relatedTo, offset, refresh])
       const sectionNodes = (result?.sections ?? []).map(section => {
         const items = section.items.map(item => {
-          const statusKey = item.status !== 'active' ? 'status.' + item.status
+          const statusKey = item.conflict ? 'brief.conflict' : item.status !== 'active' ? 'status.' + item.status
             : Number.isFinite(item.validTo) && item.validTo <= Date.now() ? 'brief.expired'
               : Number.isFinite(item.validFrom) && item.validFrom > Date.now() ? 'brief.pending' : 'status.active'
           const sources = (item.sourceRefs ?? []).map((ref, index) => h('div', { key: index },
             ref.excerpt ? h('blockquote', null, ref.excerpt) : h('p', null, t('brief.noQuote')),
             h('p', { className: 'dsh-memory-muted' }, [ref.role === 'user' ? t('brief.user') : ref.role, ref.sessionId].filter(Boolean).join(' · '))))
-          return h('li', { key: item.id, className: 'dsh-memory-history-item' },
+          return h('li', { key: relatedTo ? JSON.stringify([item.id, item.content]) : item.id, className: 'dsh-memory-history-item' },
+            item.relatedTopic ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(item.id) } }, t('brief.related', { topic: item.relatedTopic })) : null,
             h('p', { className: 'dsh-memory-history-content' }, item.content),
             h('details', { className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
               h('summary', null,
@@ -442,9 +444,10 @@
       return h('section', { className: 'dsh-memory-brief' },
         h('div', { className: 'dsh-memory-brief-tools' },
           h(Field, { label: t('brief.project') },
-            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setProject(event.target.value); setOffset(0) } },
+            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setRelatedTo(null); setOffset(0) } },
               !project ? h('option', { value: '' }, t('brief.choose')) : null,
               options.map(key => h('option', { key, value: key }, key)))),
+          relatedTo ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(null) } }, t('brief.all')) : null,
           h('button', { type: 'button', className: 'dsh-memory-button', disabled: loading || !project, onClick: () => setRefresh(value => value + 1) }, t('actions.refresh'))),
         loading ? h('p', { role: 'status', className: 'dsh-memory-muted' }, t('list.loading')) : null,
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,

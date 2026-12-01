@@ -432,3 +432,55 @@ test('pre-step follows the selected model and does not inject after the host can
   assert.equal(providerCalls, 1)
   assert.equal(result.messages.some(message => message?.source?.kind === 'memory' && message?.source?.plugin === 'dsh-memory'), false)
 })
+
+test('plugin entry uses the idle timer, session activity and original maintenance switch without making a model request', async t => {
+  const { Readable } = await import('node:stream')
+  const root = mkdtempSync(join(tmpdir(), 'memory-idle-activation-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { ctx, handlers, effects } = fakeContext(root)
+  const period = 30_000, minute = 60_000
+  let tick, route, modelCalls = 0, jump = 0
+  const monotone = performance.now.bind(performance)
+  t.mock.method(performance, 'now', () => monotone() + jump)
+  const interval = globalThis.setInterval
+  t.mock.method(globalThis, 'setInterval', (fn, ms, ...args) => {
+    if (ms === period) tick = fn
+    return interval(fn, ms, ...args)
+  })
+  const services = { agents: { list: () => [] }, typertGateway: { getPendingRemoteEvents: () => [] },
+    webServer: { register: bound => { route = bound.handler; return () => {} } },
+    llm: { stream() { modelCalls++; throw Error('unexpected idle model request') } } }
+  ctx.get = key => services[key]
+  apply(ctx, { dataDir: root })
+  t.after(() => { for (const effect of effects.reverse()) effect()?.() })
+  for (let i = 0; !route && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(typeof route, 'function')
+  assert.equal(typeof tick, 'function')
+  const call = async (method, input) => {
+    const request = Readable.from([Buffer.from(JSON.stringify({ method, input }))])
+    request.method = 'POST'
+    let result
+    await route(request, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+    assert.equal(result.ok, true)
+    return result.value
+  }
+  jump += 14 * minute
+  await tick()
+  assert.equal((await call('stats', {})).idleMaintenance, 'waiting')
+  handlers['session/event']({ id: 'fixture' }, { type: 'turn/end', data: { turn: 1 } })
+  jump += 2 * minute
+  await tick()
+  assert.equal((await call('stats', {})).idleMaintenance, 'waiting')
+  await call('updateSettings', { maintenanceEnabled: false })
+  jump += 40 * minute
+  await tick()
+  assert.equal((await call('stats', {})).idleMaintenance, 'disabled')
+  assert.equal(existsSync(join(root, 'maintenance.json')), false)
+  await call('updateSettings', { maintenanceEnabled: true })
+  jump += 30 * minute + 1
+  await tick()
+  const stats = await call('stats', {})
+  assert.equal(stats.idleMaintenance, 'done')
+  assert.ok(existsSync(stats.maintenance.backedUp))
+  assert.equal(modelCalls, 0)
+})

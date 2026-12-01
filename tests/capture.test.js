@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { CapturePipeline } from '../host/capture.js'
-import { readTurnIntakes, readCaptureTasks, readSource } from '../host/capture-journal.js'
+import { CAPTURE_DIR, TASKS_FILE, captureTaskIdOf, readTurnIntakes, readCaptureTasks, readSource } from '../host/capture-journal.js'
 import { verifyBackup } from '../host/backup.js'
 import { resolveConfig } from '../host/config.js'
 import { projectIdentity } from '../host/paths.js'
@@ -69,6 +69,60 @@ function feed(capture, session, userText, assistantText = '好的，我记下了
 const REPLY = JSON.stringify({ memories: [
   { op: 'ADD', kind: 'fact', scope: 'project', content: '该仓库使用 pnpm 并要求 Node 22 以上', tags: ['pnpm'], confidence: 0.9, importance: 0.7 },
 ] })
+
+test('capture status can inspect unfinished tasks beyond the recent completed history without calling a model', t => {
+  const { root, capture, session, llm } = setup(t)
+  t.after(() => capture.dispose())
+  const record = (index, status) => {
+    const identity = { sessionId: session.id, turnKey: 'turn-' + index, segmentIndex: 0, sourceIds: [], total: 1 }
+    const id = captureTaskIdOf(identity)
+    return { ...identity, id, status, createdAt: NOW + index, callState: 'completed',
+      reason: status === 'failed' ? 'Extraction ended without a complete result' : null }
+  }
+  const older = record(0, 'failed')
+  const newer = Array.from({ length: 205 }, (_, index) => record(index + 1, 'done'))
+  const captureDir = join(root, CAPTURE_DIR)
+  mkdirSync(captureDir, { recursive: true })
+  writeFileSync(join(captureDir, TASKS_FILE), [older, ...newer].map(task => JSON.stringify(task)).join('\n') + '\n')
+  const { counts, tasks } = capture.status()
+  assert.equal(counts.failed, 1)
+  assert.equal(counts.done, 205)
+  assert.equal(tasks.length, 200)
+  assert.equal(tasks.find(task => task.id === older.id)?.reason, older.reason)
+  assert.equal(llm.calls(), 0)
+})
+
+test('capture status keeps recoverable tasks visible when the recent window contains stopped history', t => {
+  const { root, capture, session, llm } = setup(t)
+  t.after(() => capture.dispose())
+  const record = (index, status, fields = {}) => {
+    const identity = { sessionId: session.id, turnKey: 'crowded-' + index, segmentIndex: 0, sourceIds: [], total: 1 }
+    return { ...identity, id: captureTaskIdOf(identity), status, createdAt: NOW + index, revision: 1,
+      callState: 'completed', ...fields }
+  }
+  const recoverable = [
+    record(0, 'partial', { segment: { entries: [{ start: 0, end: 1 }] } }),
+    record(1, 'failed'),
+    record(2, 'pending', { callState: 'not-sent' }),
+    record(3, 'unknown', { callState: 'unknown', resultFinishKind: 'error' }),
+  ]
+  const newer = Array.from({ length: 205 }, (_, i) => record(i + 4, 'partial'))
+  const captureDir = join(root, CAPTURE_DIR)
+  mkdirSync(captureDir, { recursive: true })
+  writeFileSync(join(captureDir, TASKS_FILE), [...recoverable, ...newer].map(task => JSON.stringify(task)).join('\n') + '\n')
+
+  const { counts, tasks, stoppedPartial } = capture.status()
+  assert.equal(counts.partial, 206)
+  assert.equal(stoppedPartial, 205)
+  assert.equal(tasks.length, 200)
+  for (const original of recoverable) {
+    const visible = tasks.find(task => task.id === original.id)
+    assert.equal(visible?.recovery.eligible, true, original.status)
+    assert.equal(visible.recovery.requiresConfirmation, original.status === 'unknown')
+  }
+  assert.equal(capture.retry(recoverable.at(-1).id).ok, false)
+  assert.equal(llm.calls(), 0)
+})
 
 test('a queued, explicit remember command grants the original immediately and cannot revive a forgotten message', t => {
   const { root, capture, session, llm, store, index } = setup(t, { reply: REPLY, config: { capture: { maxCallsPerDay: 0 } } })

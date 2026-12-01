@@ -37,7 +37,7 @@
     }
 
     function SettingsCard(props) {
-      const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, group = 'capture' } = props
+      const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, focusRef, group = 'capture' } = props
       const [capture, setCapture] = React.useState(true)
       const [inject, setInject] = React.useState(true)
       const [budget, setBudget] = React.useState('360')
@@ -322,7 +322,7 @@
         finally { setBusy(false) }
       }
 
-      const switchRow = (label, checked, onChange, hint) => h(SettingRow, { label, hint },
+      const switchRow = (label, checked, onChange, hint, focusTarget) => h(SettingRow, { label, hint },
         description => h('button', {
           type: 'button',
           className: 'dsh-memory-switch',
@@ -330,6 +330,7 @@
           'aria-checked': checked,
           'aria-label': label,
           'aria-describedby': description,
+          ref: focusRef?.(focusTarget),
           onClick: () => onChange(!checked),
         }, h('span', { className: 'dsh-memory-switch-knob' })))
       const numberRow = (label, value, unit, min, max, hint, error, onChange) => h(SettingRow, { label, hint, error },
@@ -351,7 +352,8 @@
           onChange,
         }))
       const groupSection = (title, ...content) => h('section', { className: 'dsh-memory-settings-group' },
-        h('h3', { className: 'dsh-memory-settings-group-title' }, t('settings.group.' + title)), ...content)
+        h('h3', { className: 'dsh-memory-settings-group-title', ref: title === 'sync' ? focusRef?.('sync') : null,
+          tabIndex: title === 'sync' ? -1 : undefined }, t('settings.group.' + title)), ...content)
       const button = (label, onClick) => h('button', {
         type: 'button',
         className: 'dsh-memory-button',
@@ -365,8 +367,8 @@
       const retentionError = !retentionValid && (dirtyFields.includes('retention') || repairing) ? t('settings.invalid.retention') : ''
       const behavior = h(React.Fragment, null,
         groupSection('capture',
-          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value, setCapture)),
-          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value, setInject)),
+          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value, setCapture), null, 'capture'),
+          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value, setInject), null, 'injection'),
           numberRow(t('settings.budget'), budget, 'Token', 100, 8000, t('settings.budgetHint'), budgetError,
             event => updateDraft('budget', event.target.value, setBudget))),
         groupSection('retention',
@@ -374,7 +376,7 @@
             event => updateDraft('retention', event.target.value, setRetention)),
           switchRow(t('settings.maintenance'), maintenance, value => updateDraft('maintenance', value, setMaintenance)),
           h(SettingRow, { label: t('settings.index') },
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: onRebuild, disabled: busy || actionBusy },
+            h('button', { type: 'button', className: 'dsh-memory-button', ref: focusRef?.('index'), onClick: onRebuild, disabled: busy || actionBusy },
               t(rebuilding ? 'actions.rebuilding' : 'actions.rebuild')))))
       const dataSettings = h(React.Fragment, null,
         groupSection('records',

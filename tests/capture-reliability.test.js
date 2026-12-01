@@ -146,7 +146,8 @@ test('a request with an unknown result is not retried automatically', async (t) 
   assert.equal(llm.calls(), 1)
   assert.equal(readCaptureTasks(root)[0].status, 'unknown')
   assert.equal(pipeline.retry(task.id).ok, false)
-  assert.equal(pipeline.retry(task.id, { confirmUnknown: true }).ok, true)
+  assert.equal(pipeline.retry(task.id, { confirmUnknown: true, expectedRevision: task.revision - 1 }).ok, false)
+  assert.equal(pipeline.retry(task.id, { confirmUnknown: true, expectedRevision: task.revision }).ok, true)
   await pipeline.flush()
   assert.equal(llm.calls(), 2)
   assert.equal(readCaptureTasks(root)[0].status, 'done')
@@ -475,10 +476,12 @@ test('host transport and cancellation finishes require confirmation before sendi
   })
 })
 
-test('an explicit provider refusal stays a known failure after restart', async t => {
+test('a structured stream error keeps diagnostics and still needs confirmation after restart', async t => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-capture-refusal-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const llm = fakeLlm('', { finishReason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'request refused' } } })
+  const llm = fakeLlm('', { finishReason: { kind: 'error', failure: {
+    code: 'RATE_LIMIT', status: 429, requestId: 'req-capture-fixture-17', message: 'stream failure',
+  } }, trailingError: Error('adapter cleanup failed') })
   const { pipeline } = makePipeline(root, t, { llm })
   feed(pipeline, sessionFor(), '这个仓库用 pnpm 管理依赖。')
   await pipeline.flush()
@@ -486,25 +489,119 @@ test('an explicit provider refusal stays a known failure after restart', async t
   const restarted = makePipeline(root, t, { llm }).pipeline
   await restarted.resume()
   const task = readCaptureTasks(root)[0]
-  assert.equal(task.status, 'failed')
-  assert.equal(task.callState, 'completed')
-  assert.equal(task.budgetReservation.state, 'settled')
+  assert.equal(task.status, 'unknown')
+  assert.equal(task.callState, 'unknown')
+  assert.equal(task.resultFinishKind, 'error')
+  assert.equal(task.budgetReservation.state, 'reserved')
+  const view = restarted.status().tasks[0]
+  for (const record of [task,view]) {
+    assert.equal(record.resultFailureCode, 'RATE_LIMIT')
+    assert.equal(record.resultHttpStatus, 429)
+    assert.equal(record.resultRequestId, 'req-capture-fixture-17')
+  }
+  assert.equal(view.recovery.requiresConfirmation,true)
+  assert.equal(restarted.retry(task.id).ok,false)
   assert.equal(llm.calls(), 1)
   restarted.dispose()
 })
 
-test('a legacy host error without a confirmed rejection cannot be resent without confirmation', async t => {
+test('adapter exceptions persist only safe diagnostics without raw messages', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-private-error-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const raw = 'PRIVATE-CAPTURE-FIXTURE-451'
+  let fields = { code: 'TRANSPORT', status: 502, requestId: 'req-451' }
+  const llm = fakeLlm(() => {
+    throw Object.assign(new Error('Authorization: Bearer ' + raw), fields)
+  })
+  const { pipeline } = makePipeline(root, t, { llm })
+  t.after(() => pipeline.dispose())
+  feed(pipeline, sessionFor(), '这个仓库用 pnpm 管理依赖。')
+  await pipeline.flush()
+  const first = readCaptureTasks(root)[0]
+  assert.equal(first.status, 'unknown')
+  assert.equal(first.resultFailureCode, 'TRANSPORT')
+  assert.equal(first.resultHttpStatus, 502)
+  assert.equal(first.resultRequestId, 'req-451')
+  assert.equal(first.reason.includes(raw), false)
+
+  fields = { code: 'body: ' + raw, status: 503, requestId: 'Authorization: ' + raw }
+  feed(pipeline, sessionFor('second'), '该项目的默认快照时间是凌晨四点。')
+  await pipeline.flush()
+  const [second] = readCaptureTasks(root).filter(task => task.sessionId === 'second')
+  assert.equal(second.status, 'unknown')
+  assert.equal(second.resultFailureCode, undefined)
+  assert.equal(second.resultRequestId, undefined)
+  assert.equal(second.resultHttpStatus, 503)
+  assert.equal(JSON.stringify(pipeline.status()).includes(raw), false)
+  assert.equal(readFileSync(join(root, 'capture', 'capture-tasks.jsonl'), 'utf8').includes(raw), false)
+  assert.equal(pipeline.retry(second.id).ok, false)
+  assert.equal(llm.calls(), 2)
+})
+
+test('a disposed pipeline cannot overwrite a replacement instance\'s requested retry', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-disposed-result-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const oldStarted = Promise.withResolvers()
+  const oldFinished = Promise.withResolvers()
+  const newStarted = Promise.withResolvers()
+  const newFinished = Promise.withResolvers()
+  let calls = 0
+  const old = makePipeline(root, t, { llm: {
+    async *stream() {
+      calls++
+      oldStarted.resolve()
+      await oldFinished.promise
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    },
+  } }).pipeline
+  t.after(() => old.dispose())
+  feed(old, sessionFor(), '这个仓库用 pnpm 管理依赖。')
+  const interrupted = old.flush()
+  await oldStarted.promise
+  old.dispose()
+  const replacement = makePipeline(root, t, { llm: {
+    async *stream() {
+      calls++
+      newStarted.resolve()
+      await newFinished.promise
+      yield { type: 'text-delta', text: replyFor([]) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  } }).pipeline
+  t.after(() => replacement.dispose())
+  const unknown = readCaptureTasks(root)[0]
+  assert.equal(unknown.status, 'unknown')
+  assert.equal(replacement.retry(unknown.id, { confirmUnknown: true, expectedRevision: unknown.revision }).ok, true)
+  const active = replacement.flush()
+  await newStarted.promise
+  oldFinished.resolve()
+  await interrupted
+  const afterOld = readCaptureTasks(root)[0]
+  const unexpectedRetry = replacement.retry(unknown.id)
+  newFinished.resolve()
+  await active
+  assert.equal(afterOld.status, 'running')
+  assert.equal(afterOld.callState, 'requested')
+  assert.equal(unexpectedRetry.ok, false)
+  assert.equal(readCaptureTasks(root)[0].status, 'done')
+  assert.equal(calls, 2)
+})
+
+test('a stored error code alone does not authorize resending a legacy host error', async t => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-capture-legacy-host-error-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const id = captureTaskIdOf({ sessionId: 'session-a', turnKey: 'old-error', segmentIndex: 0, sourceIds: [], total: 1 })
   writeCaptureTask(root, { id, sessionId: 'session-a', turnKey: 'old-error', sourceIds: [], status: 'failed',
-    callState: 'completed', resultFinishKind: 'error', attempts: 1, automaticCallDay: '2023-11-14',
+    callState: 'completed', resultFinishKind: 'error', resultFailureCode: 'RATE_LIMIT', attempts: 1, automaticCallDay: '2023-11-14',
     automaticCalls: 1, automaticCallAt: NOW, lastCallAt: NOW })
   const { pipeline, llm } = makePipeline(root, t)
+  assert.equal(pipeline.status().tasks[0].recovery.requiresConfirmation,true)
+  assert.equal(pipeline.retry(id).ok,false)
   await pipeline.resume()
   const task = readCaptureTasks(root)[0]
   assert.equal(task.status, 'unknown')
   assert.equal(task.resultFinishKind, 'error')
+  assert.equal(task.resultFailureCode, 'RATE_LIMIT')
   assert.equal(task.attempts, 1)
   assert.equal(task.automaticCalls, 1)
   assert.equal(pipeline.retry(id).ok, false)

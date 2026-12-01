@@ -25,6 +25,7 @@ LOCALE = {"en.json", "zh.json"}
 WEB = {"local-sharing.html", "local-sharing.js", "local-sharing.css"}
 EMBEDDING = {"ort.wasm.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm",
              "transformers.min.mjs", "onnxruntime-LICENSE.txt", "transformers-LICENSE.txt", "README.md"}
+YAML = {"vendor/yaml/parse.cjs", "vendor/yaml/LICENSE.txt"}
 BAD_MAGIC = b"\x00\x05\x16\x07\x00\x02\x00\x00"
 
 
@@ -41,6 +42,7 @@ def collect() -> list[str]:
         names.append(f"web/{name}")
     for name in sorted(EMBEDDING):
         names.append(f"vendor/embedding/{name}")
+    names.extend(sorted(YAML))
     return names
 
 
@@ -104,6 +106,7 @@ def main() -> int:
                     "package/LOCAL-SHARING.md", "package/THIRD_PARTY_NOTICES.md", "package/web/local-sharing.html",
                     "package/web/local-sharing.js", "package/web/local-sharing.css",
                     "package/locale/en.json", "package/locale/zh.json"}
+        required.update(f"package/{name}" for name in YAML)
         if not required.issubset(names_in_archive):
             raise SystemExit("package is missing required files")
     digest = hashlib.sha256(output.read_bytes()).hexdigest()

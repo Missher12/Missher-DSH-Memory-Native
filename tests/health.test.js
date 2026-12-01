@@ -31,7 +31,9 @@ test('diagnostic summary never serializes raw messages, paths, IDs or configurat
     settingsIssue: { code: 'settings-invalid', message: secret }, maintenance: { backupError: { message: secret, path: secret } },
     store: { stats: () => [{ corrupt: 2, projectKey: secret, path: secret }] } })
   assert.equal(JSON.stringify(report).includes(secret), false)
-  assert.deepEqual(report.issues, ['settings-invalid', 'backup-failed', 'corrupt-lines', 'capture-incomplete', 'capture-unknown'])
+  assert.deepEqual(report.issues, ['settings-invalid', 'backup-failed', 'corrupt-lines'])
+  assert.equal(report.counts.failed, 1)
+  assert.equal(report.counts.unknown, 1)
   assert.equal(report.status, 'attention')
 })
 
@@ -60,6 +62,59 @@ test('an active Obsidian reconfiguration reports running while watchers are bein
   } })
   assert.deepEqual(report.components.obsidian, { state: 'running', action: 'obsidian', issue: null })
   assert.equal(report.status, 'ok')
+})
+
+test('stopped completion history remains visible without requiring recovery', () => {
+  const capture = { partial: 2, failed: 0, unknown: 0 }
+  const checks = { capture: { enabled: true, ...capture, stoppedPartial: 2 },
+    extraction: { enabled: true, lastStatus: 'partial' } }
+  const stopped = memoryHealth({ isolation: 'profile', capture, checks })
+  assert.equal(stopped.status, 'ok')
+  assert.equal(stopped.counts.partial, 2)
+  assert.equal(stopped.counts.stoppedPartial, 2)
+  assert.equal(stopped.issues.includes('capture-incomplete'), false)
+  assert.notEqual(stopped.components.extraction.state, 'attention')
+
+  const unresolved = memoryHealth({ isolation: 'profile', capture: { ...capture, unknown: 1 }, checks })
+  assert.equal(unresolved.status, 'ok')
+  assert.equal(unresolved.counts.unknown, 1)
+  assert.equal(unresolved.issues.includes('capture-unknown'), false)
+})
+
+test('capture readiness survives historical extraction errors but reports a live extraction failure', () => {
+  const capture = { failed: 1, unknown: 3 }
+  const checks = { hooks: { userMessages: 2 }, capture: { enabled: true } }
+  for (const lastStatus of [null, 'done']) {
+    const report = memoryHealth({ isolation: 'profile', capture,
+      checks: { ...checks, extraction: { enabled: true, lastStatus } } })
+    assert.equal(report.status, 'ok')
+    assert.equal(report.components.capture.state, 'ready')
+    assert.equal(report.counts.failed, 1)
+    assert.equal(report.counts.unknown, 3)
+  }
+
+  for (const [lastStatus, issue] of [['failed', 'capture-incomplete'], ['unknown', 'capture-unknown']]) {
+    const report = memoryHealth({ isolation: 'profile', capture,
+      checks: { ...checks, extraction: { enabled: true, lastStatus } } })
+    assert.equal(report.status, 'attention')
+    assert.equal(report.components.capture.state, 'ready')
+    assert.equal(report.components.extraction.issue, issue)
+  }
+
+  const missingRoute = memoryHealth({ isolation: 'profile', capture,
+    checks: { ...checks, extraction: { enabled: true, routeUnavailable: 1 } } })
+  assert.deepEqual(missingRoute.issues, ['extraction-route-unavailable'])
+})
+
+test('unavailable semantic search keeps keyword recall usable and reports the model issue separately', () => {
+  const checks = { semantic: { state: 'failed' }, lexical: { runs: 1 } }
+  const fallback = memoryHealth({ isolation: 'profile', checks })
+  assert.equal(fallback.status, 'ok')
+  assert.deepEqual(fallback.issues, ['semantic-failed'])
+  assert.equal(fallback.components.semantic.state, 'attention')
+  assert.equal(fallback.components.lexical.state, 'ready')
+  assert.equal(memoryHealth({ isolation: 'profile',
+    checks: { ...checks, lexical: { failures: 1 } } }).status, 'attention')
 })
 
 test('two native-profile compositions recall only their own global records and ownership failure leaves a usable read-only diagnostic panel', async t => {

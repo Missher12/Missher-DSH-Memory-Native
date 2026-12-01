@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CapturePipeline } from '../host/capture.js'
-import { readCaptureTasks, updateCaptureTask } from '../host/capture-journal.js'
+import { CAPTURE_DIR, SOURCE_DIR, readCaptureTasks, updateCaptureTask } from '../host/capture-journal.js'
 import { resolveConfig } from '../host/config.js'
 import { MemoryStore } from '../host/store.js'
 import { MemoryIndex } from '../host/search.js'
@@ -98,15 +98,20 @@ test('same project fact must be independently capturable in another project', as
   assert.equal(f.store.list('project', projectIdentity('/tmp/review-b').key).length, 1)
 })
 
-test('known partial extraction remains explicitly recoverable', async t => {
+test('a partial tree whose completion has stopped preserves the paid result without another request', async t => {
   const f = fixture(t, { finish: 'length' })
   const p = f.create()
+  t.after(() => p.dispose())
   f.feed(p)
   await p.flush()
   const task = readCaptureTasks(f.root)[0]
   assert.equal(task.status, 'partial')
-  assert.equal(p.retry(task.id).ok, true, 'partial is currently treated as already finished')
+  const calls = f.calls()
+  assert.equal(p.status().tasks.find(row => row.id === task.id).recovery.eligible, false)
+  assert.equal(p.retry(task.id).ok, false)
   await p.flush()
+  assert.equal(f.calls(), calls)
+  assert.equal(readCaptureTasks(f.root).find(row => row.id === task.id).resultText, task.resultText)
 })
 
 test('retry of a saved partial parent resumes only failed children without resetting an in-flight child', async t => {
@@ -118,7 +123,7 @@ test('retry of a saved partial parent resumes only failed children without reset
   const original = readCaptureTasks(f.root)[0]
   updateCaptureTask(f.root, original.id, { status: 'failed', callState: 'completed', attempts: 1,
     resultText: 'Saved truncated response', resultTruncated: true, resultParseFailed: true })
-  p.retry(original.id)
+  assert.equal(p.retry(original.id).replay, true)
   await p.flush()
   const children = readCaptureTasks(f.root).filter(task => task.parentTaskId === original.id)
   assert.equal(children.length, 2)
@@ -134,6 +139,31 @@ test('retry of a saved partial parent resumes only failed children without reset
   assert.equal(tasks.find(task => task.id === children[1].id).status, 'running')
   assert.equal(f.calls(), before + 1)
   assert.equal(tasks.find(task => task.id === original.id).attempts, 1)
+})
+
+test('a paid truncated result without its original source stops after one local replay', async t => {
+  const f = fixture(t, { budget: 0 })
+  const p = f.create()
+  t.after(() => p.dispose())
+  f.feed(p)
+  await p.flush()
+  const original = readCaptureTasks(f.root)[0]
+  const resultText = 'Saved truncated response'
+  updateCaptureTask(f.root, original.id, { status: 'failed', callState: 'completed', attempts: 1,
+    resultText, resultTruncated: true, resultParseFailed: true })
+  const sourceFile = join(f.root, CAPTURE_DIR, SOURCE_DIR, original.sourceIds[0] + '.json')
+  const source = readFileSync(sourceFile)
+  rmSync(sourceFile)
+  assert.equal(p.retry(original.id).replay, true)
+  await p.flush()
+  const task = p.status().tasks.find(row => row.id === original.id)
+  assert.equal(task.recovery.eligible, false)
+  assert.match(task.recovery.reason, /来源原文不可读/u)
+  assert.equal(p.retry(original.id).ok, false)
+  assert.equal(readCaptureTasks(f.root)[0].resultText, resultText)
+  assert.equal(f.calls(), 0)
+  writeFileSync(sourceFile, source)
+  assert.equal(p.status().tasks.find(row => row.id === original.id).recovery.eligible, true)
 })
 
 test('explicit completion of an older unsplit partial authorizes bounded children', async t => {

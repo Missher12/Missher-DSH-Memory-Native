@@ -2,9 +2,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { setImmediate as yieldToHost, setTimeout as delay } from 'node:timers/promises'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { checkMaintenance } from './idle-maintenance.js'
+import { setImmediate as nextBatch, setTimeout as delay } from 'node:timers/promises'
 import { acquireFileLock, atomicWritePrivateAsync, flushFile, syncDirectory, syncDirectoryAsync, writeAll } from './persistence.js'
-import { CAPTURE_DIR, noSaveSourceIds, readCaptureTaskJournal, readTurnIntakes, TASKS_FILE, TURNS_FILE } from './capture-journal.js'
+import { CAPTURE_DIR, deniedSourceIds, noSaveSourceIds, readCaptureTaskJournal, readTurnIntakes, TASKS_FILE, TURNS_FILE } from './capture-journal.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { readKnowledgeBinding } from './knowledge.js'
 import { knowledgeAuthority } from './knowledge-authority.js'
@@ -14,6 +16,14 @@ import { PURGED_NOTE_DIGESTS } from './obsidian-note.js'
 import { readRevocationLedger, REVOCATION_FILE, validSourceId } from './revocation-ledger.js'
 import { isValidProjectKey } from './paths.js'
 import { USAGE_FILE } from './usage-log.js'
+
+// Scope the idle gate to this backup/verification only. Manual backups and
+// concurrent restores use the same copy and verification code without a gate.
+const backupGate = new AsyncLocalStorage()
+async function yieldToHost() {
+  await nextBatch()
+  checkMaintenance(backupGate.getStore())
+}
 
 const FORMAT = 'dsh-memory-backup'
 const DIRECTORIES = new Set(['global', 'projects', 'capture', 'knowledge', 'recall'])
@@ -101,6 +111,7 @@ async function withBackupAuthority(root, callback) {
       if (error?.code !== 'memory-lock-in-use') throw error
       if (performance.now() >= deadline) throw sourceChanged()
       await delay(10)
+      checkMaintenance(backupGate.getStore())
       continue
     }
     try { return callback() } finally { release() }
@@ -140,10 +151,7 @@ function hasCommittedPrefix(info, prefix) {
 async function inventory(root, store, noteBindings) {
   if (readAuthorityIntent(root)) throw new Error('有记忆写入待恢复，请在恢复后重试备份。')
   const result = []
-  const turns = readTurnIntakes(root, { strict: true })
-  if (turns.corrupt) throw new Error('原文禁存记录有未确认的条目，暂不能安全备份。')
-  const denied = noSaveSourceIds(turns.intakes)
-  for (const id of readRevocationLedger(root).deniedSources) denied.add(id)
+  const denied = deniedSourceIds(root)
   const allowed = knowledgeAuthority(store)
   let scanned = 0
   const visit = async (dir, prefix) => {
@@ -439,7 +447,11 @@ export function hasBackupCheckpoint(root, format = 'compatible') {
 
 export const isBackupFormat = format => format === 'fast' || format === 'compatible'
 
-export async function createCompleteBackup(root, now = Date.now(), format = 'compatible') {
+export function createCompleteBackup(root, now = Date.now(), format = 'compatible', shouldContinue) {
+  return backupGate.run(shouldContinue, () => snapshot(root, now, format))
+}
+
+async function snapshot(root, now, format) {
   if (!isBackupFormat(format)) throw new TypeError('请选择快速备份或兼容备份。')
   const allowKnowledge = format === 'fast'
   const backups = join(root, 'backups')
@@ -458,6 +470,7 @@ export async function createCompleteBackup(root, now = Date.now(), format = 'com
   const scan = () => inventory(root, store, noteBindings)
   let checkpointed = hasBackupCheckpoint(root, format)
   try {
+    checkMaintenance(backupGate.getStore())
     const captureAtCut = captureState(root)
     const before = await scan()
     const cut = await withBackupAuthority(root, () => {
@@ -525,6 +538,7 @@ export async function createCompleteBackup(root, now = Date.now(), format = 'com
     await withBackupAuthority(root, () => {
       if (readAuthorityIntent(root) || cut.revocations !== revocationState(root) || validatedCapture !== captureState(root) || cut.files.some(file =>
         file.prefix && !hasCommittedPrefix(optionalStat(root, file.path), file.prefix))) throw sourceChanged()
+      checkMaintenance(backupGate.getStore())
       renameSync(preparedManifest, readyManifest)
       syncDirectory(staged)
       renameSync(staged, target)
@@ -532,13 +546,19 @@ export async function createCompleteBackup(root, now = Date.now(), format = 'com
     })
     return target
   } catch (error) {
-    if (checkpointed && ['backup-source-changed', 'ENOSPC'].includes(error?.code)) {
+    const paused = error?.code === 'maintenance-paused'
+    if (checkpointed && (paused || ['backup-source-changed', 'ENOSPC'].includes(error?.code))) {
       try {
-        const allowed = new Set((await scan()).map(file => file.path))
-        await removeObsoleteCopies(stagedFiles, allowed)
-        await prunePayloads(stagedPayloads, resumeFiles(staged, allowKnowledge).packs, allowed)
-      }
-      catch { rmSync(staged, { recursive: true, force: true }) }
+        // The checkpoint may predate this run. Finish revocation cleanup even
+        // if the idle gate closed before the first inventory completed.
+        await backupGate.run(undefined, async () => {
+          const privacy = revocationState(root), capture = captureState(root)
+          const allowed = new Set((await scan()).map(file => file.path))
+          await removeObsoleteCopies(stagedFiles, allowed)
+          await prunePayloads(stagedPayloads, resumeFiles(staged, allowKnowledge).packs, allowed)
+          if (privacy !== revocationState(root) || capture !== captureState(root)) throw sourceChanged()
+        })
+      } catch { rmSync(staged, { recursive: true, force: true }) }
     } else rmSync(staged, { recursive: true, force: true })
     throw error
   } finally { release() }
@@ -610,8 +630,8 @@ async function readVerifiedBackup(backup) {
   return { manifest: { ...manifest, files }, packedPaths }
 }
 
-export async function verifyBackup(backup) {
-  return (await readVerifiedBackup(backup)).manifest
+export async function verifyBackup(backup, shouldContinue) {
+  return (await backupGate.run(shouldContinue, () => readVerifiedBackup(backup))).manifest
 }
 
 async function writeRestoredFile(path, bytes) {

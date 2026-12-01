@@ -84,3 +84,81 @@ test('brief rejects missing scope and invalid pagination',()=>{
     assert.throws(()=>deriveProjectBrief(store,input),TypeError)
   }
 })
+
+test('idle topics bring scoped, authorized snapshot conditions together and recheck revocations on read', async t => {
+  const { saveSource, readSource, writeTurnIntake, turnIdOf } = await import('../host/capture-journal.js')
+  const { grantSourceRecall } = await import('../host/source-passages.js')
+  const { ProjectTopics } = await import('../host/project-topics.js')
+  const { createPanelBackend } = await import('../host/remote.js')
+  const { store, write } = fixture(t)
+  const { root } = store, scopes = [{ scope: 'project', projectKey }]
+  const topics = new ProjectTopics(store)
+  t.after(() => topics.dispose())
+  let seq = 0
+  const add = (text, fields = {}, { grant = true, reuse } = {}) => {
+    seq++
+    const key = fields.projectKey ?? projectKey
+    const source = reuse ?? saveSource(root, { projectKey: key, sessionId: 'snap-' + seq, messageId: 'm-' + seq,
+      role: 'user', sourceKind: 'user', text })
+    if (grant) assert.ok(grantSourceRecall(root, readSource(root, source.id), key))
+    const record = write('mem_snap_' + seq, { content: text + '（记录' + seq + '）', topic: '潮汐快照',
+      evidenceRole: 'user', sourceRefs: [{ ...source, sourceId: source.id, from: 0, to: text.length, excerpt: text }],
+      ...fields })
+    return { record, source }
+  }
+  const current = add('潮汐快照每天 03:25 执行。')
+  add('潮汐快照每天 03:25 执行。')
+  const reason = add('之所以调整，是为了错开月末校验。')
+  add('潮汐快照保留 18 天。')
+  add('潮汐快照保留 23 天。')
+  add('潮汐快照每天 01:15 执行。', { validTo: now - 5 })
+  const candidate = add('潮汐快照改用青色标记。', { status: 'candidate' })
+  add('别的项目采用紫色快照。', { projectKey: 'another-project' })
+  add('同一项目的其他维护决定。', { topic: '其他主题' })
+  add('未经原文授权的推测。', {}, { grant: false })
+  const denied = add('旧提炼来源随后被要求禁存。')
+  const original = readSource(root, denied.source.id)
+  writeTurnIntake(root, { id: turnIdOf({ sessionId: original.sessionId, sourceIds: [original.id] }),
+    projectKey, sessionId: original.sessionId, sourceIds: [original.id], status: 'skipped', noSave: true })
+  const api = createPanelBackend({ root, store, projectTopics: topics })
+  const browse = () => api.projectBrief({ projectKey, relatedTo: current.record.id })
+  assert.equal(browse().total, 0)
+  await topics.organize(() => true)
+  const result = browse(), rows = items(result)
+  assert.equal(result.total, 6)
+  const time = rows.find(row => row.content === '潮汐快照每天 03:25 执行。')
+  assert.equal(time.sourceRefs.length, 2)
+  assert.equal(time.members.length, 2)
+  assert.deepEqual(result.sections.find(section => section.id === 'history').items.map(row => row.content), ['潮汐快照每天 01:15 执行。'])
+  assert.deepEqual(new Set(rows.filter(row => row.conflict).map(row => row.content)), new Set(['潮汐快照保留 18 天。', '潮汐快照保留 23 天。']))
+  assert.ok(rows.some(row => row.content.includes('月末校验')))
+  assert.doesNotMatch(JSON.stringify(result), /未经原文授权|紫色快照|其他维护决定|要求禁存/)
+  assert.equal(api.projectBrief({ projectKey: 'another-project', relatedTo: current.record.id }).total, 0)
+  assert.ok(items(api.projectBrief({ projectKey })).some(row => row.id === current.record.id && row.relatedTopic === '潮汐快照'))
+  assert.equal(store.history(current.record.id, scopes).length, 1)
+  const writer = new MemoryStore({ root }).open()
+  const homeRow = id => items(api.projectBrief({ projectKey })).find(row => row.id === id)
+  write('mem_unrelated_write', { topic: '无关的编辑', content: '这是日常编辑的另一条项目记忆。' })
+  assert.equal(homeRow(current.record.id).relatedTopic, '潮汐快照')
+  assert.ok(items(browse()).some(row => row.content.includes('月末校验')))
+  // Revoke the independent grant while the candidate and all its fields remain in authority.
+  const { blockSourceRecall } = await import('../host/capture-journal.js')
+  blockSourceRecall(root, candidate.record)
+  assert.equal(homeRow(candidate.record.id).content, candidate.record.content)
+  assert.deepEqual(homeRow(candidate.record.id).sourceRefs, [])
+  assert.equal(homeRow(candidate.record.id).relatedTopic, undefined)
+  assert.doesNotMatch(JSON.stringify(browse()), /青色标记/)
+  writer.update(reason.record.id, { content: '审阅后更新的项目正文。' }, scopes)
+  const changed = homeRow(reason.record.id)
+  assert.equal(changed.content, '审阅后更新的项目正文。')
+  assert.equal(changed.revision, 2)
+  assert.deepEqual(changed.sourceRefs, [])
+  assert.equal(changed.relatedTopic, undefined)
+  assert.doesNotMatch(JSON.stringify(browse()), /月末校验/)
+  writer.update(current.record.id, { topic: '其他计划' }, scopes)
+  assert.equal(homeRow(current.record.id).relatedTopic, undefined)
+  assert.equal(browse().total, 0)
+  writer.remove(current.record.id, scopes)
+  assert.equal(homeRow(current.record.id), undefined)
+  assert.equal(browse().total, 0)
+})

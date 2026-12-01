@@ -14,33 +14,58 @@
       return { removed: before.slice(start, endBefore + 1), added: after.slice(start, endAfter + 1) }
     }
 
-    function ExtractionStatus({ stats, call, t, locale, onSaved }) {
+    function ExtractionStatus({ stats, call, t, locale, onSaved, focusRef }) {
       const [retrying, setRetrying] = React.useState(false)
       const [notice, setNotice] = React.useState('')
+      const [inspection, setInspection] = React.useState(null)
+      const inspectGeneration = React.useRef(0)
       const counts = stats.capture ?? {}
       const states = ['pending', 'running', 'partial', 'failed', 'unknown']
+      const inspectStates = ['partial', 'failed', 'pending', 'unknown']
+      const captureTasks = review => Array.isArray(review?.tasks) ? review.tasks : []
+      const nextRecovery = (review, unconfirmedOnly = false) => {
+        const eligible = captureTasks(review).filter(task => task.recovery?.eligible === true && !task.continuationTaskIds?.length)
+        if (unconfirmedOnly) return eligible.find(task => task.recovery.requiresConfirmation === true)
+        return inspectStates.map(state => eligible.find(task => task.status === state)).find(Boolean)
+      }
       const queued = states.filter(state => counts[state] > 0)
-      const canRetry = queued.some(state => state !== 'running')
-      const warning = queued.some(state => ['partial', 'failed', 'unknown'].includes(state))
+      const showTasks = queued.some(state => state !== 'running') || stats.health?.issues?.some(code => CAPTURE_HEALTH_ISSUES.includes(code))
+      const stopped = Math.min(counts.partial ?? 0, stats.captureStoppedPartial ?? 0)
+      const displayCounts = { ...counts, partial: (counts.partial ?? 0) - stopped, stopped }
+      const warning = ['partial', 'failed', 'unknown'].some(state => displayCounts[state] > 0)
       const value = [...(stats.captureEnabled ? [] : [t('activity.off')]),
-        ...queued.map(state => t('activity.queue.' + state, { count: counts[state] }))].join(' · ') || t('activity.idle')
+        ...[...states, 'stopped'].filter(state => displayCounts[state] > 0)
+          .map(state => t('activity.queue.' + state, { count: displayCounts[state] }))].join(' · ') || t('activity.idle')
       const budget = stats.captureBudget
-      const retryCapture = async () => {
+      const inspect = async () => {
+        if (!call) return
+        const generation = ++inspectGeneration.current
+        setInspection(null)
+        try {
+          const status = await call('captureStatus', {})
+          if (generation === inspectGeneration.current) setInspection({ status })
+        } catch (failure) {
+          if (generation === inspectGeneration.current) setInspection({ error: messageOf(failure) })
+        }
+      }
+      const retryCapture = async (unconfirmedOnly = false) => {
         if (call === null || retrying) return
         setRetrying(true)
         setNotice('')
         try {
           const status = await call('captureStatus', {})
-          const tasks = (Array.isArray(status?.tasks) ? status.tasks : []).filter(entry => !entry.continuationTaskIds?.length)
-          const task = ['partial', 'failed', 'pending', 'unknown'].map(state => tasks.find(entry => entry.status === state)).find(Boolean)
+          const task = nextRecovery(status, unconfirmedOnly)
           if (task === undefined) {
             setNotice(t('settings.captureNothing'))
             return
           }
-          if (task.status === 'unknown' && !window.confirm(t('settings.captureUnknownConfirm'))) return
-          await call('captureRetry', { taskId: task.id, confirmUnknown: task.status === 'unknown' })
+          const confirmUnknown = task.recovery.requiresConfirmation === true
+          if (confirmUnknown && !window.confirm(t('settings.captureUnknownConfirm'))) return
+          await call('captureRetry', { taskId: task.id, confirmUnknown,
+            ...(Number.isSafeInteger(task.revision) ? { expectedRevision: task.revision } : {}) })
           setNotice(t('settings.captureRetried'))
           onSaved()
+          void inspect()
         } catch (failure) {
           setNotice(t('settings.captureRetryFailed', { reason: messageOf(failure) }))
         } finally {
@@ -48,16 +73,54 @@
         }
       }
 
+      const reasons = new Map()
+      const review = inspection?.status
+      const next = nextRecovery(review)
+      const reviewUnconfirmed = next && next.recovery.requiresConfirmation !== true && nextRecovery(review, true)
+      let shown = 0
+      for (const task of captureTasks(review)) {
+        if (!inspectStates.includes(task.status)) continue
+        const state = task.status === 'partial' && task.recovery?.eligible === false ? 'stopped' : task.status
+        const statusReason = state === 'stopped'
+          ? t('settings.captureStopped', { reason: task.recovery.reason })
+          : task.reason || t('settings.captureNoReason')
+        const diagnostics = [
+          task.resultFailureCode ? t('settings.captureErrorCode', { code: task.resultFailureCode }) : null,
+          Number.isInteger(task.resultHttpStatus) ? 'HTTP ' + task.resultHttpStatus : null,
+          task.resultRequestId ? t('settings.captureRequestId', { id: task.resultRequestId }) : null,
+        ]
+        const reason = [statusReason, ...diagnostics].filter(Boolean).join(' · ')
+        const key = JSON.stringify([state, reason])
+        const group = reasons.get(key) ?? { state, reason, count: 0 }
+        group.count++
+        reasons.set(key, group)
+        shown++
+      }
+      const total = inspectStates.reduce((sum, state) => sum + (review?.counts?.[state] ?? 0), 0)
       return h('section', { className: 'dsh-memory-extraction-status' },
         h('div', { className: 'dsh-memory-activity-line' },
-          h(ActivityHeading, { title: t('activity.extraction'), value, warning }),
-          canRetry ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: retryCapture, disabled: retrying || !call },
-            t('settings.captureRetry')) : null),
+          h(ActivityHeading, { title: t('activity.extraction'), value, warning })),
         budget?.waiting > 0 ? h('p', { className: 'dsh-memory-muted', role: 'status' },
           t(budget.resumeAt ? 'settings.captureResume' : 'settings.capturePaused', {
             count: budget.waiting, time: formatTime(budget.resumeAt, locale),
           })) : null,
-        notice ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null)
+        showTasks && call ? h('details', { ref: focusRef, className: 'dsh-memory-disclosure dsh-memory-extraction-tasks',
+          onToggle: event => { if (event.currentTarget.open) void inspect() } },
+          h('summary', { className: 'dsh-memory-disclosure-head' }, t('settings.captureInspect')),
+          h('div', { className: 'dsh-memory-activity-details' },
+            inspection === null ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.loading')) : null,
+            inspection?.error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, inspection.error) : null,
+            review && (shown < total || shown === 0) ? h('p', { className: 'dsh-memory-muted' },
+              t(shown < total ? 'settings.captureRecentTasks' : 'settings.captureNoTasks', { shown, total })) : null,
+            reasons.size ? h('ul', { className: 'dsh-memory-activity-issues' }, [...reasons].map(([key, item]) =>
+              h('li', { key }, t('activity.queue.' + item.state, { count: item.count }), ' · ', item.reason))) : null,
+            next ? h('div', { className: 'dsh-memory-detail-actions' },
+              h('p', { className: 'dsh-memory-help' }, t('settings.captureRetryCost')),
+              h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => retryCapture(), disabled: retrying },
+                t('settings.captureRetry')),
+              reviewUnconfirmed ? h('button', { type: 'button', className: 'dsh-memory-button',
+                onClick: () => retryCapture(true), disabled: retrying }, t('settings.captureReviewUnconfirmed')) : null) : null,
+            notice ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null)) : null)
     }
 
     function ActivityTrends({ stats, activity, locale, t }) {
@@ -79,7 +142,14 @@
             })) : storageNotice ? h('span', { role: 'status' }, t(storageNotice)) : null) : null) : null)
     }
 
-    function HealthStatus({ health, capture, t, onRepair }) {
+    const CAPTURE_HEALTH_ISSUES = ['capture-incomplete', 'capture-unknown', 'extraction-route-unavailable']
+    const HEALTH_DESTINATIONS = {
+      'capture-incomplete': 'extraction', 'capture-unknown': 'extraction', 'extraction-route-unavailable': 'extraction',
+      'lexical-failed': 'index', 'semantic-failed': 'semantic', 'injection-failed': 'injection',
+      'obsidian-failed': 'sync', 'settings-invalid': 'capture', 'settings-unreadable': 'capture',
+    }
+
+    function HealthStatus({ health, t, onNavigate, semanticAvailable }) {
       if (!health) return null
       const download = () => {
         const blob = new Blob([JSON.stringify(health, null, 2)], { type: 'application/json' })
@@ -87,28 +157,34 @@
         anchor.href = url; anchor.download = 'dsh-memory-diagnostics.json'; anchor.click()
         setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
-      const queueNeedsRecovery = capture?.failed > 0 || capture?.partial > 0 || capture?.unknown > 0
-      const issues = health.issues.filter(code => code !== 'capture-incomplete' || !queueNeedsRecovery)
+      const unavailable = health.status === 'unavailable'
+      const checks = Object.entries(health.components ?? {}).filter(([key]) => key !== 'semantic' || !semanticAvailable)
+      const sections = ['waiting', 'running', 'disabled', 'ready'].flatMap(state => {
+        const labels = checks.filter(([, check]) => check.state === state).map(([key]) => t('health.component.' + key))
+        return labels.length ? [h('p', { key: state, className: 'dsh-memory-muted' },
+          t('health.state.' + state), ' · ', labels.join(t('health.separator')))] : []
+      })
+      const linked = new Set()
+      const issues = health.issues.length ? h('ul', { className: 'dsh-memory-activity-issues', role: 'status' },
+        health.issues.map(code => {
+          const target = HEALTH_DESTINATIONS[code]
+          const action = onNavigate && target && !linked.has(target) && (target !== 'semantic' || semanticAvailable)
+          if (action) linked.add(target)
+          return h('li', { key: code },
+            h('div', { className: 'dsh-memory-health-issue' }, h('span', null, t('health.' + code),
+              code === 'corrupt-lines' && health.counts?.corruptLines ? ' ' + t('health.corrupt', { count: health.counts.corruptLines }) : null),
+              action ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => onNavigate(target) },
+                t('health.action.' + target)) : null))
+        })) : null
       return h('section', null,
-        h(ActivityDisclosure, { title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok' },
-          health.isolation === 'unavailable' ? null : h('p', { className: 'dsh-memory-muted' }, t('health.' + health.isolation)),
-          health.status === 'unavailable' ? null : h('p', { className: 'dsh-memory-muted' }, t('health.memories', health.counts)),
-          h('div', { className: 'dsh-memory-settings-group' }, Object.entries(health.components ?? {}).map(([key, component]) => {
-            const repair = component.action !== 'none' && component.state !== 'disabled' && onRepair
-            const state = t('health.state.' + component.state)
-            return h(SettingRow, { key, label: t('health.component.' + key), hint: repair ? state : null },
-              repair ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => onRepair(component.action) }, t('health.action.' + component.action))
-                : h('span', { className: 'dsh-memory-muted' }, state))
-          })),
+        h(ActivityDisclosure, { title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok', initialOpen: health.status === 'attention' },
+          unavailable ? null : issues, sections,
           h('div', { className: 'dsh-memory-detail-actions' },
-            h('p', { className: 'dsh-memory-help' }, t('health.hint')),
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: download }, t('health.download')))),
-        issues.length ? h('ul', { className: 'dsh-memory-activity-issues', role: 'status' },
-          issues.map(code => h('li', { key: code }, t('health.' + code),
-            code === 'corrupt-lines' && health.counts?.corruptLines ? ' ' + t('health.corrupt', { count: health.counts.corruptLines }) : null))) : null)
+            h('button', { type: 'button', className: 'dsh-memory-button', title: t('health.hint'), onClick: download }, t('health.download')))),
+        unavailable ? issues : null)
     }
 
-    function SemanticModelControls({ call, initial, t }) {
+    function SemanticModelControls({ call, initial, t, focusRef }) {
       const [status, setStatus] = React.useState(initial)
       const [folder, setFolder] = React.useState('')
       const [busy, setBusy] = React.useState('')
@@ -145,7 +221,7 @@
       const value = t('recall.semantic.' + (status?.state ?? 'idle'))
       if (!call || status?.state === 'disabled') return h(ActivityDisclosure, { title, value })
       const progress = status?.progress
-      return h(ActivityDisclosure, { title, value, warning: !!status?.error || status?.state === 'failed' },
+      return h(ActivityDisclosure, { title, value, warning: !!status?.error || status?.state === 'failed', focusRef },
         progress?.total ? h('p', { className: 'dsh-memory-muted', role: 'status' },
           t('recall.model.progress', { file: progress.asset ?? '', done: String(progress.downloaded ?? 0), total: String(progress.total) })) : null,
         progress?.total ? h('progress', { max: progress.total, value: Math.min(progress.total, progress.downloaded ?? 0), 'aria-label': t('recall.semantic') }) : null,

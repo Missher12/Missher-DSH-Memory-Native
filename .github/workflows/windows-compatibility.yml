@@ -10,6 +10,7 @@ on:
       - tests/**
       - scripts/check-platform-storage.mjs
       - scripts/check-local-embedding.mjs
+      - vendor/yaml/**
       - .github/workflows/windows-compatibility.yml
   workflow_dispatch:
 
@@ -33,8 +34,6 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
-      - name: Install public parser dependency
-        run: npm install --ignore-scripts --legacy-peer-deps --no-package-lock --no-audit --no-fund
       - name: Compare native storage behavior with 1.5.0
         run: node scripts/check-platform-storage.mjs --baseline ae1fc4e2c50487cb456576544361abcc1e40f679
       - name: Capture, recall, forgetting and persistence

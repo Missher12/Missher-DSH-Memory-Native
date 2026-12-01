@@ -353,6 +353,11 @@ export class MemoryStore {
     return state
   }
 
+  /** Current authority rows in insertion order, without materializing or sorting the scope. */
+  recordsInScope(scope, projectKey) {
+    return this.#state(scope, projectKey).records.values()
+  }
+
   /** All loaded revisions of one scope, newest first. */
   list(scope, projectKey, options = {}) {
     const state = this.#state(scope, projectKey)
@@ -663,6 +668,7 @@ export class MemoryStore {
         const current = state.records.get(id)
         if (current === undefined) continue
         if (options.requireDeleted && current.status !== 'deleted') return null
+        if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) return null
         const fields = typeof patch === 'function' ? patch(current) : patch
         if (current.status === 'deleted' && !options.restore && fields.status !== 'deleted') return null
         if (current.status === 'deleted' && fields.status === 'deleted') return { record: current }
@@ -901,14 +907,21 @@ export class MemoryStore {
   }
 
   /** Snapshot all recoverable local data; unlike exportData, retain evidence/history. */
-  backup(format = 'compatible') {
+  backup(format = 'compatible', shouldContinue) {
     // Snapshot validation detects concurrent mutations without freezing writers.
     if (this.#backupInFlight !== null) {
-      if (this.#backupInFlight.format === format) return this.#backupInFlight.promise
+      if (this.#backupInFlight.format === format) {
+        // An explicit request takes ownership of an already-started idle backup.
+        if (!shouldContinue) this.#backupInFlight.shouldContinue = undefined
+        return this.#backupInFlight.promise
+      }
       return Promise.reject(Object.assign(new Error('已有备份正在进行。'), { code: 'backup-in-progress' }))
     }
-    const promise = createCompleteBackup(this.#root, this.#clock(), format).finally(() => { this.#backupInFlight = null })
-    this.#backupInFlight = { format, promise }
+    const flight = { format, shouldContinue }
+    const promise = createCompleteBackup(this.#root, this.#clock(), format, () => flight.shouldContinue?.() ?? true)
+      .finally(() => { this.#backupInFlight = null })
+    flight.promise = promise
+    this.#backupInFlight = flight
     return promise
   }
 

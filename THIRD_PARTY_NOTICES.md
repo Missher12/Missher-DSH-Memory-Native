@@ -35,3 +35,11 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## YAML parser
+
+`vendor/yaml/parse.cjs` is the `parse` export from the Node distribution
+of [yaml 2.9.1](https://www.npmjs.com/package/yaml/v/2.9.1), bundled as
+CommonJS for Node 22 with esbuild 0.27.1. The plugin reads Obsidian frontmatter
+without fetching a package during installation. The original ISC License
+is included at `vendor/yaml/LICENSE.txt`.

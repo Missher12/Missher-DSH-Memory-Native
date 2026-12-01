@@ -155,16 +155,54 @@ test('reaching the completion bound cannot clear a paid result and resend the wh
   t.after(() => rmSync(root, { recursive:true, force:true }))
   let calls=0
   const llm={async resolveModelInfo(){return {}},async *stream(){calls++;yield {type:'text-delta',text:'{"memories":[],"complete":true}'};yield {type:'finish',reason:{kind:'stop'}}}}
-  const {pipeline}=pipelineFor(root,llm)
+  const {pipeline,store}=pipelineFor(root,llm)
   pipeline.setConfig(resolveConfig({capture:{minTurnChars:0,maxCallsPerDay:0}}))
   await feed(pipeline,'该段已达到有界补全上限，必须保留旧付费证据。')
   const original=readCaptureTasks(root)[0]
   const text='{"memories":[],"complete":false}'
-  updateCaptureTask(root,original.id,{status:'partial',callState:'completed',attempts:1,completionDepth:2,resultText:text})
-  assert.equal(pipeline.retry(original.id).ok,false)
+  updateCaptureTask(root,original.id,{status:'partial',callState:'completed',attempts:1,completionDepth:2,resultText:text,
+    completionOf:original.id, result:{items:0,applied:0,truncated:true}, lastCallAt:T})
+  const unknownId = 'cap_' + 'b'.repeat(24)
+  writeCaptureTask(root,{...original,id:unknownId,status:'unknown',callState:'unknown',attempts:1})
+  assert.ok(store.write({kind:'fact',scope:'project',projectKey:original.projectKey,
+    content:'这条已写入的测试记忆应保留。',confidence:.95}).ok)
+  const journal = readCaptureTasks(root)
+  const snapshot = pipeline.status()
+  assert.equal(snapshot.stoppedPartial, 1)
+  const [stopped, unknown] = snapshot.tasks
+  assert.equal(stopped.recovery.eligible, false)
+  assert.match(stopped.recovery.reason, /没有新增记忆.*无法拆分/u)
+  assert.equal(unknown.recovery.eligible, true)
+  assert.equal(unknown.recovery.requiresConfirmation, true)
+  assert.deepEqual(pipeline.retry(original.id), {ok:false,reason:stopped.recovery.reason})
+  assert.equal(pipeline.retry(unknownId).ok,false)
+  assert.deepEqual(readCaptureTasks(root), journal)
   await pipeline.flush()
   assert.equal(calls,0)
   assert.equal(readCaptureTasks(root)[0].resultText,text)
+  assert.equal(store.list('project',original.projectKey).length,1)
+  updateCaptureTask(root,original.id,{result:{items:1,applied:1,truncated:true}})
+  const atLimit = pipeline.status().tasks.find(task => task.id === original.id)
+  assert.equal(atLimit.recovery.eligible,false)
+  assert.match(atLimit.recovery.reason,/上限/u)
+})
+
+test('an unapplied paid result can replay locally without spending a completion round', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-paid-replay-'))
+  t.after(() => rmSync(root,{recursive:true,force:true}))
+  let calls=0
+  const {pipeline,store}=pipelineFor(root,{async resolveModelInfo(){return {}},async *stream(){calls++}})
+  pipeline.setConfig(resolveConfig({capture:{minTurnChars:0,maxCallsPerDay:0}}))
+  await feed(pipeline,'旧段已确认事实：第0条独立事实：项目配置项 X0 已确认。')
+  const original=readCaptureTasks(root)[0]
+  updateCaptureTask(root,original.id,{status:'partial',callState:'completed',attempts:1,completionDepth:2,
+    resultTruncated:true,resultText:JSON.stringify({memories:[item(0)],complete:false})})
+  assert.equal(pipeline.status().tasks[0].recovery.eligible,true)
+  assert.equal(pipeline.retry(original.id).replay,true)
+  await pipeline.flush()
+  assert.equal(calls,0)
+  assert.equal(store.list('project',original.projectKey).length,1)
+  assert.equal(pipeline.status().tasks[0].recovery.eligible,false)
 })
 
 test('split children receive already extracted facts rather than asking for the same four again', async (t) => {

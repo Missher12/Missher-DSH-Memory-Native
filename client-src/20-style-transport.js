@@ -259,6 +259,8 @@
     .dsh-memory-activity-details { display: grid; gap: 8px; padding-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
     .dsh-memory-activity-details ul, .dsh-memory-activity-issues { margin: 0; padding-left: 20px; }
     .dsh-memory-activity-issues { margin-bottom: 8px; font-size: 12px; color: var(--memory-muted); overflow-wrap: anywhere; }
+    .dsh-memory-health-issue { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+    .dsh-memory-extraction-tasks > summary { width: fit-content; padding-block: 4px; }
     .dsh-memory-extraction-status .dsh-memory-activity-line { flex-wrap: wrap; }
     .dsh-memory-extraction-status > p { margin-bottom: 6px; }
     .dsh-memory-detail-actions {

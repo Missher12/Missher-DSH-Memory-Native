@@ -38,7 +38,7 @@ import {
 } from './obsidian.js'
 import { computeUsageSummary, localDayKey } from './usage-log.js'
 import { tokenize } from './tokenize.js'
-import { MEMORY_KINDS } from './records.js'
+import { isValidMemoryId, MEMORY_KINDS } from './records.js'
 import { forgetSourcePassage } from './source-passages.js'
 
 export { localDayKey }
@@ -298,7 +298,10 @@ export function captureRetry(backend, raw) {
   const taskId = typeof input.taskId === 'string' ? input.taskId : ''
   if (taskId === '') throw new PanelInputError('taskId is required')
   if (typeof backend.retryCapture !== 'function') throw new PanelInputError('capture retry is unavailable')
-  const result = backend.retryCapture(taskId, { confirmUnknown: input.confirmUnknown === true })
+  const result = backend.retryCapture(taskId, {
+    confirmUnknown: input.confirmUnknown === true,
+    ...(Number.isSafeInteger(input.expectedRevision) ? { expectedRevision: input.expectedRevision } : {}),
+  })
   if (result === null || typeof result !== 'object' || result.ok !== true) {
     throw new PanelInputError(result?.reason ?? 'capture task could not be retried')
   }
@@ -379,6 +382,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
     avgConfidence: confidenceCount === 0 ? null : Math.round((confidenceSum / confidenceCount) * 100) / 100,
     lastCapturedAt: lastCapturedAt === 0 ? null : lastCapturedAt,
     maintenance,
+    idleMaintenance: backend.getIdleStatus?.() ?? null,
     settingsIssue,
     lastInjection: typeof backend.getLastInjection === 'function' ? backend.getLastInjection() : null,
     contextUsage: sessionId === undefined ? null : (backend.getContextUsage?.(sessionId) ?? null),
@@ -387,6 +391,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
     semantic: backend.getSemanticStatus?.() ?? null,
     usage: computeUsageSummary(backend.root),
     capture: captureState?.counts ?? null,
+    captureStoppedPartial: captureState?.stoppedPartial ?? 0,
     captureBudget: captureState?.budget ?? null,
     captureStorage: captureState?.storage ?? null,
     captureStorageState: captureState?.storageState ?? null,
@@ -411,7 +416,9 @@ export function projectBrief(backend, raw) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new PanelInputError('limit must be an integer from 1 to 200')
   if (!Number.isSafeInteger(offset) || offset < 0) throw new PanelInputError('offset must be a nonnegative safe integer')
   try {
-    return deriveProjectBrief(backend.store, { projectKey: input.projectKey, limit, offset, now: Date.now() })
+    if (input.relatedTo != null && !isValidMemoryId(input.relatedTo)) throw new PanelInputError('invalid memory id')
+    return deriveProjectBrief(backend.store, { projectKey: input.projectKey, limit, offset, now: Date.now(),
+      topics: backend.projectTopics, relatedTo: input.relatedTo })
   } catch (error) {
     throw new PanelInputError(error instanceof Error ? error.message : String(error))
   }

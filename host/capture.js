@@ -20,6 +20,7 @@ import { MAX_MEMORIES_PER_PASS, buildExtractionPrompt, parseExtraction } from '.
 import {
   CAPTURE_DIR,
   SOURCE_DIR,
+  captureResultUnconfirmed,
   discardTurnSources,
   captureJournalHealth,
   captureStorageStatus,
@@ -50,7 +51,7 @@ import { analyzeUserMessageControls, explicitRememberText, isBareRemember } from
 import { grantSourceRecall, hasSourceRecallGrant } from './source-passages.js'
 import { readRecallSelection, readRecallSelections, recallSelectionId, writeRecallSelection } from './recall-journal.js'
 import { buildRecallSelectionPrompt, parseRecallSelectionResult, recallSelectionKey, recallSelectionSlotDigest } from './recall-selection.js'
-import { MIN_CONTINUATION_CHARS, MAX_CONTINUATION_DEPTH, MAX_COMPLETION_ROUNDS, RECOVERY_OUTPUT_TOKENS,
+import { MAX_CONTINUATION_DEPTH, MAX_COMPLETION_ROUNDS, RECOVERY_OUTPUT_TOKENS,
   emptyCapacityResult, sameRoute, dayKey, nextDayStart, receiptDay, combineSignals, automaticBudget,
   normalizeUsage, splitRanges } from './capture-budget.js'
 import { EXPLICIT_MEMORY_PATTERN, isOrdinaryDecision, memoryOptOut, sourceLabel, isDirectUserSource, isModelEvidenceSource, sourceIdLine } from './capture-evidence.js'
@@ -61,12 +62,41 @@ import { sourceEventTime } from './source-time.js'
 const SENSITIVE_REASON = '本轮含疑似凭据，未保存原文或请求提炼'
 const LOW_EFFORT_ORDER = ['off', 'none', 'minimal', 'low']
 const MODEL_FINISHES = new Set(['stop', 'max-tokens', 'length', 'tool-calls'])
-const CONFIRMED_REJECTIONS = new Set([
-  'NO_ADAPTER', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL',
-  'AUTH', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID',
-  'ACCOUNT_QUOTA', 'QUOTA', 'RATE_LIMIT', 'CONTEXT_WINDOW_EXCEEDED',
-  'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'CONTENT_REFUSED', 'EMPTY_RESPONSE',
-])
+
+function continuationRanges(task, entries) {
+  return (task.depth ?? 0) >= MAX_CONTINUATION_DEPTH ? null : splitRanges(entries)
+}
+
+function completionDepth(task, byId) {
+  let depth = task.completionDepth ?? 0
+  if (task.completionBudgetVersion === 1 || depth === 0) return depth
+  // Old builds counted empty responses as completion rounds.
+  const seen = new Set()
+  let parent = byId.get(task.parentTaskId)
+  while (parent?.completionOf && !seen.has(parent.id)) {
+    seen.add(parent.id)
+    if (emptyCapacityResult(parent)) depth = Math.max(0, depth - 1)
+    parent = byId.get(parent.parentTaskId)
+  }
+  return depth
+}
+
+const RECOVERABLE_TASK_STATES = new Set(['partial', 'failed', 'pending', 'unknown'])
+const UNKNOWN_EXTRACTION_REASON = '模型提取结果未知，请核对请求后再重试'
+
+function diagnosticToken(value) {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_.:/-]{0,159}$/iu.test(value) &&
+    !looksSensitive(value) ? value : undefined
+}
+
+function failureDiagnostics(failure) {
+  const status = failure?.status
+  return {
+    resultFailureCode: diagnosticToken(failure?.code),
+    resultHttpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined,
+    resultRequestId: diagnosticToken(failure?.requestId),
+  }
+}
 
 function textOfContent(content) {
   if (typeof content === 'string') return content
@@ -545,26 +575,76 @@ export class CapturePipeline {
     const root = this.#store?.root
     if (typeof root !== 'string') return { counts: countCaptureTasks([]), tasks: [] }
     const allTasks = readCaptureTasks(root)
-    const tasks = allTasks.slice(-200).map((task) => ({
-      id: task.id,
-      status: task.status,
-      callState: task.callState,
-      segmentIndex: task.segment?.index ?? null,
-      total: task.segment?.total ?? null,
-      attempts: task.attempts ?? 0,
-      parentTaskId: task.parentTaskId ?? null,
-      continuationTaskIds: task.continuationTaskIds ?? [],
-      recoveryOf: task.recoveryOf ?? null,
-      reason: task.reason ?? null,
-      waitReason: task.waitReason ?? null,
-      resumeAt: task.status === 'pending' ? task.resumeAt ?? null : null,
-      updatedAt: task.updatedAt ?? null,
-    }))
+    const limit = 200
+    const byId = new Map(allTasks.map(task => [task.id, task]))
+    const partialPlans = new Map()
+    let stoppedPartial = 0
+    for (const task of allTasks) {
+      if (task.status !== 'partial') continue
+      const plan = this.#recoveryPlan(task, byId)
+      partialPlans.set(task.id, plan)
+      if (plan.kind === 'blocked') stoppedPartial++
+    }
+    const planFor = task => partialPlans.get(task.id) ?? this.#recoveryPlan(task, byId)
+    let visibleTasks = allTasks
+    if (allTasks.length > limit) {
+      const selected = new Set()
+      const reserved = new Set()
+      // Keep the oldest eligible task in each recovery state accessible even
+      // when newer stopped or running tasks fill the detail window.
+      for (const task of allTasks) {
+        if (!RECOVERABLE_TASK_STATES.has(task.status) || task.continuationTaskIds?.length) continue
+        const state = captureResultUnconfirmed(task) ? 'unknown' : task.status
+        if (reserved.has(state) || planFor(task).kind === 'blocked') continue
+        selected.add(task)
+        reserved.add(state)
+        if (reserved.size === RECOVERABLE_TASK_STATES.size) break
+      }
+      for (let index = allTasks.length - 1; index >= 0 && selected.size < limit; index--) {
+        const task = allTasks[index]
+        if (task.status !== 'done' && task.status !== 'skipped') selected.add(task)
+      }
+      for (let index = allTasks.length - 1; selected.size < limit; index--) selected.add(allTasks[index])
+      visibleTasks = allTasks.filter(task => selected.has(task))
+    }
+    const tasks = visibleTasks.map((task) => {
+      const plan = planFor(task)
+      const diagnostics = failureDiagnostics({ code: task.resultFailureCode, status: task.resultHttpStatus,
+        requestId: task.resultRequestId })
+      const reason = typeof task.reason === 'string' ? task.reason : null
+      return {
+        id: task.id,
+        revision: task.revision ?? null,
+        status: task.status,
+        callState: task.callState,
+        segmentIndex: task.segment?.index ?? null,
+        total: task.segment?.total ?? null,
+        attempts: task.attempts ?? 0,
+        parentTaskId: task.parentTaskId ?? null,
+        continuationTaskIds: task.continuationTaskIds ?? [],
+        recoveryOf: task.recoveryOf ?? null,
+        recovery: {
+          eligible: plan.kind !== 'blocked',
+          requiresConfirmation: plan.kind === 'confirm',
+          reason: plan.reason ?? null,
+        },
+        reason: task.status === 'unknown' && reason?.startsWith('模型提取结果未知：')
+          ? UNKNOWN_EXTRACTION_REASON : reason,
+        resultFinishKind: diagnosticToken(task.resultFinishKind) ?? null,
+        resultFailureCode: diagnostics.resultFailureCode ?? null,
+        resultHttpStatus: diagnostics.resultHttpStatus ?? null,
+        resultRequestId: diagnostics.resultRequestId ?? null,
+        waitReason: task.waitReason ?? null,
+        resumeAt: task.status === 'pending' ? task.resumeAt ?? null : null,
+        updatedAt: task.updatedAt ?? null,
+      }
+    })
     const intakes = readTurnIntakes(root)
     const health = captureJournalHealth(root)
     const footprint = this.#sourceFootprint?.read()
     return {
       counts: countCaptureTasks(allTasks),
+      stoppedPartial,
       tasks,
       budget: this.#budgetStatus(allTasks),
       health,
@@ -590,106 +670,142 @@ export class CapturePipeline {
     return { pruned: null, compressed: { ...compressed, compacted }, storage: captureStorageStatus(root) }
   }
 
-  async maintainInBackground() {
+  async maintainInBackground(isIdle = () => true) {
     const root = this.#store?.root
     if (typeof root !== 'string') return
-    const shouldContinue = () => !this.#disposed && this.#config.maintenance.enabled
+    const shouldContinue = () => !this.#disposed && this.#config.maintenance.enabled && isIdle()
     await compressCaptureSourcesInBatches(root, shouldContinue)
     if (shouldContinue()) compactCaptureLedgers(root)
   }
 
   /** Explicit retry for an unknown/failed task; never called automatically. */
   retry(taskId, options = {}) {
+    if (this.#disposed) return { ok: false, reason: '插件正在重新加载，请稍后再试' }
     const root = this.#store?.root
     if (typeof root !== 'string') return { ok: false, reason: 'storage unavailable' }
-    const task = readCaptureTasks(root).find((entry) => entry.id === taskId)
+    const byId = new Map(readCaptureTasks(root).map(task => [task.id, task]))
+    const task = byId.get(taskId)
     if (task === undefined) return { ok: false, reason: 'task not found' }
-    if (task.revokedOnRestore === true) return { ok: false, reason: '来源受禁存凭据保护，不能重新提炼' }
-    if (task.status === 'running') return { ok: false, reason: 'task is still running' }
-    if (task.status === 'done') return { ok: false, reason: 'task already finished' }
-    if (task.status === 'unknown' && options.confirmUnknown !== true) {
+    if (options.expectedRevision !== undefined && task.revision !== options.expectedRevision) {
+      return { ok: false, reason: '任务状态已变化，请重新查看' }
+    }
+    const plan = this.#recoveryPlan(task, byId)
+    if (plan.kind === 'blocked') return { ok: false, reason: plan.reason }
+    if (plan.kind === 'confirm' && options.confirmUnknown !== true) {
       return { ok: false, reason: 'unknown result needs confirmUnknown=true before retrying' }
+    }
+    const result = this.#applyRecovery(root, task, plan)
+    this.#scheduleDrain()
+    return result
+  }
+
+  /** Decide from the current ledger without writing a task or scheduling a call. */
+  #recoveryPlan(task, byId, seen = new Set()) {
+    if (task.revokedOnRestore === true) return { kind: 'blocked', reason: '来源受禁存凭据保护，不能重新提炼' }
+    const source = task.replayUnavailableSourceId
+    if (typeof source === 'string' && (!canReadSource(this.#store.root, source) || readSource(this.#store.root, source) === null)) {
+      return { kind: 'blocked', reason: '已保存结果的来源原文不可读' }
+    }
+    if (task.status === 'running') return { kind: 'blocked', reason: 'task is still running' }
+    if (task.status === 'done') return { kind: 'blocked', reason: 'task already finished' }
+    if (!RECOVERABLE_TASK_STATES.has(task.status) || seen.has(task.id)) {
+      return { kind: 'blocked', reason: '任务已跳过或没有可恢复的来源' }
+    }
+    seen.add(task.id)
+    if (captureResultUnconfirmed(task)) return { kind: 'confirm' }
+
+    const partial = task.status === 'partial' || task.partial === true
+    if (partial && Array.isArray(task.continuationTaskIds) && task.continuationTaskIds.length > 0) {
+      const children = []
+      for (const id of task.continuationTaskIds) {
+        const child = byId.get(id)
+        if (!child) continue
+        const plan = this.#recoveryPlan(child, byId, seen)
+        if (plan.kind !== 'blocked' && plan.kind !== 'confirm') children.push({ task: child, plan })
+      }
+      return children.length > 0 ? { kind: 'children', children }
+        : { kind: 'blocked', reason: '没有可自动继续的补全子段，请查看子任务状态' }
+    }
+    if (partial && emptyCapacityResult(task)) {
+      if (task.recoveryOf) return { kind: 'blocked', reason: '增大输出额度后仍无可用正文' }
+      const requested = task.requestMaxTokens ?? 800
+      const outputTokenLimit = Math.min(32000, Math.max(RECOVERY_OUTPUT_TOKENS, requested * 4, this.#config.extraction.maxOutputTokens))
+      return outputTokenLimit > requested ? { kind: 'capacity', outputTokenLimit }
+        : { kind: 'blocked', reason: '已达到模型输出额度上限，请检查宿主模型配置' }
+    }
+    const savedResult = typeof task.resultText === 'string' && task.resultText.trim() !== ''
+    // Older builds marked a paid, truncated response as failed if its JSON was
+    // cut off. Replaying can split that range without resending the parent.
+    // A processed partial already has its result and follows the bounded rules.
+    if (savedResult && task.resultTruncated === true && task.callState === 'completed' && (!partial || !task.result)) {
+      return { kind: 'replay' }
+    }
+    if (!partial) return { kind: savedResult && task.resultParseFailed !== true ? 'replay' : 'retry' }
+    const entries = task.segment?.entries ?? []
+    const halves = continuationRanges(task, entries)
+    if (halves) return { kind: 'split', halves }
+    if (task.completionOf !== undefined && task.result?.applied === 0) {
+      return { kind: 'blocked', reason: '上轮补全没有新增记忆，剩余范围无法拆分' }
+    }
+    const depth = completionDepth(task, byId)
+    if (entries.length > 0 && depth < MAX_COMPLETION_ROUNDS) return { kind: 'completion', depth }
+    return { kind: 'blocked', reason: '已达有界补全上限或没有可用范围' }
+  }
+
+  #applyRecovery(root, task, plan) {
+    const taskId = task.id
+    if (plan.kind === 'children') {
+      let retried = 0
+      for (const child of plan.children) {
+        retried += this.#applyRecovery(root, child.task, child.plan).retried ?? 1
+      }
+      return { ok: true, id: taskId, continuation: true, retried }
     }
     const previousBudget = automaticBudget(task)
     if ((task.automaticCallDay === undefined || task.automaticCallAt === undefined) && previousBudget.calls > 0) {
       updateCaptureTask(root, taskId, { automaticCallDay: previousBudget.day, automaticCalls: previousBudget.calls,
         automaticCallAt: task.automaticCallAt ?? task.lastCallAt })
     }
-    const partial = task.status === 'partial' || task.partial === true
-    if (partial && Array.isArray(task.continuationTaskIds) && task.continuationTaskIds.length > 0) {
-      const retried = this.#retryOpenChildren(root, task, new Set())
-      this.#scheduleDrain()
-      return { ok: true, id: taskId, continuation: true, retried }
-    }
-    if (partial && emptyCapacityResult(task)) {
-      if (task.recoveryOf) return { ok: false, reason: '增大输出额度后仍无正文；请先修正宿主模型配置，不能继续重复收费' }
+    if (plan.kind === 'capacity') {
       // Keep the old paid receipt immutable; a deterministic child represents
       // the explicit, changed-capacity attempt on just this unfinished range.
-      const outputTokenLimit = Math.min(32000, Math.max(RECOVERY_OUTPUT_TOKENS, (task.requestMaxTokens ?? 800) * 4, this.#config.extraction.maxOutputTokens))
-      if (outputTokenLimit <= (task.requestMaxTokens ?? 800)) return { ok: false, reason: '已达到输出额度上限，请先修正模型配置' }
-      const id = captureTaskIdOf({ sessionId: task.sessionId, turnKey: `${task.id}:capacity-recovery`, segmentIndex: 0, sourceIds: task.sourceIds, total: 1 })
+      const sourceIds = task.sourceIds ?? []
+      const id = captureTaskIdOf({ sessionId: task.sessionId, turnKey: `${task.id}:capacity-recovery`, segmentIndex: 0, sourceIds, total: 1 })
       if (!readCaptureTasks(root).some(entry => entry.id === id)) writeCaptureTask(root, {
         id, sessionId: task.sessionId, projectKey: task.projectKey,
         turnKey: `${task.id}:capacity-recovery`, parentTaskId: task.id, recoveryOf: task.id,
-        segment: task.segment, sourceIds: task.sourceIds, route: task.route,
-        appliedContents: this.#appliedContents(task), outputTokenLimit,
+        segment: task.segment, sourceIds, route: task.route,
+        appliedContents: this.#appliedContents(task), outputTokenLimit: plan.outputTokenLimit,
         status: 'pending', callState: 'not-sent', attempts: 0, manual: true,
         reason: '显式恢复已确认无正文的缺失范围，保留旧调用回执', createdAt: this.#clock(),
       })
       updateCaptureTask(root, taskId, { continuationTaskIds: [id], retryAt: this.#clock() })
-      this.#scheduleDrain()
       return { ok: true, id: taskId, continuationTaskIds: [id], recovery: true }
     }
-    // A completed saved truncated result must be replayed locally (and split by
-    // the normal apply path), never cleared and re-sent as the whole parent.
-    const savedTruncated = task.resultTruncated === true && typeof task.resultText === 'string' &&
-      task.resultText.trim() !== '' && task.callState === 'completed'
-    if (savedTruncated) {
-      updateCaptureTask(root, taskId, {
-        status: 'pending',
-        callState: 'completed',
-        reason: 'local replay of the saved truncated result; no parent request re-sent',
-        retryAt: this.#clock(),
-        manual: true,
-        completion: true,
-        replay: true,
-      })
-      this.#scheduleDrain()
-      return { ok: true, id: taskId, replay: true }
-    }
-    if (partial) {
+    if (plan.kind === 'split' || plan.kind === 'completion') {
       const retryTask = { ...task, manual: true, appliedContents: this.#appliedContents(task) }
-      const continuation = this.#scheduleContinuations(retryTask, task.segment?.entries ?? [])
-      if (continuation.length > 0) {
-        updateCaptureTask(root, taskId, { continuationTaskIds: continuation, manual: true, retryAt: this.#clock() })
-        this.#scheduleDrain()
-        return { ok: true, id: taskId, continuation: true, continuationTaskIds: continuation }
-      }
-      const completion = this.#scheduleCompletion(retryTask, task.segment?.entries ?? [], this.#appliedContents(task))
-      if (completion.length > 0) {
-        updateCaptureTask(root, taskId, { continuationTaskIds: completion, manual: true, retryAt: this.#clock() })
-        this.#scheduleDrain()
-        return { ok: true, id: taskId, completion: true, continuationTaskIds: completion }
-      }
-      return { ok: false, reason: '已达有界补全上限或没有可用范围；保留旧结果，不重复付费重发' }
+      const entries = task.segment?.entries ?? []
+      const continuationTaskIds = plan.kind === 'split' ? this.#scheduleContinuations(retryTask, entries, plan.halves)
+        : this.#scheduleCompletion(retryTask, entries, retryTask.appliedContents, plan.depth)
+      updateCaptureTask(root, taskId, { continuationTaskIds, manual: true, retryAt: this.#clock() })
+      return { ok: true, id: taskId, [plan.kind === 'split' ? 'continuation' : 'completion']: true, continuationTaskIds }
     }
-    const clearStoredResult = partial || task.resultParseFailed === true || !String(task.resultText ?? '')
+    const replay = plan.kind === 'replay'
     updateCaptureTask(root, taskId, {
       status: 'pending',
-      callState: clearStoredResult ? 'not-sent' : 'completed',
-      reason: partial ? 'manual completion of a partial extraction' : 'manual retry requested',
+      callState: replay ? 'completed' : 'not-sent',
+      reason: replay ? 'local replay of the saved result' : 'manual retry requested',
       retryAt: this.#clock(),
       manual: true,
       waitReason: null,
       resumeAt: null,
-      completion: partial,
-      ...(clearStoredResult
+      completion: task.completion === true || (replay && (task.status === 'partial' || task.partial === true)),
+      ...(!replay
         ? { resultText: undefined, resultTruncated: undefined, resultUsage: undefined, resultParseFailed: undefined,
-            resultFinishKind: undefined, resultFailureCode: undefined, replay: false }
-        : { replay: true }),
+            resultFinishKind: undefined, resultFailureCode: undefined, resultHttpStatus: undefined, resultRequestId: undefined, replay: false }
+        : { replay: true, replayUnavailableSourceId: undefined }),
     })
-    this.#scheduleDrain()
-    return { ok: true, id: taskId }
+    return { ok: true, id: taskId, ...(replay ? { replay: true } : {}) }
   }
 
   /** Recover already-paid item texts for a bounded completion prompt. */
@@ -706,22 +822,11 @@ export class CapturePipeline {
   }
 
   /** Bounded "missing only" pass for a dense segment that cannot be split further. */
-  #scheduleCompletion(task, entries, appliedContents) {
+  #scheduleCompletion(task, entries, appliedContents, plannedDepth) {
     const root = this.#store?.root
     if (typeof root !== 'string') return []
-    const tasks = readCaptureTasks(root)
-    let depth = task.completionDepth ?? 0
-    // Old versions spent completion rounds on empty output. Discount those
-    // proven-empty ancestors once; new children carry the normalized budget.
-    if (task.completionBudgetVersion !== 1 && depth > 0) {
-      const seen = new Set()
-      let parent = tasks.find(entry => entry.id === task.parentTaskId)
-      while (parent?.completionOf && !seen.has(parent.id)) {
-        seen.add(parent.id)
-        if (emptyCapacityResult(parent)) depth = Math.max(0, depth - 1)
-        parent = tasks.find(entry => entry.id === parent.parentTaskId)
-      }
-    }
+    const tasks = new Map(readCaptureTasks(root).map(entry => [entry.id, entry]))
+    const depth = plannedDepth ?? completionDepth(task, tasks)
     if (depth >= MAX_COMPLETION_ROUNDS) return []
     const ranges = entries.map((entry) => ({ sourceId: entry.sourceId, from: entry.from, to: entry.to }))
     if (ranges.length === 0) return []
@@ -733,7 +838,7 @@ export class CapturePipeline {
       sourceIds,
       total: 1,
     })
-    if (!tasks.some((entry) => entry.id === id)) {
+    if (!tasks.has(id)) {
       writeCaptureTask(root, {
         id,
         sessionId: task.sessionId,
@@ -759,25 +864,6 @@ export class CapturePipeline {
       })
     }
     return [id]
-  }
-
-  /** Retry only unfinished descendants of a partial parent; never re-send done work. */
-  #retryOpenChildren(root, task, seen) {
-    if (seen.has(task.id)) return 0
-    seen.add(task.id)
-    let touched = 0
-    const tasks = readCaptureTasks(root)
-    for (const childId of Array.isArray(task.continuationTaskIds) ? task.continuationTaskIds : []) {
-      const child = tasks.find((entry) => entry.id === childId)
-      if (child === undefined || ['done', 'skipped', 'running', 'unknown'].includes(child.status)) continue
-      if (Array.isArray(child.continuationTaskIds) && child.continuationTaskIds.length > 0) {
-        touched += this.#retryOpenChildren(root, child, seen)
-        continue
-      }
-      // Use the same paid-result/completion rules as a direct leaf retry.
-      if (this.retry(child.id).ok) touched += 1
-    }
-    return touched
   }
 
   #messageInput(session, event, role, text, submission) {
@@ -996,6 +1082,7 @@ export class CapturePipeline {
         try {
           await this.#processTask(task)
         } catch (error) {
+          if (this.#disposed) return
           // A journal write or unexpected error must not escape into the turn.
           this.#logger?.warn?.(`[dsh-memory] capture task ${task.id} failed: ${error instanceof Error ? error.message : String(error)}`)
           try {
@@ -1058,6 +1145,7 @@ export class CapturePipeline {
     let route = task.route
     if (route === null || route === undefined) {
       route = await this.#defaultRoute()
+      if (this.#disposed) return
       if (route === undefined) {
         updateCaptureTask(root, task.id, { status: 'pending', reason: '模型路由暂不可用' })
         return
@@ -1066,6 +1154,7 @@ export class CapturePipeline {
     }
     if (route.reasoningEffort === undefined) {
       const effort = await this.#effortFor(route.provider, route.model, this.#config.extraction.reasoningEffort)
+      if (this.#disposed) return
       if (effort.reasoningEffort !== undefined) {
         route = { ...route, ...effort }
         updateCaptureTask(root, task.id, { route })
@@ -1214,10 +1303,11 @@ export class CapturePipeline {
     try {
       result = await this.#collect(route, prompt, maxTokens)
     } catch (error) {
+      if (this.#disposed) return
       // Only a provider outcome, not a host-side stream failure, settles the call.
       if (error?.completed === true) {
         const receipt = { resultFinishKind: error.finishKind, resultUsage: error.usage ?? null,
-          ...(error.failureCode === undefined ? {} : { resultFailureCode: error.failureCode }),
+          ...error.failureDiagnostics,
           reasoningChars: error.reasoningChars ?? 0, promptTokens, transcriptChars: transcript.length, completedAt: this.#clock(),
           ...(automaticReservation === null ? {} : {
             budgetReservation: this.#settledReservation(automaticReservation, normalizeUsage(error.usage)),
@@ -1248,7 +1338,8 @@ export class CapturePipeline {
         status: 'unknown',
         callState: 'unknown',
         resultFinishKind: error?.finishKind,
-        reason: `模型提取结果未知：${error instanceof Error ? error.message : String(error)}；请确认后手动重试`,
+        ...error?.failureDiagnostics,
+        reason: UNKNOWN_EXTRACTION_REASON,
       })
       this.#logger?.warn?.('[dsh-memory] extraction result unknown; task left for explicit retry')
       this.#onExtraction({
@@ -1298,7 +1389,8 @@ export class CapturePipeline {
     for (const ref of task.segment?.entries ?? []) {
       const source = readSource(root, ref.sourceId)
       if (source === null) {
-        updateCaptureTask(root, task.id, { status: 'failed', callState: 'completed', reason: '已保存结果无法重放：来源原文不可读；不会重发模型请求' })
+        updateCaptureTask(root, task.id, { status: 'failed', callState: 'completed', replayUnavailableSourceId: ref.sourceId,
+          reason: '已保存结果的来源原文不可读，保留原回执' })
         return
       }
       entries.push({ ...ref, source })
@@ -1479,12 +1571,11 @@ export class CapturePipeline {
   }
 
   /** Create durable child tasks for the two halves of a capped/truncated range. */
-  #scheduleContinuations(task, entries, appliedContents = []) {
+  #scheduleContinuations(task, entries, plannedHalves) {
     if (Array.isArray(task.continuationTaskIds) && task.continuationTaskIds.length > 0) {
       return task.continuationTaskIds
     }
-    if ((task.depth ?? 0) >= MAX_CONTINUATION_DEPTH) return []
-    const halves = splitRanges(entries)
+    const halves = plannedHalves ?? continuationRanges(task, entries)
     if (halves === null) return []
     const root = this.#store?.root
     if (typeof root !== 'string') return []
@@ -1702,6 +1793,7 @@ export class CapturePipeline {
     }
     let text = ''
     let finish
+    let streamError
     let usage = null
     let reasoningChars = 0
     try {
@@ -1724,19 +1816,17 @@ export class CapturePipeline {
         else if (chunk.usage !== undefined) usage = normalizeUsage(chunk.usage) ?? usage
       }
     } catch (error) {
-      if (!MODEL_FINISHES.has(finish?.kind)) throw error
+      if (!MODEL_FINISHES.has(finish?.kind)) streamError = error
     }
     if ((finish?.kind === 'length' || finish?.kind === 'max-tokens') && text.trim() !== '') {
       return { text, truncated: true, usage, finishKind: finish.kind, reasoningChars }
     }
     if (finish?.kind !== 'stop') {
-      const code = finish?.failure?.code
-      const refused = finish?.kind === 'error' && usage === null && text === '' && reasoningChars === 0 &&
-        CONFIRMED_REJECTIONS.has(code)
-      const error = new Error(`extraction stream ended with ${finish?.kind ?? 'missing-finish'}`)
-      error.finishKind = finish?.kind ?? 'missing-finish'
-      error.completed = MODEL_FINISHES.has(finish?.kind) || refused
-      if (refused) error.failureCode = code
+      const finishKind = diagnosticToken(finish?.kind) ?? 'missing-finish'
+      const error = new Error(`extraction stream ended with ${finishKind}`)
+      error.finishKind = finishKind
+      error.completed = MODEL_FINISHES.has(finish?.kind)
+      error.failureDiagnostics = failureDiagnostics(finish?.failure ?? streamError?.failure ?? streamError)
       error.usage = usage
       error.reasoningChars = reasoningChars
       throw error

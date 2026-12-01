@@ -1,4 +1,5 @@
 import { hotRecord } from './cache-records.js'
+import { projectQuoteReader } from './project-topics.js'
 import { isValidProjectKey } from './paths.js'
 import { estimateTokens, formatMemoryLine, hasMeaningfulMatch } from './recall.js'
 
@@ -21,6 +22,41 @@ function sectionFor(record, now) {
   return meta.kind === 'decision' ? 'decisions' : 'current'
 }
 
+// Collapse identical, equally effective quotations in the view only. A numeric
+// difference is ambiguous only when the surrounding words and units agree.
+function organizeQuotes(records, now) {
+  const rows = new Map(), values = new Map()
+  for (const row of records) {
+    const key = JSON.stringify([row.content, row.status, row.kind, row.validFrom, row.validTo, row.supersedesId])
+    const previous = rows.get(key)
+    if (previous) {
+      if (!previous.members.some(item => item.id === row.id)) previous.members.push({ id: row.id, revision: row.revision })
+      if (!previous.sourceRefs.some(ref => ref.sourceId === row.sourceRefs[0].sourceId && ref.from === row.sourceRefs[0].from)) {
+        previous.sourceRefs.push(...row.sourceRefs)
+      }
+      continue
+    }
+    const record = { ...row, members: [{ id: row.id, revision: row.revision }] }
+    rows.set(key, record)
+    if (!['current', 'decisions'].includes(sectionFor(row, now))) continue
+    const text = row.content.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+    const numbers = text.match(/\d+(?:[:.]\d+)*/gu)
+    if (numbers?.length !== 1) continue
+    const template = text.replace(/\d+(?:[:.]\d+)*/gu, '#')
+    if (!values.has(template)) values.set(template, new Map())
+    const alternatives = values.get(template), value = numbers[0]
+    if (!alternatives.has(value)) alternatives.set(value, [])
+    alternatives.get(value).push(record)
+  }
+  for (const alternatives of values.values()) {
+    if (alternatives.size < 2) continue
+    for (const entries of alternatives.values()) {
+      for (const entry of entries) entry.conflict = true
+    }
+  }
+  return [...rows.values()]
+}
+
 /** A live view of current authority revisions, never a second summary store. */
 export function deriveProjectBrief(store, input) {
   const { projectKey, limit = 100, offset = 0, now = Date.now() } = input ?? {}
@@ -29,11 +65,15 @@ export function deriveProjectBrief(store, input) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative safe integer')
   if (!Number.isFinite(now)) throw new TypeError('now must be a finite timestamp')
   const groups = new Map(SECTIONS.map(([id]) => [id, []]))
-  const records = store.list('project', projectKey)
+  const { topics, relatedTo } = input
+  store.refreshScope?.('project', projectKey)
+  const quotes = projectQuoteReader(store, projectKey)
+  const records = relatedTo == null ? store.list('project', projectKey)
+    : organizeQuotes(topics?.read(projectKey, relatedTo, quotes) ?? [], now)
   for (const record of records) {
     const meta = hotRecord(record)
     if (meta.scope !== 'project' || meta.projectKey !== projectKey) continue
-    const section = sectionFor(record, now)
+    const section = relatedTo != null && record.conflict ? 'unresolved' : sectionFor(record, now)
     if (section !== null) groups.get(section).push(record)
   }
   // Paging happens before reading text or source excerpts from lazy records.
@@ -48,13 +88,18 @@ export function deriveProjectBrief(store, input) {
     if (!page.length) continue
     sections.push({ id, title, items: page.map(record => ({
       id: record.id,
+      ...(relatedTo == null && topics?.hasRelated(record, quotes) ? { relatedTopic: record.topic } : {}),
+      ...(relatedTo != null ? { members: record.members, conflict: record.conflict === true } : {}),
       revision: record.revision,
       kind: record.kind,
       scope: 'project',
       projectKey,
       content: record.content,
       status: record.status,
-      sourceRefs: (record.sourceRefs ?? []).map(ref => ({ ...ref })),
+      // Legacy message-only references remain inspectable. Source-backed
+      // excerpts must still resolve to an authorized original at read time.
+      sourceRefs: (relatedTo != null ? record.sourceRefs
+        : [...(record.sourceRefs ?? []).filter(ref => !ref.sourceId), ...quotes(record, true)]).map(ref => ({ ...ref })),
       validFrom: time(record.validFrom),
       validTo: time(record.validTo),
       observedAt: time(record.observedAt),

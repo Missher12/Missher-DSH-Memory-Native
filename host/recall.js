@@ -213,7 +213,8 @@ export function classifyRecallHits(hits, query, options = {}) {
     const discrimination = content.reduce((max, entry) => Math.max(max, entry.idf), 0)
     const matchedWeight = content.reduce((sum, entry) => sum + entry.idf, 0)
     const coverage = Math.min(1, queryWeight > 0 ? matchedWeight / queryWeight : new Set(content.map((entry) => entry.term)).size / queryCount)
-    if (sBi >= thresholds.auto || (sBi >= thresholds.soft && discrimination >= thresholds.discrimination && coverage >= thresholds.coverage)) {
+    if (sBi >= thresholds.auto || (sBi >= thresholds.soft && discrimination >= thresholds.discrimination && coverage >= thresholds.coverage) ||
+        matchesResponseStylePreference(hit.record, query)) {
       auto.push(hit)
     } else if (sBi >= thresholds.drop) {
       gray.push(hit)
@@ -369,21 +370,12 @@ function joinedChineseEntity(entityTerms) {
 function hasGrammaticalObjectBoundary(content, entity) {
   const match = entity.match(/^([\p{Script=Han}]{2,}?)(路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|日志|队列|容器|集群|接口|账号)$/u)
   if (!match) return false
-  const phrase = `${match[1]}的${match[2]}`
-  const modifiers = /(?:当前|现有|这个|本次|本|该)$/u
-  const separators = /[\s\p{P}]/u
-  for (let offset = 0; ; ) {
-    const found = content.indexOf(phrase, offset)
-    if (found < 0) return false
-    const before = content.slice(0, found), preceding = [...before].at(-1)
-    if (!preceding || separators.test(preceding)) return true
-    const modifier = modifiers.exec(before)
-    if (modifier) {
-      const beforeModifier = [...before.slice(0, -modifier[0].length)].at(-1)
-      if (!beforeModifier || separators.test(beforeModifier)) return true
-    }
-    offset = found + phrase.length
+  const phrases = [`${match[1]}的${match[2]}`]
+  // A named owner can qualify a compound object such as 账本的方案快照.
+  if (match[2] === '快照' && /(?:账本|系统|数据库|服务|项目|工程)方案$/u.test(match[1])) {
+    phrases.push(`${match[1].slice(0, -2)}(?:的|把|将)方案快照`)
   }
+  return new RegExp(String.raw`(?:^|[\s\p{P}])(?:当前|现有|这个|本次|本|该)?(?:${phrases.join('|')})`, 'u').test(content)
 }
 
 export function matchesRecallEntity(hit, entityTerms) {
@@ -534,6 +526,19 @@ export function isPreferenceQuery(query) {
   return /(?:偏好|喜欢|喜好|习惯|倾向|希望|风格|表达方式|沟通方式|回复语言|回答语言|语言要求|语言偏好|preferred?|preference|style|tone)/iu.test(String(query ?? ''))
 }
 
+const PREFERENCE_CATEGORY_PREFIX = /^(?:我|用户)(?:通常|更)?(?:偏好|喜欢|习惯|倾向)(?:使用|采用|用)?(?:什么|哪[个种])\s*(?=\S)/u
+const OWN_PREFERENCE_PREFIX = /^(?:我|用户)(?:(?:偏好|喜欢|习惯)的|的)\s*/u
+const RESPONSE_STYLE_DETAIL = /简[洁短要明]|详[细尽]|精简|直接|直白|正式|通俗|易懂|好懂|白话|口语|幽默|委婉|礼貌|分点|\beli5\b/iu
+
+export function matchesResponseStylePreference(record, query) {
+  if (record?.kind !== 'preference') return false
+  const question = String(query ?? '').normalize('NFKC').trim()
+  const category = question.replace(PREFERENCE_CATEGORY_PREFIX, '').replace(OWN_PREFERENCE_PREFIX, '')
+  if (category === question) return false
+  if (!/^(?:回答|回复|答复)(?:的)?风格(?:偏好)?(?:是什么(?:样的)?|怎么样|如何)?[?。.!！]*$/u.test(category)) return false
+  return splitFactClauses(record.content).some(clause => /回答|回复|答复|沟通|表达/u.test(clause) && RESPONSE_STYLE_DETAIL.test(clause))
+}
+
 // Bound retrieval work, never the list of questions whose coverage is reported.
 export const MAX_RECALL_LOOKUPS = 16
 
@@ -558,11 +563,11 @@ const detailKinds = [
     fact: /\b(?:name\s+(?:is|was)|named|called)\s+\S+/iu },
   { name: 'floor', ask: /(?:哪(?:一)?|第几|几)[层楼]|楼层|\bwhich floor\b/iu,
     fact: /(?:第?[\d零一二三四五六七八九十百]+[层楼]|[上下顶底]层|地下.{0,5}层|\bfloor\s*\d+\b)/iu },
-  { name: 'retention', ask: /保留(?:期限|时间|时长|多久|多少天|几天)?|留存(?:期限|多久)|保存多久|保多久|留多久|^多久/u,
+  { name: 'retention', ask: /(?:保留|留存)(?:期限|时间|时长|多久|多少天|几天)?|保存多久|保多久|留多久|^多久/u,
     fact: /(?:保留|留存|保存).{0,18}(?:\d+|[一二三四五六七八九十半]+)\s*(?:天|日|周|月|年|小时)|(?:永久|长期)保留/u },
-  { name: 'clock', ask: /(?:执行|启动|开始|运行|调度)时间|(?<!超)时间$|几点|什么时[候刻]/u,
+  { name: 'clock', ask: /(?:执行|启动|开始|运行|调度)(?:时间|时刻)|(?<!超)时间$|几点|什么时[候刻]|哪(?:个|一)?时刻/u,
     fact: /(?:[01]?\d|2[0-3])[:：][0-5]\d|(?:凌晨|早上|上午|下午|晚上|每日|每天).{0,6}[一二三四五六七八九十\d]+点/u },
-  { name: 'reason', ask: /为什么|为何|什么原因|为了什么|改动原因|变更原因/u,
+  { name: 'reason', ask: /为什么|为何|什么原因|为了什么|出于(?:什么|何种|哪种)考虑|改动原因|变更原因/u,
     fact: /因为|由于|为了|以便|避开|避免|原因|缘于|出于|否则|免得|防止/u },
 ]
 function requestedDetail(part) {
@@ -575,7 +580,7 @@ function requestedDetail(part) {
 
 function entityResidueForPart(part) {
   const text = String(part ?? '').normalize('NFKC')
-  const category = text.replace(/^(?:我|用户)(?:通常|更)?(?:偏好|喜欢|习惯|倾向)(?:使用|采用|用)?(?:什么|哪[个种])\s*(?=\S)/u, '')
+  const category = text.replace(PREFERENCE_CATEGORY_PREFIX, '')
   // A preference question must match its category. Match the unit named in
   // the evidence, without treating conversational words as entity anchors.
   return (category === text ? text : category.replace(/计量单位/gu, '单位'))
@@ -864,10 +869,14 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
         .replace(/(?:每天|每日|现在|当时|当初|这次|具体|安排在|定在|的)/gu, ' ')
         .trim()
     }
+    const detail = details[i]?.name
+    if (detail === 'clock') subject = subject.replace(/(?:^|\s)一天中$/u, '').trim()
     const residue = entityResidueForPart(subject)
-    if (details[i]?.name === 'retention' && /^(?:记录|记录的)$/u.test(residue)) {
+    if (detail === 'retention' && /^(?:记录|生成文件)(?:会|可|要|能)?$/u.test(residue.replace(/\s+/gu, ''))) {
       subject = ''
-    } else if (details[i]?.name === 'clock' &&
+    } else if (detail === 'reason' && /^(?:(?:后来|曾经)\s*)?(?:调整|挪|改(?:变|动)?|更改)(?:了)?(?:时间|时刻|时段|排程|安排)(?:是)?$/u.test(residue)) {
+      subject = ''
+    } else if (detail === 'clock' &&
         /^(?:(?:时间|时刻)\s*)?(?:(?:又|则|也|仍)\s*)?(?:是|在)?$/u.test(residue)) {
       subject = ''
     }
