@@ -17,6 +17,23 @@ import { dispatchMcpRequest } from '../host/local-sharing-mcp.js'
 const PROJECT_A = 'same-topic-a'
 const PROJECT_B = 'same-topic-b'
 
+test('shared search withholds a legacy duplicate of a locally forgotten original', t => {
+  const { root, owner } = fixture(t)
+  const scope = { scope: 'project', projectKey: PROJECT_A }
+  const text = '白榆封卷每天 04:27 执行。'
+  const anchor = { sessionId: 'archived-conversation', messageId: 'schedule', role: 'user', sourceKind: 'user' }
+  const source = saveSource(root, { ...scope, ...anchor, text })
+  const store = new MemoryStore({ root }).open()
+  store.revokeSource(source.id, PROJECT_A)
+  assert.ok(store.write({ ...scope, kind: 'fact', content: text, confidence: .95,
+    evidenceRole: 'user', sourceRefs: [anchor] }).ok)
+  assert.ok(store.write({ ...scope, kind: 'fact', content: '白榆封卷的介质放在北柜。', confidence: .95 }).ok)
+  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: PROJECT_A })
+  t.after(() => service.close())
+  const bodies = service.search('白榆封卷', PROJECT_A).hits.map(hit => hit.content)
+  assert.deepEqual(bodies, ['白榆封卷的介质放在北柜。'])
+})
+
 test('both local hooks keep friends and family in one birth count question', async t => {
   const { root, owner } = fixture(t)
   const cwd = join(root, 'birth-count-workspace')

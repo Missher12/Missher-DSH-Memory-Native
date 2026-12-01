@@ -4,7 +4,7 @@ import { linkSync, lstatSync, readFileSync, readdirSync, realpathSync, unlinkSyn
 import { dirname, join, resolve } from 'node:path'
 import { readAuthorityIntent } from './authority-intent.js'
 import { blockSourceRecall, CAPTURE_DIR, discardTurnSources, noSaveSourceIds, readTurnIntakes,
-  retireRestoredCaptureTasks, TURNS_FILE } from './capture-journal.js'
+  recordSourceId, retireRestoredCaptureTasks, someRecordSource, sourceRecallBlock, TURNS_FILE } from './capture-journal.js'
 import { scopePaths } from './paths.js'
 import { atomicWritePrivate, syncDirectory, withFileLock } from './persistence.js'
 import { invalidateStoredRecallReports, legacyPurgedScopes } from './recall-reports.js'
@@ -26,6 +26,15 @@ const sourceDirectory = root => join(root, CAPTURE_DIR, 'sources')
 function entries(dir) {
   try { return readdirSync(dir, { withFileTypes: true }) }
   catch (error) { if (error?.code === 'ENOENT') return []; throw error }
+}
+
+function sourceBlocks(root) {
+  const blocks = new Map()
+  for (const entry of entries(sourceDirectory(root))) {
+    const match = /^(src_[a-f0-9]{24})\.recall-blocked$/u.exec(entry.name)
+    if (match && entry.isFile()) blocks.set(match[1], sourceRecallBlock(root, match[1]) ?? 'legacy')
+  }
+  return blocks
 }
 
 function ownersMatch(current, saved, currentRoot, backup) {
@@ -54,17 +63,14 @@ function collectRevocations(root) {
   const turnsFile = join(root, CAPTURE_DIR, TURNS_FILE)
   const sourceDir = sourceDirectory(root)
   const turnsStamp = fileStamp(turnsFile), sourceStamp = fileStamp(sourceDir)
-  const sources = []
-  for (const entry of entries(sourceDir)) {
-    const match = /^(src_[a-f0-9]{24})\.recall-blocked$/u.exec(entry.name)
-    if (match && entry.isFile()) sources.push(match[1])
-  }
+  const sources = sourceBlocks(root)
   const turns = readTurnIntakes(root)
   if (turns.corrupt || turnsStamp !== fileStamp(turnsFile) || sourceStamp !== fileStamp(sourceDir)) {
     throw new Error('原文的撤权记录正在变化或已损坏，请核对后重试。')
   }
   for (const id of noSaveSourceIds(turns.intakes)) if (validSourceId(id)) deniedSources.add(id)
-  return { records:[...records.values()], purgedIds:[...purgedIds], blockedSources:sources,
+  return { records:[...records.values()], purgedIds:[...purgedIds], blockedSources:[...sources.keys()],
+    sourceBlocks:[...sources].filter(([, reason]) => reason !== 'legacy'),
     deniedSources:[...deniedSources], purgedNotes:[...readPurgedNoteDigests(root)]
       .filter(([id]) => purgedIds.has(id)).map(([id, hashes]) => [id, [...hashes]]) }
 }
@@ -103,6 +109,12 @@ function checkReceiptData(data) {
       !validArray(data.blockedSources,validSourceId) || !validArray(data.deniedSources,validSourceId) ||
       !validArray(data.purgedNotes, row => Array.isArray(row) && row.length === 2 &&
         isValidMemoryId(row[0]) && validArray(row[1],isNoteDigest))) throw new Error('撤权凭据内容格式无效。')
+  if (data.sourceBlocks !== undefined) {
+    const blocked = new Set(data.blockedSources)
+    if (!validArray(data.sourceBlocks, row => Array.isArray(row) && row.length === 2 &&
+        blocked.has(row[0]) && ['forgotten', 'revised'].includes(row[1])) ||
+        new Map(data.sourceBlocks).size !== data.sourceBlocks.length) throw new Error('来源撤权凭据格式无效。')
+  }
   const purged = new Set(data.purgedIds)
   if (data.records.some(row => row.revision === PERMANENT_REVISION && !purged.has(row.id)) ||
       data.purgedNotes.some(([id]) => !purged.has(id))) throw new Error('撤权凭据缺少对应的永久删除记录。')
@@ -139,12 +151,22 @@ function applyRevocations(stage, data) {
   const records = new Map(), purgeScopes = new Set(), legacyScopes = new Map()
   mergeRevocations(records, data.records)
   for (const row of records.values()) if (row.revision === PERMANENT_REVISION) purgeScopes.add(row.id)
-  const sources = new Set(data.blockedSources), denied = new Set(data.deniedSources)
-  for (const id of readRevocationLedger(stage).deniedSources) denied.add(id)
+  const reasons = new Map(data.sourceBlocks ?? [])
+  const incoming = new Map(data.blockedSources.map(id => [id, reasons.get(id) ?? 'legacy']))
+  const savedBlocks = sourceBlocks(stage)
+  const sources = new Map(incoming), denied = new Set(data.deniedSources)
+  const localRevocations = readRevocationLedger(stage)
+  for (const id of localRevocations.deniedSources) denied.add(id)
   for (const id of noSaveSourceIds(readTurnIntakes(stage).intakes)) if (validSourceId(id)) denied.add(id)
   const deniedTasks = retireRestoredCaptureTasks(stage,denied)
   const privateRevision = record => deniedTasks.has(record.captureTaskId) ||
-    (Array.isArray(record.sourceRefs) && record.sourceRefs.some(ref=>denied.has(ref?.sourceId)))
+    someRecordSource(record, id => denied.has(id))
+  const forgottenOriginal = record => someRecordSource(record, (id, ref) => {
+    const later = incoming.get(id), saved = savedBlocks.get(id)
+    if (later === 'forgotten' || saved === 'forgotten') return true
+    if (later === 'legacy' && saved === undefined) return true
+    return (later ?? saved) === 'legacy' && ref.sourceId === undefined && record.status !== 'superseded'
+  })
   const now = Date.now()
   let deletedCount = 0
   for (const [scope, projectKey] of scopesOf(store)) {
@@ -152,7 +174,7 @@ function applyRevocations(stage, data) {
     const saved = readJsonl(target, stage)
     if (saved.corrupt) throw new Error('记忆文件有未确认的修订，尚不能安全保留撤权状态。')
     const latest = latestRevisions(saved.records)
-    const remove = new Set(), tombstones = []
+    const remove = new Set(), tombstones = [], aliases = new Set()
     for (const record of latest) {
       const id = record.id
       const key = revocationKey({id,projectKey})
@@ -177,15 +199,23 @@ function applyRevocations(stage, data) {
         tombstones.push({ ...nextRevision(record,{status:'deleted'},limit.at), revision:limit.revision })
       } else if (limit && record.revision === limit.revision && record.status !== 'deleted') {
         throw new Error('备份与删除凭据在同一修订上冲突，请核对所属数据历史。')
+      } else if (!limit && record.status !== 'deleted' &&
+          (localRevocations.records.get(key)?.revision ?? Infinity) >= record.revision && forgottenOriginal(record)) {
+        const deleted = nextRevision(record, { status:'deleted' }, now)
+        if (!Number.isSafeInteger(deleted.revision)) throw new Error('来源撤权记录的修订号无效。')
+        tombstones.push(deleted)
+        aliases.add(id)
+        records.set(key, { id, projectKey, revision:deleted.revision, at:now })
       }
     }
     if (remove.size || tombstones.length || denied.size && saved.records.some(privateRevision)) {
       const kept = []
       const revoked = new Set([...remove, ...tombstones.map(record => record.id)])
       for (const record of saved.records) {
-        if (revoked.has(record.id)) {
+        if (revoked.has(record.id) && !aliases.has(record.id)) {
           for (const ref of Array.isArray(record.sourceRefs) ? record.sourceRefs : []) {
-            if (validSourceId(ref?.sourceId)) sources.add(ref.sourceId)
+            const id = recordSourceId(record, ref)
+            if (id !== null && !sources.has(id)) sources.set(id, 'forgotten')
           }
         }
         if (privateRevision(record)) continue
@@ -203,7 +233,10 @@ function applyRevocations(stage, data) {
   if (purged.size !== restoredPurged.size) atomicWritePrivate(join(stage,PURGED_IDS_FILE),JSON.stringify([...purged].sort())+'\n')
   for (const [id, hashes] of data.purgedNotes) retainNoteDigests(id, hashes)
   if (changedDigests) writePurgedNoteDigests(stage,noteDigests)
-  blockSourceRecall(stage,{sourceRefs:[...sources].map(sourceId=>({sourceId}))})
+  for (const reason of ['legacy', 'revised', 'forgotten']) {
+    blockSourceRecall(stage, { sourceRefs:[...sources].filter(([, value]) => value === reason)
+      .map(([sourceId]) => ({ sourceId })) }, reason)
+  }
   if (denied.size) {
     discardTurnSources(stage,[...denied])
     const grants = join(stage,CAPTURE_DIR,'recall-grants')
@@ -219,9 +252,9 @@ function applyRevocations(stage, data) {
   }
   const rows = [...records.values()]
   retainRevocations(stage,rows,[...denied])
-  invalidateStoredRecallReports(stage,{recordThrough:rows,sourceIds:[...new Set([...sources,...denied])]})
+  invalidateStoredRecallReports(stage,{recordThrough:rows,sourceIds:[...new Set([...sources.keys(),...denied])]})
   syncDirectory(stage)
-  return { deleted:deletedCount, purged:currentPurged.size, sources:new Set([...sources,...denied]).size }
+  return { deleted:deletedCount, purged:currentPurged.size, sources:new Set([...sources.keys(),...denied]).size }
 }
 
 export function publishWithCurrentRevocations(currentRoot, stage, backup, publish) {

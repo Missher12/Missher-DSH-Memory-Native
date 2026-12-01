@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { blockSourceRecall, canReadSource, legacyMessageSourceId } from './capture-journal.js'
+import { blockSourceRecall, canReadSource, recordSourceId, someRecordSource, sourceRecallBlock } from './capture-journal.js'
 import { authorityAppend, authorityIdentity, clearAuthorityIntent, prepareAuthorityIntent, readAuthorityIntent,
   recoverAuthorityWrite, visibleAuthorityBytes } from './authority-intent.js'
 
@@ -488,7 +488,8 @@ export class MemoryStore {
   }
 
   #revocationTargets(changes, explicitSourceIds = []) {
-    const sourceIds = new Set(explicitSourceIds), recordThrough = [], deletions = []
+    const sourceIds = new Set(explicitSourceIds), forgottenSourceIds = new Set(explicitSourceIds)
+    const recordThrough = [], deletions = []
     let deleted = sourceIds.size > 0
     for (const { record, previous } of changes) {
       const forget = record.status === 'deleted'
@@ -506,13 +507,15 @@ export class MemoryStore {
       }
       for (const entry of [revokePrevious ? previous : null, forget ? record : null]) {
         for (const ref of entry?.sourceRefs ?? []) {
-          const id = ref?.sourceId ?? legacyMessageSourceId(entry, ref)
-          if (/^src_[a-f0-9]{24}$/u.test(id ?? '')) sourceIds.add(id)
+          const id = recordSourceId(entry, ref)
+          if (id === null) continue
+          sourceIds.add(id)
+          if (forget) forgottenSourceIds.add(id)
         }
       }
     }
     return { recordThrough, sourceIds: [...sourceIds], ...(deletions.length ? { deletions } : {}),
-      ...(deleted ? { reason: 'delete' } : {}) }
+      ...(deleted ? { reason: 'delete', forgottenSourceIds: [...forgottenSourceIds] } : {}) }
   }
 
   #completeAuthorityIntent({ targets, purge }) {
@@ -521,7 +524,10 @@ export class MemoryStore {
       const deletions = purge ? [{ id:purge.id, projectKey:purge.projectKey, revision:PERMANENT_REVISION, at:0 }] : targets.deletions ?? []
       retainRevocations(this.#root, deletions)
       if (targets.sourceIds.length) {
-        blockSourceRecall(this.#root, { sourceRefs: targets.sourceIds.map(sourceId => ({ sourceId })) })
+        const forgotten = new Set(targets.forgottenSourceIds ?? (targets.reason === 'delete' ? targets.sourceIds : []))
+        const revised = targets.sourceIds.filter(sourceId => !forgotten.has(sourceId))
+        blockSourceRecall(this.#root, { sourceRefs: revised.map(sourceId => ({ sourceId })) }, 'revised')
+        blockSourceRecall(this.#root, { sourceRefs: [...forgotten].map(sourceId => ({ sourceId })) }, 'forgotten')
       }
       if (targets.recordThrough.length || targets.sourceIds.length) {
         if (this.#onRecallRevoke === null) invalidateStoredRecallReports(this.#root, targets)
@@ -547,6 +553,16 @@ export class MemoryStore {
     }
   }
 
+  #importSkipReason(record, current, purged) {
+    if (purged.has(record.id) || current?.status === 'deleted' && record.status !== 'deleted') return 'protected'
+    if (current && current.revision >= record.revision) return 'older'
+    if (record.status !== 'deleted' && someRecordSource(record, sourceId => {
+      const block = sourceRecallBlock(this.#root, sourceId)
+      return block === 'forgotten' || block === 'legacy'
+    })) return 'protected'
+    return null
+  }
+
   /** Forget the source and its committed derivatives before another writer can add more. */
   revokeSource(sourceId, projectKey) {
     if (!/^src_[a-f0-9]{24}$/u.test(sourceId ?? '') || !isValidProjectKey(projectKey)) throw new Error('invalid source recall scope')
@@ -558,7 +574,7 @@ export class MemoryStore {
         const changes = []
         for (const previous of state.records.values()) {
           if (hotRecord(previous).status !== 'deleted' && previous.sourceRefs?.some(ref =>
-            (ref?.sourceId ?? legacyMessageSourceId(previous, ref)) === sourceId)) {
+            recordSourceId(previous, ref) === sourceId)) {
             changes.push({ previous, record: nextRevision(previous, { status: 'deleted' }, this.#clock()) })
           }
         }
@@ -580,12 +596,14 @@ export class MemoryStore {
       this.#refreshState(state)
       this.#requireReadableSources(options.sourceIds)
       const current = state.records.get(record.id)
-      const protectedDeleted = this.#currentPurgedIds().has(record.id) || current?.status === 'deleted' && record.status !== 'deleted'
+      const purged = this.#currentPurgedIds()
       if (options.importOnly) {
-        if (protectedDeleted || current && current.revision >= record.revision) {
-          return { record: current, changed: false, compact: false, protectedDeleted }
+        const reason = this.#importSkipReason(record, current, purged)
+        if (reason !== null) {
+          return { record: current, changed: false, compact: false, protectedDeleted: reason === 'protected' }
         }
       }
+      const protectedDeleted = purged.has(record.id) || current?.status === 'deleted' && record.status !== 'deleted'
       if (protectedDeleted) throw new Error('cannot append over a deleted or purged memory')
       let next = record
       if (current !== undefined) {
@@ -814,7 +832,7 @@ export class MemoryStore {
         const removed = history.filter(record => record.id === id)
         const bytes = Buffer.from(kept.map(record => `${JSON.stringify(record)}\n`).join(''))
         const sourceIds = [...new Set(removed.flatMap(record =>
-          (record.sourceRefs ?? []).map(ref => ref?.sourceId).filter(value => /^src_[a-f0-9]{24}$/u.test(value ?? ''))))]
+          (record.sourceRefs ?? []).map(ref => recordSourceId(record, ref)).filter(value => value !== null)))]
         const noteDigests = [...memoryNoteDigests(removed)]
         if (noteDigests.length) readPurgedNoteDigests(this.#root)
         readRevocationLedger(this.#root)
@@ -947,9 +965,12 @@ export class MemoryStore {
       const state = this.#state(record.scope, record.projectKey)
       const current = state.records.get(record.id)
       if (dryRun) {
-        if (purged.has(record.id) || current?.status === 'deleted' && record.status !== 'deleted') { skipped++; protectedDeleted++ }
-        else if (current && record.revision <= current.revision) skipped++
-        else imported++
+        const reason = this.#importSkipReason(record, current, purged)
+        if (reason === null) imported++
+        else {
+          skipped++
+          if (reason === 'protected') protectedDeleted++
+        }
       } else {
         const result = this.append(record, { importOnly: true })
         if (result.changed) imported++

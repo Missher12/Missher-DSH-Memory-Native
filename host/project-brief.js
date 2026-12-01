@@ -159,8 +159,6 @@ export function selectProjectHandoff(store, index, { projectKey, subject, now, m
       if (statements.some(group => group.length > 1)) continue
       const [progress, next, pending] = statements.map(group => group[0])
       if (!progress || ![progress, next, pending].includes(anchor.excerpt)) continue
-      const inlineNext = /[,，;；]\s*(?:下一步|接下来|待确认|待解决|next step\b|pending\b)/iu.test(progress)
-      if (!next && !pending && !inlineNext) continue
       if (named && !subjectKey(progress).includes(named) && subjectKey(record.topic) !== named) continue
       accepted.add(source.id)
       const at = timing.eventTime ?? source.at

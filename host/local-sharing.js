@@ -9,9 +9,8 @@ import { isValidProjectKey } from './paths.js'
 import { openMemoryRuntime } from './startup.js'
 import { buildRecord, CONTENT_LIMITS, looksSensitive } from './records.js'
 import { formatSceneBlock } from './scene-format.js'
-import { canReadSource } from './capture-journal.js'
+import { canReadSource, hasForgottenRecordSource, saveSource, sourceIdOf } from './capture-journal.js'
 import { canGrantSourceRecall, DEEP_RECALL_TOKEN_LIMIT, grantSourceRecall, isRecallSourceStatement, SourcePassageIndex, withSourceRecallLock } from './source-passages.js'
-import { saveSource, sourceIdOf } from './capture-journal.js'
 import { analyzeUserMessageControls, explicitRememberText } from './user-controls.js'
 import { clearLastUsersForSources } from './local-sharing-hook-state.js'
 import { conflictsRecallProject, recallNamedProjectTerms, recallTimeIntent } from './recall.js'
@@ -307,6 +306,7 @@ export function createLocalSharingService({ root, profileIdentity = null, projec
       const groups = new Map()
       for (const record of records) {
         if (record.status !== 'active' && record.status !== 'candidate') continue
+        if (hasForgottenRecordSource(dataRoot, record)) continue
         const name = record.topic || record.tags?.[0] || record.kind
         if (!groups.has(name)) groups.set(name, [])
         groups.get(name).push(record)
@@ -328,7 +328,7 @@ export function createLocalSharingService({ root, profileIdentity = null, projec
     coreRules() {
       runtime.refreshScope('global', null)
       return runtime.store.list('global', null).filter(record => record.status === 'active' &&
-        (record.kind === 'preference' || record.kind === 'decision')).map(record => ({
+        (record.kind === 'preference' || record.kind === 'decision') && !hasForgottenRecordSource(dataRoot, record)).map(record => ({
         id: record.id, revision: record.revision, kind: record.kind, content: record.content,
         sourceRefs: filteredRefs(record.sourceRefs, reports),
       }))
@@ -368,6 +368,7 @@ export function createLocalSharingService({ root, profileIdentity = null, projec
       }
       const memoryHits = runtime.index.search(slot?.searchQuery ?? query, { projectKey: key, scopes: ['project', 'global'],
         statuses: historical ? ['active', 'superseded'] : ['active'], includeExpired: historical, now, limit: fetchLimit })
+        .filter(hit => !hasForgottenRecordSource(dataRoot, hit.record))
       if ((slot?.declaredCount || slot?.elapsed) && !historical) {
         const projectTerms = recallNamedProjectTerms(query)
         const options = {
@@ -468,7 +469,7 @@ export function createLocalSharingService({ root, profileIdentity = null, projec
       const now = clock()
       const result = retrieveReportedCounters(passages, group, {
         projectKey: key, now, maxTokens: 360, maxItems: 6, standalone: { index: runtime.index, store: runtime.store },
-        accepts: hit => isSafeRecallRecord(hit.record, key, { kind: 'current', at: now }, now) &&
+        accepts: hit => isSafeRecallRecord(hit.record, key, { kind: 'current', at: now }, now, dataRoot) &&
           !conflictsRecallProject(hit, projectTerms),
       })
       const read = hit => {

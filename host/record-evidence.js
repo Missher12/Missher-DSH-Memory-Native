@@ -1,5 +1,5 @@
 import { locateSourceSentence } from './capture-evidence.js'
-import { legacyMessageSourceId } from './capture-journal.js'
+import { recordSourceId } from './capture-journal.js'
 import { isValidProjectKey } from './paths.js'
 import { directQuoteRef, looksSensitive, matchesSourceMessage } from './records.js'
 import { isRecallSourceStatement, readGrantedSource } from './source-passages.js'
@@ -26,7 +26,7 @@ export function resolveLegacyOriginal(root, record, projectKey, now = Date.now()
   const needle = withoutTerminator(content)
   if (needle.length < 4) return null
   for (const ref of anchors) {
-    const sourceId = ref.sourceId ?? legacyMessageSourceId(record, ref, content)
+    const sourceId = recordSourceId(record, ref, content)
     if (!sourceId) continue
     const source = readGrantedSource(root, sourceId, projectKey)
     if (!matchesSourceMessage({ ...ref, sourceId }, source)) continue

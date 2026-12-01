@@ -644,6 +644,41 @@ test('an explicit current-turn no-save clause skips extraction before the paid m
   assert.equal(store.listAll().length, 0)
 })
 
+test('colloquial no-save clauses and the per-turn command leave no originals, grants or backup entries', async t => {
+  const { root, store, capture, session, llm } = setup(t, { reply: '{"memories":[]}' })
+  t.after(() => capture.dispose())
+  const controls = ['这段别存进记忆库。', '这段话别记下来。', '只聊这次，别把它记下来。', '本轮不保存：']
+  const projectKey = projectIdentity(session.header.cwd).key
+  const denied = []
+  for (const [index, control] of controls.entries()) {
+    const chat = { ...session, id: 'private-' + index }
+    feed(capture, chat, control + '芦鹭封卷的档案需要按页码复核。', '正在核对芦鹭封卷的图样。')
+    await capture.flush()
+    const intake = readTurnIntakes(root).intakes.find(item => item.sessionId === chat.id)
+    assert.equal(intake?.status, 'skipped', control)
+    assert.equal(llm.calls(), 0, control)
+    assert.equal(intake.sourceIds.length, 2, control)
+    assert.ok(intake.sourceIds.every(id => readSource(root, id) === null), control)
+    denied.push(...intake.sourceIds)
+  }
+  assert.deepEqual(new SourcePassageIndex(root).search('芦鹭封卷', { projectKey }), [])
+  const manifest = await verifyBackup(await store.backup())
+  assert.ok(manifest.files.every(file => !denied.some(id => file.path.includes(id + '.json'))))
+
+  feed(capture, session, '正常记录。杨树案卷的交接调整到周一。')
+  await capture.flush()
+  assert.equal(llm.calls(), 1)
+})
+
+test('questions and quotations about colloquial no-save commands remain ordinary input', async t => {
+  const { capture, session, llm } = setup(t, { reply: '{"memories":[]}' })
+  t.after(() => capture.dispose())
+  feed(capture, session, '「这段话别记下来」是文档里的例句。')
+  feed(capture, session, '这段话别记下来？这个选项是怎么用的？')
+  await capture.flush()
+  assert.equal(llm.calls(), 2)
+})
+
 test('a late no-save instruction drops earlier user and assistant originals from the same turn', async t => {
   const { root, capture, session, llm } = setup(t, { reply: '{"memories":[]}' })
   const user = (id, content) => capture.observe(session, { type: 'user/message',

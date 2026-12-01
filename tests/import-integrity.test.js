@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { MemoryStore } from '../host/store.js'
 import { isValidProjectKey } from '../host/paths.js'
+import { saveSource } from '../host/capture-journal.js'
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'memory-import-integrity-'))
@@ -63,4 +64,27 @@ test('an old export cannot reimport a purged memory, including into a store open
   const reopened=new MemoryStore({root}).open()
   assert.equal(reopened.find(row.id),undefined)
   assert.ok(reopened.find('mem_new_after_purge'))
+})
+
+test('import rechecks a forgotten original through both source IDs and legacy message anchors', t => {
+  const { root, store, row } = setup(t)
+  const scope = { scope: 'project', projectKey: 'archive-alpha' }
+  const other = { scope: 'project', projectKey: 'archive-beta' }
+  const text = '白榆封卷每天 04:27 执行。'
+  const message = { sessionId: 'older-chat', messageId: 'user-archive-time', role: 'user', sourceKind: 'user' }
+  const source = saveSource(root, { ...message, ...scope, text })
+  const current = store.write({ ...scope, kind: 'fact', content: text, evidenceRole: 'user',
+    sourceRefs: [{ ...message, sourceId: source.id }], confidence: .9 }).record
+  const record = (fields, id, ref) => ({ ...row, ...fields, id, content: text, evidenceRole: 'user', sourceRefs: [ref] })
+  const same = [record(scope, 'import_direct', { ...message, sourceId: source.id }), record(scope, 'import_legacy', message)]
+  const independent = record(other, 'import_independent', { ...message, sessionId: 'separate-chat' })
+  const incoming = { ...payload([]), projects: { [scope.projectKey]: same, [other.projectKey]: [independent] } }
+  const observer = new MemoryStore({ root }).open()
+  assert.equal(observer.importData(incoming, { dryRun: true }).imported, 3)
+  assert.deepEqual(store.revokeSource(source.id, scope.projectKey).map(item => item.id), [current.id])
+  const expected = { imported: 1, skipped: 2, protectedDeleted: 2 }
+  assert.deepEqual(observer.importData(incoming, { dryRun: true }), { ...expected, dryRun: true })
+  assert.deepEqual(observer.importData(incoming), { ...expected, dryRun: false })
+  assert.equal(observer.find(independent.id, [other]).content, text)
+  assert.ok(same.every(item => observer.find(item.id, [scope]) === undefined))
 })

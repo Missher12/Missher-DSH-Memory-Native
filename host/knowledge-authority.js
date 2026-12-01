@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { readAuthorityIntent } from './authority-intent.js'
+import { hasForgottenRecordSource } from './capture-journal.js'
 import { knowledgeScopeWithinMemory } from './knowledge.js'
 import { isValidProjectKey } from './paths.js'
 import { withFileLock } from './persistence.js'
@@ -77,6 +78,7 @@ export function knowledgeAuthority(store, { refresh = true } = {}) {
     const parents = scopes.map(scope => find(note.memoryId, scope)).filter(Boolean)
     const parent = parents.length === 1 ? parents[0] : null
     const allowed = parent !== null && parent.status !== 'deleted' &&
+      (typeof store.root !== 'string' || !hasForgottenRecordSource(store.root, parent)) &&
       knowledgeScopeWithinMemory(note.scope, note.projectKey, parent.scope, parent.projectKey)
     return { allowed, parent }
   }

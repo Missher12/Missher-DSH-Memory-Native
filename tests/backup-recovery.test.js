@@ -176,6 +176,46 @@ test('restoring an older backup with the current root retains later forget and p
   assert.equal(fs.existsSync(withheld), false)
 })
 
+test('older backups cannot restore another record ID for the same forgotten original', async t => {
+  const { parent, root, store } = setup(t)
+  const previousRoot = join(parent, 'previous-data')
+  const previous = new MemoryStore({ root: previousRoot }).open()
+  const owner = JSON.stringify({ version: 1, kind: 'profile', identity: 'd'.repeat(64) })
+  for (const directory of [root, previousRoot]) fs.writeFileSync(join(directory, 'data-owner.json'), owner)
+  const scope = { scope: 'project', projectKey: 'original-alpha' }
+  const other = { scope: 'project', projectKey: 'original-beta' }
+  const text = '白榆封卷每天 04:27 执行。'
+  const anchor = { sessionId: 'archived-chat', messageId: 'schedule', role: 'user', sourceKind: 'user' }
+  const input = { ...scope, ...anchor, text }
+  const saved = saveSource(root, input)
+  saveSource(previousRoot, input)
+  const save = (target, id, ref, fields = scope) => target.write({ ...fields, kind: 'fact', content: text,
+    confidence: .95, evidenceRole: 'user', sourceRefs: [ref] }, { id }).record
+  const direct = { ...anchor, sourceId: saved.id }
+  save(store, 'mem_current_anchor', direct)
+  save(previous, 'mem_current_anchor', direct)
+  const legacy = save(previous, 'mem_legacy_anchor', anchor)
+  const alternate = save(previous, 'mem_different_anchor', direct)
+  const independent = save(previous, 'mem_other_project', { ...anchor, sessionId: 'other-chat' }, other)
+  const linked = promoteMemoryToKnowledge(previousRoot, legacy)
+  const backup = await previous.backup()
+  assert.equal(store.revokeSource(saved.id, scope.projectKey).length, 1)
+  const receipt = join(parent, 'receipt.json')
+  const exported = recoveryCommand('export-revocations', root, receipt)
+  assert.equal(exported.status, 0, exported.stderr)
+  for (const [label, options] of [['current', { currentRoot: root }], ['receipt', { revocations: receipt }]]) {
+    const target = join(parent, 'restore-' + label)
+    await restoreBackup(backup, target, options)
+    const restored = new MemoryStore({ root: target }).open()
+    assert.equal(canReadSource(target, saved.id), false)
+    assert.equal(restored.find('mem_current_anchor', [scope]).status, 'deleted')
+    assert.equal(restored.find(legacy.id, [scope]).status, 'deleted', label)
+    assert.equal(restored.find(alternate.id, [scope]).status, 'deleted', label)
+    assert.equal(restored.find(independent.id, [other]).content, text)
+    assert.equal(fs.existsSync(join(target, 'knowledge', linked.split(sep).at(-1))), false)
+  }
+})
+
 test('verified old snapshots recover missing Vault checksums only for revisions that were purged', async t => {
   const { parent, root, store } = setup(t)
   fs.writeFileSync(join(root, 'data-owner.json'), JSON.stringify({ version: 1, kind: 'profile', identity: 'a'.repeat(64) }))

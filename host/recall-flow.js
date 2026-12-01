@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { hasForgottenRecordSource, recordSourceId } from './capture-journal.js'
 import { memoryBudgetFor } from './context-budget.js'
 import { projectIdentity } from './paths.js'
 import { selectOpeningBrief, selectProjectHandoff } from './project-brief.js'
@@ -302,10 +303,10 @@ function openingContinuationSubject(query, session, step) {
   })).length <= 1 ? subject : null
 }
 
-export function isSafeRecallRecord(record, projectKey, timeIntent, now) {
+export function isSafeRecallRecord(record, projectKey, timeIntent, now, root) {
   if (!record || typeof record.id !== 'string' || record.quoted === true || looksSensitive(record.content)) return false
   if (record.scope === 'project' ? record.projectKey !== projectKey : record.scope !== 'global') return false
-  return matchesRecallTime(record, timeIntent, now)
+  return matchesRecallTime(record, timeIntent, now) && (root === undefined || !hasForgottenRecordSource(root, record))
 }
 
 function matchesRecallTime(record, timeIntent, now = timeIntent.at) {
@@ -344,7 +345,7 @@ function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex, seman
   ))
   const allowed = (hit, times) => {
     const record = hit.record
-    return times.some(time => isSafeRecallRecord(record, projectKey, time, now)) &&
+    return times.some(time => isSafeRecallRecord(record, projectKey, time, now, store.root)) &&
       (record.kind !== 'knowledge' || knowledgeIndex.validate(hit, projectKey, now)) &&
       (record.kind !== 'source' || validSourceHits.has(hit))
   }
@@ -884,6 +885,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
   recallReportStore, capture, knowledgeIndex, sourceIndex, semanticIndex, hookHealth,
   onSessionActivity, recallObserver, resolveSessionProjectKey }) {
   const config = new Proxy({}, { get: (_target, key) => getConfig()?.[key] })
+  const permittedRecord = (record, projectKey, timeIntent, now) => isSafeRecallRecord(record, projectKey, timeIntent, now, root)
   let lastInjection = null
   let recallAttempts = 0
   let recallFailures = 0
@@ -1081,7 +1083,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       runtime.synchronize(identity.key)
       const handoff = selectProjectHandoff(store, index, {
         projectKey: identity.key, subject: openingSubject, now, maxTokens: limit - estimateTokens(base + ending),
-        eligible: record => isSafeRecallRecord(record, identity.key, { kind: 'current', at: now }, now),
+        eligible: record => permittedRecord(record, identity.key, { kind: 'current', at: now }, now),
       })
       if (handoff) {
         const text = base + '\n' + handoff.text + ending
@@ -1116,7 +1118,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const namedProjects = recallNamedProjectTerms(query)
       const counters = retrieveReportedCounters(passageIndex, counterGroup, {
         ...originalOptions, standalone: { index, store },
-        accepts: hit => isSafeRecallRecord(hit.record, identity.key, { kind: 'current', at: now }, now) &&
+        accepts: hit => permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now) &&
           !conflictsRecallProject(hit, namedProjects),
       })
       return deliverOriginalReport(counters)
@@ -1180,7 +1182,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const hasStoredPrice = () => [...pricePlans.values()].some(plan => [
         ...lexicalSearch(plan.searchQuery, { ...options, statuses: ['active'], scopes: ['project', 'global'] }),
         ...knowledgeIndex.search(plan.searchQuery, options),
-      ].some(hit => isSafeRecallRecord(hit.record, identity.key, { kind: 'current', at: now }, now) &&
+      ].some(hit => permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now) &&
         !conflictsRecallProject(hit, recallNamedProjectTerms(plan.query)) && quantityEvidence(plan, hit.record.content)))
       // An explicit spending question keeps its receipt requirement, including when nothing qualifies.
       const requiresSpender = [...pricePlans.values()].some(plan => plan.quantity.scope.spender)
@@ -1221,7 +1223,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         const dates = new Map(), namedProjects = recallNamedProjectTerms(plan.query)
         for (const hit of [...source, ...records, ...knowledge]) {
           if (hit.record.kind === 'preference' || conflictsRecallProject(hit, namedProjects) ||
-              !isSafeRecallRecord(hit.record, identity.key, { kind: 'current', at: now }, now)) continue
+              !permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now)) continue
           const proof = eventDateProof(hit, plan)
           if (!proof) continue
           const key = comparison.order ? calendarOrderDateKey(proof) : calendarDateKey(proof)
@@ -1312,7 +1314,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const candidates = passageIndex.search(eventWindow.search, { projectKey: identity.key, now, limit: 40 })
       const proofs = new Map()
       for (const hit of candidates) {
-        if (!isSafeRecallRecord(hit.record, identity.key, { kind: 'current', at: now }, now) ||
+        if (!permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now) ||
             conflictsRecallProject(hit, recallNamedProjectTerms(plan.query)) || hit.record.sourceRefs[0].eventTime > now) continue
         const proof = calendarWindowEvidence(hit.record, eventWindow)
         if (!proof || !isRecallSourceStatement(proof.quote)) continue
@@ -1387,7 +1389,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       } else if (attemptTimes.some(time => time.kind === 'current')) {
         candidate = [...candidate, ...knowledgeIndex.search(attempt, options)]
       }
-      candidate = candidate.filter(hit => attemptTimes.some(time => isSafeRecallRecord(hit.record, identity.key, time, now)))
+      candidate = candidate.filter(hit => attemptTimes.some(time => permittedRecord(hit.record, identity.key, time, now)))
       if (recallObserver !== null) traceRecall(recallObserver, { phase: 'search', query: attempt, ids: candidate.map((hit) => hit.record.id) })
       let scoped = candidate
       const namedProjects = planItem.role === 'root' ? recallNamedProjectTerms(attempt) : []
@@ -1511,7 +1513,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       ))
       const byId = new Map()
       for (const hit of found) {
-        if (!isSafeRecallRecord(hit.record, identity.key, timeIntent, now)) continue
+        if (!permittedRecord(hit.record, identity.key, timeIntent, now)) continue
         if (hit.record.kind === 'knowledge' && !knowledgeIndex.validate(hit, identity.key, now)) continue
         if (hit.record.kind === 'source' && !validSourceHits.has(hit)) continue
         const previous = byId.get(hit.record.id)
@@ -1520,7 +1522,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       return [...byId.values()]
     }
     const groundRelationCandidate = (plan, hit) => {
-      if (!isSafeRecallRecord(hit.record, identity.key, plan.timeIntent, now)) return null
+      if (!permittedRecord(hit.record, identity.key, plan.timeIntent, now)) return null
       if (hit.record.kind === 'source') return passageIndex.validate(hit, identity.key) ? hit : null
       if (hit.record.kind === 'knowledge') {
         if (asksForEffectiveKnowledge(plan) &&
@@ -1532,7 +1534,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         : [{ scope: 'project', projectKey: identity.key }]
       const current = store.find(hit.record.id, scopes)
       if (!current || current.revision !== hit.record.revision || current.contentHash !== hit.record.contentHash ||
-          !isSafeRecallRecord(current, identity.key, plan.timeIntent, now)) return null
+          !permittedRecord(current, identity.key, plan.timeIntent, now)) return null
       if (!Array.isArray(current.sourceRefs) || current.sourceRefs.length === 0) return hit
       readSupportingSource ??= sourceResolver(root, store, identity.key, now)
       const grounded = readSupportingSource(plan, [hit])
@@ -1555,7 +1557,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
           !await prepareOriginals()) return withoutPrevious
       let seeds = sourcePlan ? slotEvidence(sourcePlan, [...hitsById.values()], hasSubquestions) : []
       if (seeds.length === 0) seeds = relationSearch(seedPlan.query, seedPlan.timeIntent)
-      seeds = seeds.filter(hit => isSafeRecallRecord(hit.record, identity.key, seedPlan.timeIntent, now))
+      seeds = seeds.filter(hit => permittedRecord(hit.record, identity.key, seedPlan.timeIntent, now))
       const byAnswer = new Map()
       for (const seed of seeds) {
         const grounded = groundRelationCandidate(seedPlan, seed)
@@ -1581,7 +1583,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const connected = []
       for (const hit of candidates.values()) {
         if (!sameRelationScope(support.record, hit.record, identity.key) ||
-            !isSafeRecallRecord(hit.record, identity.key, plan.timeIntent, now)) continue
+            !permittedRecord(hit.record, identity.key, plan.timeIntent, now)) continue
         const grounded = groundRelationCandidate(plan, hit)
         if (!grounded || !slotEvidence(plan, [grounded], hasSubquestions).length) continue
         connected.push(grounded)
@@ -1645,7 +1647,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
           const { id, scope, projectKey, revision, contentHash } = hit.record
           const record = store.find(id, [{ scope, projectKey }])
           return record?.revision === revision && record?.contentHash === contentHash &&
-            isSafeRecallRecord(record, identity.key, { kind: 'current', at: questionAt }, questionAt)
+            permittedRecord(record, identity.key, { kind: 'current', at: questionAt }, questionAt)
         })
       }
       return deliverOriginalReport(await retrieveDeclaredCount(passageIndex, declaredCount,
@@ -1663,7 +1665,10 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const records = [...hitsById.values(), ...relatedQuantities.values(), ...candidatePool].map(hit => hit.record)
       activeTurn.evidenceRefs = [...new Map(records.map(record => [`${record.id}\0${record.revision}`, {
         id: record.id, revision: record.revision, scope: record.scope, projectKey: record.projectKey,
-        sourceRefs: (record.sourceRefs ?? []).map(({ sourceId }) => ({ sourceId })),
+        sourceRefs: (record.sourceRefs ?? []).flatMap(ref => {
+          const sourceId = recordSourceId(record, ref)
+          return sourceId === null ? [] : [{ sourceId }]
+        }),
         ...(record.kind === 'knowledge' ? { noteAuthority: noteAuthority(record) } : {}),
       }])).values()]
     }
@@ -1855,7 +1860,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
             const current = store.find(candidate.record.id, scopes)
             const selectionTime = missingSlot.plan.timeIntent
             if (!current || current.revision !== selection.revision || current.contentHash !== candidate.record.contentHash ||
-                !isSafeRecallRecord(current, identity.key, selectionTime, now) || !current.content.includes(selection.quote)) continue
+                !permittedRecord(current, identity.key, selectionTime, now) || !current.content.includes(selection.quote)) continue
             selectedRecord = { ...current, recallQuote: quote }
           }
           if (!knowledge && !missingSlot.plan.requiresRelationTrace) {
@@ -2123,7 +2128,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const opening = selectOpeningBrief(store, index, {
         projectKey: identity.key, subject: openingSubject, now, maxTokens: Math.min(92, remainingTokens) - wrapperTokens,
         maxItems: Math.min(3, remainingItems), existing: block,
-        eligible: record => isSafeRecallRecord(record, identity.key, { kind: 'current', at: now }, Date.now()) &&
+        eligible: record => permittedRecord(record, identity.key, { kind: 'current', at: now }, Date.now()) &&
           (!record.sourceRefs?.length || recallReportStore.filterSourceRefs(record.sourceRefs).length === record.sourceRefs.length),
       })
       if (opening === null) return block
@@ -2206,15 +2211,15 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         const relationTime = hit.relationFromTimeIntent ?? slotPlans.find(plan => plan.query === hit.selectedSlots?.at(-1))?.timeIntent
         return support?.record.revision === hit.relationFromRevision && relationTime &&
           sameRelationScope(support.record, current, identity.key) &&
-          isSafeRecallRecord(support.record, identity.key, relationTime, now)
+          permittedRecord(support.record, identity.key, relationTime, now)
       })()
       const validRelationSupport = (hit.relationSupportFor ?? []).some(link => {
         const target = hitsById.get(link.targetId)
         return target?.relationFromId === id && target.relationFromRevision === current?.revision &&
-          isSafeRecallRecord(current, identity.key, link.timeIntent, now)
+          permittedRecord(current, identity.key, link.timeIntent, now)
       })
       if (!current || current.revision !== hit.record.revision || current.contentHash !== hit.record.contentHash ||
-          !slotPlans.some(plan => isSafeRecallRecord(current, identity.key, plan.timeIntent, now) &&
+          !slotPlans.some(plan => permittedRecord(current, identity.key, plan.timeIntent, now) &&
             (slotEvidence(plan, [hit], hasSubquestions).length > 0 || hit.candidateSlots?.includes(plan.query))) &&
           !validRelationSupport || !quotesValid || !linkedRelationValid) {
         removeRecallHit(id)
@@ -2258,7 +2263,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const relationTime = hit.relationFromTimeIntent ?? slotPlans.find(plan => plan.query === hit.selectedSlots?.at(-1))?.timeIntent
       if (!support || support.record.revision !== hit.relationFromRevision || !relationTime ||
           !sameRelationScope(support.record, hit.record, identity.key) ||
-          !isSafeRecallRecord(support.record, identity.key, relationTime, now)) removeRecallHit(id)
+          !permittedRecord(support.record, identity.key, relationTime, now)) removeRecallHit(id)
     }
     for (const [id, hit] of [...hitsById]) {
       if (!hit.relationSupportFor) continue
@@ -2271,7 +2276,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       } else {
         const { relationSupportFor: _removed, ...withoutLinks } = hit
         hitsById.set(id, withoutLinks)
-        if (!slotPlans.some(plan => isSafeRecallRecord(hit.record, identity.key, plan.timeIntent, now) &&
+        if (!slotPlans.some(plan => permittedRecord(hit.record, identity.key, plan.timeIntent, now) &&
             slotEvidence(plan, [hit], hasSubquestions).length > 0)) removeRecallHit(id)
       }
     }

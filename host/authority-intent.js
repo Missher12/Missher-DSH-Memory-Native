@@ -49,6 +49,8 @@ export function readAuthorityIntent(root) {
           !validFile(purge.before) || !validFile(purge.after) || !integer(purge.bytes) ||
           purge.noteDigests !== undefined && (!Array.isArray(purge.noteDigests) || !purge.noteDigests.every(isNoteDigest))) ||
         !Array.isArray(targets.sourceIds) || !targets.sourceIds.every(value => /^src_[a-f0-9]{24}$/u.test(value)) ||
+        targets.forgottenSourceIds !== undefined && (!Array.isArray(targets.forgottenSourceIds) ||
+          !targets.forgottenSourceIds.every(value => targets.sourceIds.includes(value))) ||
         !Array.isArray(targets.recordThrough) || !targets.recordThrough.every(item => id(item?.id) &&
           (item.projectKey === null || isValidProjectKey(item.projectKey)) && integer(item.revision) && item.revision > 0) ||
         targets.deletions !== undefined && (!Array.isArray(targets.deletions) || !targets.deletions.every(validRevocation)) ||

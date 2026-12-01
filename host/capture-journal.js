@@ -33,7 +33,7 @@ import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 import { nextRevision } from './records.js'
 import { atomicWritePrivate, syncDirectory, truncateFile } from './persistence.js'
-import { readRevocationLedger } from './revocation-ledger.js'
+import { readRevocationLedger, revocationKey } from './revocation-ledger.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { normalizeClientTimeZone, sourceEventSequence, sourceEventTime } from './source-time.js'
 import { normalizeUsage } from './capture-budget.js'
@@ -171,6 +171,18 @@ export function legacyMessageSourceId(record, ref, body) {
   return sourceIdOf({ ...ref, text })
 }
 
+export function recordSourceId(record, ref, body) {
+  const id = ref?.sourceId
+  return typeof id === 'string' && SOURCE_ID_PATTERN.test(id) ? id : legacyMessageSourceId(record, ref, body)
+}
+
+export function someRecordSource(record, matches) {
+  return (record.sourceRefs ?? []).some(ref => {
+    const id = recordSourceId(record, ref)
+    return id !== null && matches(id, ref)
+  })
+}
+
 /**
  * Persist one full source message and verify it can be read back.
  * @returns {{ id: string, sessionId: string, messageId: string | null, role: string, at: number, chars: number, identityKind: string }}
@@ -242,6 +254,41 @@ export function readSource(root, id, { includeVerifiedHash = false } = {}) {
 // forgotten words via a different active record that cites the same message.
 function blockedFile(root, sourceId) { return join(sourceDir(root), sourceId + '.recall-blocked') }
 
+function savedSourceBlock(file) {
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false })
+    if (!info) return null
+    if (!info.isFile() || info.size > 16) return 'forgotten'
+    const marker = readFileSync(file, 'utf8')
+    return marker === 'forgotten\n' ? 'forgotten' : marker === 'revised\n' ? 'revised' : 'legacy'
+  } catch (error) { return error?.code === 'ENOENT' ? null : 'forgotten' }
+}
+
+/** Older empty markers revoked the quote without recording why. */
+export function sourceRecallBlock(root, id) {
+  if (typeof id !== 'string' || !SOURCE_ID_PATTERN.test(id)) return null
+  const intent = readAuthorityIntent(root)?.targets
+  if (intent?.sourceIds.includes(id)) {
+    if (intent.forgottenSourceIds?.includes(id) ?? (intent.reason === 'delete')) return 'forgotten'
+    return savedSourceBlock(blockedFile(root, id)) ?? 'revised'
+  }
+  return savedSourceBlock(blockedFile(root, id))
+}
+
+/** Keep independent edits and historical facts whose old quotation alone was revoked. */
+export function hasForgottenRecordSource(root, record) {
+  const forgotten = someRecordSource(record, (id, ref) => {
+    const kind = sourceRecallBlock(root, id)
+    return kind === 'forgotten' || (kind === 'legacy' && record.status !== 'superseded' &&
+      (ref.sourceId === undefined || legacyMessageSourceId(record, { ...ref, sourceId: undefined }) === id))
+  })
+  if (!forgotten || record.revision === 1) return forgotten
+  const key = revocationKey({ id: record.id, projectKey: record.projectKey ?? null })
+  const limit = readRevocationLedger(root).records.get(key)
+  // A user may deliberately restore this exact structured record from Trash.
+  return limit === undefined || record.revision <= limit.revision
+}
+
 export function canReadSource(root, id) {
   if (typeof id !== 'string' || !SOURCE_ID_PATTERN.test(id)) return false
   try {
@@ -250,7 +297,7 @@ export function canReadSource(root, id) {
   } catch (error) { return error?.code === 'ENOENT' }
 }
 
-export function blockSourceRecall(root, record) {
+export function blockSourceRecall(root, record, reason = 'legacy') {
   const ids = new Set((record?.sourceRefs ?? []).map(ref => ref?.sourceId)
     .filter(id => typeof id === 'string' && SOURCE_ID_PATTERN.test(id)))
   if (!ids.size) return
@@ -258,7 +305,9 @@ export function blockSourceRecall(root, record) {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   for (const id of ids) {
     const file = blockedFile(root, id)
-    if (!existsSync(file)) atomicWritePrivate(file, '')
+    if (!existsSync(file) || reason === 'forgotten' && savedSourceBlock(file) !== reason) {
+      atomicWritePrivate(file, reason === 'legacy' ? '' : reason + '\n')
+    }
   }
   const cache = join(root, SOURCE_PASSAGE_CACHE_DIR)
   try {
@@ -275,7 +324,7 @@ export function blockSourceRecall(root, record) {
 
 /** A denied turn retains replay barriers and ids, without retaining originals. */
 export function discardTurnSources(root, ids) {
-  blockSourceRecall(root, { sourceRefs: ids.map(sourceId => ({ sourceId })) })
+  blockSourceRecall(root, { sourceRefs: ids.map(sourceId => ({ sourceId })) }, 'forgotten')
   const dir = sourceDir(root)
   for (const id of ids) {
     if (!SOURCE_ID_PATTERN.test(id)) continue

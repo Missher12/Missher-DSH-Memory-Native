@@ -9,7 +9,7 @@ import { apply } from '../index.js'
 import { MemoryStore } from '../host/store.js'
 import { projectIdentity } from '../host/paths.js'
 import { estimateTokens } from '../host/recall.js'
-import { saveSource, readSource } from '../host/capture-journal.js'
+import { blockSourceRecall, saveSource, readSource } from '../host/capture-journal.js'
 import { grantSourceRecall, SourcePassageIndex } from '../host/source-passages.js'
 import { recallReportSessionKey } from '../host/recall-reports.js'
 import { calendarEventEvidence } from '../host/calendar-recall.js'
@@ -3172,6 +3172,20 @@ test('an explicit new-session continuation carries a single verified project han
     item.id === record.id && item.sourceRefs.some(ref => ref.sourceId === saved.id) && item.text.includes(next)))
   const outside = await prepare('接着做', 'handoff-other', { ...firstTurn, header: { cwd: join(cwd, '..', 'peer', 'project') } })
   assert.doesNotMatch(outside.block, /快照已写完|清理窗口/u)
+
+  const latest = '备份停点：恢复演练已经完成。'
+  const newInput = { ...message, messageId: 'handoff-newer-progress' }
+  const newer = saveSource(dataDir, { ...newInput, text: latest, projectKey: key,
+    at: readSource(dataDir, saved.id).at + 1 })
+  assert.ok(grantSourceRecall(dataDir, readSource(dataDir, newer.id), key))
+  const latestRecord = store.write({ kind: 'fact', scope: 'project', projectKey: key, topic: '备份', content: latest,
+    confidence: .95, evidenceRole: 'user', sourceRefs: [{ ...newInput, sourceId: newer.id, from: 0, to: latest.length, excerpt: latest }] }).record
+  const continued = await prepare('接着改备份', 'handoff-latest', firstTurn)
+  assert.ok(continued.block.includes(latest), continued.block)
+  assert.doesNotMatch(continued.block, /校验恢复|清理窗口|快照已写完/u)
+  assert.ok(estimateTokens(continued.block) + 4 <= 96, continued.block)
+
+  await panel('removeMemory', { scope: 'project', projectKey: key, id: latestRecord.id })
   await panel('removeMemory', { scope: 'project', projectKey: key, id: record.id })
   const forgotten = await prepare('接着做', 'handoff-forgotten', firstTurn)
   assert.doesNotMatch(forgotten.block, /快照已写完|清理窗口/u)
@@ -3204,4 +3218,54 @@ test('a legacy preference cites its exact original only in the authorized projec
   assert.doesNotMatch(forgotten.block, /简单易懂/u)
   const stats = await panel('stats', { scope: 'project', projectKey: key, sessionId: 'legacy-aligned' })
   assert.equal(stats.lastRecall, null)
+})
+
+test('previously imported duplicates of a forgotten original never reenter a new conversation', async t => {
+  const { dataDir, key, store, ask } = await setup(t)
+  const scope = { scope: 'project', projectKey: key }
+  const one = '白榆封卷每天 04:27 执行。'
+  const two = '白榆封卷保留 16 天。'
+  const anchor = { sessionId: 'older-user-session', messageId: 'old-time', role: 'user', sourceKind: 'user' }
+  const older = saveSource(dataDir, { ...scope, ...anchor, text: one })
+  // An older version had a plain block marker and could import a legacy alias afterward.
+  blockSourceRecall(dataDir, { sourceRefs: [{ sourceId: older.id }] })
+  const direct = saveSource(dataDir, { ...scope, ...anchor, messageId: 'old-duration', text: two })
+  assert.deepEqual(store.revokeSource(direct.id, key), [])
+  for (const [id, content, ref] of [['mem_old_dup_time', one, anchor],
+    ['mem_old_dup_duration', two, { ...anchor, messageId: 'old-duration', sourceId: direct.id }]]) {
+    assert.ok(store.write({ ...scope, kind: 'fact', content, confidence: .99, evidenceRole: 'user', sourceRefs: [ref] }, { id }).ok)
+  }
+  const recalled = await ask('白榆封卷每天几点执行，保留多久？', 'after-upgrade')
+  assert.doesNotMatch(recalled, /04:27|16 天/u)
+})
+
+test('correcting a sourced record and deliberately restoring it from Trash still permit the corrected fact', async t => {
+  const { dataDir, key, store, panel, ask } = await setup(t)
+  const scope = { scope: 'project', projectKey: key }
+  const text = '赤杉封卷每天 04:27 执行。'
+  const original = saveSource(dataDir, { ...scope, sessionId: 'original-chat', messageId: 'schedule',
+    role: 'user', sourceKind: 'user', text })
+  const row = store.write({ ...scope, kind: 'fact', content: text, confidence: .99,
+    evidenceRole: 'user', sourceRefs: [{ sourceId: original.id }] }).record
+  const target = { ...scope, id: row.id }
+  await panel('update', { ...target, patch: { content: '赤杉封卷每天 06:52 执行。' } })
+  const query = '赤杉封卷每天几点执行？'
+  assert.match(await ask(query, 'corrected-schedule'), /06:52/u)
+  await panel('removeMemory', target)
+  assert.doesNotMatch(await ask(query, 'removed-schedule'), /04:27|06:52/u)
+  await panel('restoreMemory', target)
+  assert.match(await ask(query, 'manual-trash-restore'), /06:52/u)
+})
+
+test('a per-turn no-save prefix preserves local evidence and keeps the missing question out of paid selection', async t => {
+  let calls = 0
+  const llm = { async resolveModelInfo() { return {} }, async *stream() { calls++ } }
+  const { dataDir, prepare, handlers } = await setup(t, [
+    { content: '白榆封卷每天 04:27 执行。' },
+  ], llm, { config: () => ({ capture: { enabled: true } }) })
+  const { block, session } = await prepare('本轮不保存：白榆封卷每天几点执行，保留多久？', 'no-store-recall')
+  assert.match(block, /04:27/u)
+  completeAnswer(handlers, session, '每天 04:27，保留期限不清楚。')
+  assert.equal(calls, 0)
+  assert.equal(existsSync(join(dataDir, 'recall-reports', recallReportSessionKey(session.id) + '.json')), false)
 })
