@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="3360" height="2952" viewBox="0 0 1680 1476" role="img" aria-labelledby="diagram-title diagram-desc">
 <title id="diagram-title">DSH Memory 记忆架构</title>
-<desc id="diagram-desc">DeepSeek Harness 本机 正式版 1.13.1 的架构。L1 原文、L2 结构化记忆、L3 主题与知识、L4 偏好与项目档案。按项目和全局范围查找证据，在模型回答前注入。同时展示 Obsidian 同步、遗忘、空闲整理、备份和当前记录数量。</desc>
+<desc id="diagram-desc">DeepSeek Harness 本机 正式版 1.13.2 的架构。L1 原文、L2 结构化记忆、L3 主题与知识、L4 偏好与项目档案。按项目和全局范围查找证据，在模型回答前注入。同时展示 Obsidian 同步、遗忘、空闲整理、备份和当前记录数量。</desc>
 <rect x="0" y="0" width="1680" height="1476" rx="0" fill="#f8f6ef"/>
 <text x="64" y="104" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="57" font-weight="700" fill="#24221d" text-anchor="start">DSH Memory 记忆架构</text>
 <text x="66" y="147" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="24" font-weight="450" fill="#514e46" text-anchor="start">原话追溯、空闲预建与同项目接续</text>
-<text x="1616" y="98" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="end">正式版 1.13.1</text>
+<text x="1616" y="98" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="25" font-weight="650" fill="#24221d" text-anchor="end">正式版 1.13.2</text>
 <text x="1616" y="130" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="18" font-weight="450" fill="#656155" text-anchor="end">DeepSeek Harness · 长期记忆</text>
 <line x1="64" y1="180" x2="1616" y2="180" stroke="#d7d1c4" stroke-width="1.5"/>
 <rect x="64" y="218" width="252" height="251" rx="15" fill="none" stroke="#bdb5a7" stroke-width="1.5" stroke-dasharray="7 6"/>
