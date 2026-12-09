@@ -41,7 +41,8 @@ jobs:
       - name: Large recovery and recall fixtures
         run: node --test --test-concurrency=2 --test-timeout=180000 tests/backup-recovery.test.js tests/recall-completeness.test.js tests/evidence-integration.test.js
       - name: Concurrent writes, atomic batches and cross-client project paths
-        run: node --test --test-timeout=30000 tests/store.test.js tests/recall-report-store.test.js tests/recall-report-lifecycle.test.js tests/local-sharing.test.js
+        # Node applies the timeout to the entire file, including the long-session fixtures.
+        run: node --test --test-timeout=90000 tests/store.test.js tests/recall-report-store.test.js tests/recall-report-lifecycle.test.js tests/local-sharing.test.js
       - name: Real WASM model under a Unicode and space-containing path
         if: ${{ !cancelled() }}
         run: node scripts/check-local-embedding.mjs
