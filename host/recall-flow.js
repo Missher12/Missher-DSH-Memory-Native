@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { setImmediate as yieldLookupBatch } from 'node:timers/promises'
 import { hasForgottenRecordSource, recordSourceId } from './capture-journal.js'
 import { memoryBudgetFor } from './context-budget.js'
 import { projectIdentity } from './paths.js'
@@ -33,7 +34,7 @@ import { deriveProfile, formatProfileLines } from './profile.js'
 import { appendUsage } from './usage-log.js'
 import { directQuoteRef, looksSensitive } from './records.js'
 import { contextualRecallQuote, recallSelectionSlotDigest, recoverRecallSelectionRefs } from './recall-selection.js'
-import { estimateTokens, MAX_RECALL_LOOKUPS, recallUnitProperty } from './recall.js'
+import { estimateTokens, RECALL_LOOKUP_BATCH_SIZE, recallUnitProperty } from './recall.js'
 import { assessAnswerCoverage } from './answer-coverage.js'
 import { elapsedQuery, retrieveElapsed } from './elapsed-recall.js'
 import { counterReportQuestions, reportedCounterQuery, retrieveReportedCounters } from './counter-recall.js'
@@ -43,6 +44,7 @@ const PLUGIN = 'dsh-memory'
 const CONTEXT_USAGE_SESSION_LIMIT = 128
 const RECALL_REPORT_SESSION_LIMIT = 128
 const ADVICE_EVIDENCE_LIMIT = 3
+const LEGACY_SELECTION_SLOTS = 16
 
 async function resolveCountPredecessors(ctx, projectKey, refs, signal) {
   const history = ctx.get?.('sessionQuery')
@@ -160,6 +162,7 @@ function traceRecall(observer, event) {
 
 const RECALL_QUESTION_PATTERN = /[？?]|(?:什么|哪(?:个|些|种|款)?|谁|何时|何地|何原因|为何|为什么|怎么|如何|多少|多久|几(?:个|次|天|秒|号|年)?|几点|是否|what\s|which\s|who\s|when\s|where\s|why\s|how\s)/iu
 const NAMED_OBJECT_PATTERN = /(?:[\p{Script=Han}]{1,8}(?:路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|容器|集群|接口))|\b[A-Z][A-Za-z0-9_.-]{1,}\b/u
+const LOCAL_VALUE_QUESTION = /多少|多久|几(?:个|次|点|天|秒|年)|版本|代号|编号|识别码|标识码|叫什么|在哪(?:里|儿)?|阈值|上限|下限|\b(?:how many|how much|where)\b|\b(?:what|which)\b[^?]{0,56}\b(?:version|code|identifier|diameter|limit|threshold)\b/iu
 
 function turnKeyOf(message, messages, query, previousQuery) {
   for (const field of ['id', 'messageId', 'eventId']) {
@@ -194,6 +197,7 @@ function beginRecallTurn(reports, turns, generations, sessionId, { turnKey, proj
     current.turnId ??= turnId
     return current
   }
+  if (current !== undefined) current.invalidated = true
   const generation = (generations.get(sessionId) ?? 0) + 1
   generations.delete(sessionId)
   generations.set(sessionId, generation)
@@ -213,10 +217,10 @@ function visibleAssistantText(event) {
   const sourceKind = String(message.source?.kind ?? '').toLowerCase()
   if (['candidate', 'tool', 'reasoning', 'analysis', 'memory', 'system'].includes(sourceKind)) return null
   const text = textOf(message).trim()
-  return text === '' ? null : text.slice(0, 16_000)
+  return text === '' ? null : text
 }
 
-function completeRecallTurn(reports, turns, generations, session, event, persistReport, logger) {
+function completeRecallTurn(reports, turns, generations, session, event, reportStore, logger) {
   const sessionId = typeof session?.id === 'string' ? session.id : undefined
   if (sessionId === undefined) return
   const turn = turns.get(sessionId)
@@ -273,12 +277,15 @@ function completeRecallTurn(reports, turns, generations, session, event, persist
           : quantityResultCovered(report.quantityCheck, turn.assistantText) ? 'covered' : 'unverified',
       } : null
       const finalized = { ...report, outcome: completed ? 'completed' : 'aborted', questions,
+        ...(turn.contextUsage ? { contextUsage: turn.contextUsage } : {}),
         ...(questionResult ? { quantityCheck: questionResult } : {}) }
       let persisted
-      try { if (!turn.private) persisted = persistReport?.(sessionId, finalized) }
+      try { if (!turn.private) persisted = reportStore.write(sessionId, finalized.projectKey, finalized) }
       catch (error) { logger?.warn?.(`[dsh-memory] recall report save failed: ${error instanceof Error ? error.message : String(error)}`) }
       if (persisted === false) reports.delete(sessionId)
       else setRecallReport(reports, sessionId, finalized)
+    } else if (!turn.private && !turn.invalidated && turn.projectKey === projectKey && turn.contextUsage) {
+      reportStore.writeContextUsage(sessionId, projectKey, turn.contextUsage)
     }
   }
   if (turns.get(sessionId) === turn) turns.delete(sessionId)
@@ -330,16 +337,21 @@ function recallSearchOptions(projectKey, timeIntents, now) {
   }
 }
 
-function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex, semanticLists = [], store, projectKey, now }) {
-  const lanesByAttempt = plans.map((plan, i) => {
+async function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex, semanticLists = [], store, projectKey, now, keepGoing }) {
+  const lanesByAttempt = []
+  for (const [i, plan] of plans.entries()) {
+    if (i > 0 && i % RECALL_LOOKUP_BATCH_SIZE === 0) {
+      await yieldLookupBatch()
+      if (!keepGoing()) return []
+    }
     const query = plan.searchQuery ?? plan.query
     const time = plan.timeIntent
     const lanes = [index.search(query, recallSearchOptions(projectKey, [time], now))]
     if (time.kind === 'current') lanes.push(knowledgeIndex.search(query, { projectKey, now, limit: 40 }),
       passageIndex.search(query, { projectKey, now, limit: 40 }))
     lanes.push(semanticLists[i] ?? [])
-    return lanes
-  })
+    lanesByAttempt.push(lanes)
+  }
   const validSourceHits = new Set(passageIndex.validateMany(
     lanesByAttempt.flat(2).filter(hit => hit.record.kind === 'source'), projectKey, { now },
   ))
@@ -367,18 +379,19 @@ function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex, seman
     if (!hit) return
     let candidate = byId.get(hit.record.id)
     if (!candidate) {
-      if (byId.size >= 48) return
       candidate = { ...hit, matchesByQuery: new Map() }
       byId.set(hit.record.id, candidate)
     }
     candidate.matchesByQuery.set(plans[index].query, hit)
   })
   // Compatibility fallback while the local vector cache is still warming.
-  const timeIntents = plans.map(plan => plan.timeIntent)
-  for (const record of [...store.list('project', projectKey).slice(0,80), ...store.list('global',null).slice(0,80)]) {
-    if (byId.size >= 48) break
-    const hit = { record, score: -1, matched: [], termScores: [] }
-    if (!byId.has(record.id) && allowed(hit, timeIntents)) byId.set(record.id, hit)
+  if (byId.size < 48) {
+    const timeIntents = plans.map(plan => plan.timeIntent)
+    for (const record of [...store.list('project', projectKey).slice(0,80), ...store.list('global',null).slice(0,80)]) {
+      if (byId.size >= 48) break
+      const hit = { record, score: -1, matched: [], termScores: [] }
+      if (!byId.has(record.id) && allowed(hit, timeIntents)) byId.set(record.id, hit)
+    }
   }
   return [...byId.values()]
 }
@@ -924,7 +937,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       if (['turn/start', 'turn/end', 'user/message', 'approval/asked', 'approval/decided'].includes(event?.type)) onSessionActivity?.()
       try {
         completeRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, session, event,
-          (sessionId, report) => recallReportStore.write(sessionId, report.projectKey, report), ctx.logger)
+          recallReportStore, ctx.logger)
       } catch (error) {
         ctx.logger?.warn?.(`[dsh-memory] recall report update failed: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -943,27 +956,31 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
   try {
     ctx.on('agent/pre-step', async (payload, next) => {
     const payloadMessages = Array.isArray(payload?.messages) ? payload.messages : []
+    const userMessages = []
+    for (let i = payloadMessages.length - 1; i >= 0 && userMessages.length < 2; i -= 1) {
+      const message = payloadMessages[i]
+      if (!isUserQuestionMessage(message)) continue
+      const text = textOf(message).trim()
+      if (text !== '') userMessages.push({ message, text })
+    }
+    const [{ message: latestUserMessage, text: query = '' } = {}, { text: previousText } = {}] = userMessages
+    const previousQuery = privateRecallQuery(previousText) ? undefined : previousText
     const preStepSession = sessionOf(ctx, payload?.agent)
     const preStepSessionId = typeof preStepSession?.id === 'string' ? preStepSession.id : undefined
-    const preStepUser = [...payloadMessages].reverse().find(isUserQuestionMessage)
-    const preStepQuery = textOf(preStepUser).trim()
-    const preStepPreviousUser = payloadMessages.slice(0, Math.max(0, payloadMessages.lastIndexOf(preStepUser)))
-      .findLast(message => isUserQuestionMessage(message) && !isMemoryMessage(message) && textOf(message).trim() !== '')
-    const preStepPreviousQuery = preStepPreviousUser ? textOf(preStepPreviousUser).trim() : undefined
-    const preStepCwd = typeof preStepSession?.header?.cwd === 'string' ? preStepSession.header.cwd : undefined
-    const preStepTurn = preStepSessionId !== undefined && preStepCwd !== undefined && preStepQuery !== ''
+    const preStepProject = query !== '' && typeof preStepSession?.header?.cwd === 'string'
+      ? projectIdentity(preStepSession.header.cwd).key : undefined
+    const turnKey = query === '' ? undefined : turnKeyOf(latestUserMessage, payloadMessages, query, previousQuery)
+    const preStepTurn = preStepSessionId !== undefined && preStepProject !== undefined && turnKey !== undefined
       ? beginRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, preStepSessionId, {
-        turnKey: turnKeyOf(preStepUser, payloadMessages, preStepQuery, preStepPreviousQuery),
-        projectKey: projectIdentity(preStepCwd).key,
-        query: preStepQuery,
-        startSeq: preStepUser?.seq,
+        turnKey, projectKey: preStepProject, query,
+        startSeq: latestUserMessage?.seq,
         turnId: payload?.turnId,
       }) : null
     const preStepGeneration = preStepTurn?.generation
     if (preStepTurn !== null) preStepTurn.recallInProgress = true
     hookHealth.preSteps++
     let decision
-    let activeRecallGeneration = preStepGeneration
+    let activeRecallGeneration = preStepGeneration ?? recallGenerationBySession.get(preStepSessionId)
     try { decision = await next() } catch (error) {
       if (preStepTurn !== null) preStepTurn.recallInProgress = false
       recallFailures++
@@ -982,51 +999,40 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     let sessionId
     let deliveredBlock = null
     let contextBudget = config.inject.maxTokens
+    const isCurrentStep = () => (preStepSessionId === undefined || preStepSessionId === sessionId) &&
+      (activeRecallGeneration === undefined || recallGenerationBySession.get(sessionId) === activeRecallGeneration)
     try {
       if (payload?.signal?.aborted === true) return withoutPrevious
       const session = sessionOf(ctx, payload?.agent)
       sessionId = typeof session?.id === 'string' ? session.id : undefined
+      if (!isCurrentStep()) return withoutPrevious
       const remembering = capture.waitForRemembering(session, payloadMessages)
       if (remembering) await remembering
-      if (!config.inject.enabled) return withoutPrevious
-      recallAttempts++
-      if (preStepCwd) runtime.synchronize(projectIdentity(preStepCwd).key)
+      if (!isCurrentStep() || !config.inject.enabled) return withoutPrevious
 
     const cwd = typeof session?.header?.cwd === 'string' ? session.header.cwd : undefined
     if (cwd === undefined) return withoutPrevious
 
-    const userTexts = []
-    let latestUserMessage = null
-    for (let i = payloadMessages.length - 1; i >= 0 && userTexts.length < 2; i -= 1) {
-      const message = payloadMessages[i]
-      if (!isUserQuestionMessage(message) || isMemoryMessage(message)) continue
-      const text = textOf(message).trim()
-      if (text !== '') {
-        userTexts.push(text)
-        latestUserMessage ??= message
-      }
-    }
-    const query = userTexts[0] ?? ''
     if (query === '' || isBareRemember(query) || looksSensitive(query)) return withoutPrevious
+    recallAttempts++
     const identity = projectIdentity(cwd)
+    if (preStepTurn && identity.key !== preStepTurn.projectKey) return withoutPrevious
+    runtime.synchronize(identity.key)
     const availableMemoryTokens = await memoryBudgetFor(ctx, {
       agent: payload.agent, session, selection: payload.modelSelection, messages: retained,
       maxTokens: config.inject.maxTokens, signal: payload.signal,
     })
     contextBudget = availableMemoryTokens
-    if (availableMemoryTokens === 0 || payload.signal?.aborted) return withoutPrevious
-    const previousQuery = privateRecallQuery(userTexts[1]) ? undefined : userTexts[1]
-    const turnKey = turnKeyOf(latestUserMessage, payloadMessages, query, previousQuery)
-    const activeTurn = sessionId === undefined ? null : beginRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, sessionId, {
+    if (!isCurrentStep() || availableMemoryTokens === 0 || payload.signal?.aborted) return withoutPrevious
+    const activeTurn = preStepTurn ?? (sessionId === undefined ? null : beginRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, sessionId, {
       turnKey, projectKey: identity.key, query, startSeq: latestUserMessage?.seq, turnId: payload?.turnId,
-    })
-    if (preStepGeneration !== undefined && activeTurn?.generation !== preStepGeneration) return withoutPrevious
+    }))
     const turnGeneration = activeTurn?.generation
     if (activeTurn !== null) activeTurn.recallInProgress = true
     activeRecallGeneration = turnGeneration
     const controls = analyzeUserMessageControls(query)
     const followUp = previousQuery !== undefined && isFollowUpQuery(controls.retrievalQuery)
-    const openingSubject = userTexts.length === 1
+    const openingSubject = previousText === undefined
       ? openingContinuationSubject(controls.retrievalQuery, session, payload.step) : null
     let originalsPrepared = false
     const prepareOriginals = async ({ requireReady = false } = {}) => {
@@ -1039,6 +1045,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
 
     const now = Date.now()
     const deliver = (block, { beforeQuestion, gate }) => {
+      if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
       if (recallObserver !== null) traceRecall(recallObserver, {
         phase: 'inject', status: 'injected', ids: block.ids, text: block.text, tokens: block.estimatedTokens, budget: contextBudget,
       })
@@ -1279,8 +1286,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     const quantityQuestion = childPlans.some(plan => plan.quantity)
     const scopedQuantity = childPlans.some(plan => plan.quantity?.scope)
     const hasStateFields = slotPlans.some(plan => plan.stateField)
-    const searchPlan = queryPlan.slice(0, MAX_RECALL_LOOKUPS + 1)
-    const attempts = searchPlan.map((item) => item.query)
+    const attempts = queryPlan.map(item => item.query)
     const hitsById = new Map()
     const knownValueConflicts = []
     let valueConflicts = []
@@ -1294,7 +1300,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     let readSupportingSource
     const sourceHits = new Map()
     const timeMeasurePlans = slotPlans.filter(plan => plan.timeMeasure && plan.timeIntent.kind === 'current')
-    const timeMeasureSearchPlans = timeMeasurePlans.slice(0, MAX_RECALL_LOOKUPS)
+    const timeMeasureSearchPlans = timeMeasurePlans
     if ((timeMeasureSearchPlans.length || eventWindow?.bounds) && !await prepareOriginals()) return withoutPrevious
     const latestTimeMeasure = timeMeasureSearchPlans.find(plan => usesLatestTimeEvidence(plan.timeMeasure))?.timeMeasure.mode
     const timeMeasureAt = latestTimeMeasure ? Math.min(now, activeTurn?.questionAt ?? now) : now
@@ -1331,8 +1337,12 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       }
     }
     for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex += 1) {
+      if (attemptIndex > 0 && attemptIndex % RECALL_LOOKUP_BATCH_SIZE === 0) {
+        await yieldLookupBatch()
+        if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
+      }
       const attempt = attempts[attemptIndex]
-      const planItem = searchPlan[attemptIndex]
+      const planItem = queryPlan[attemptIndex]
       if (measuredQueries.has(attempt) || planItem.timeMeasure?.mode === 'race-best' ||
           (timeMeasurePlans.length > 1 && planItem.role === 'root') ||
           (incompleteLatestTime && usesLatestTimeEvidence(planItem.timeMeasure))) continue
@@ -1620,6 +1630,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     }
     let coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
     let missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
+    const deferredLookups = new Set()
     const locationPlan = !followUp && !hasSubquestions && slotPlans[0]?.timeIntent.kind === 'current'
       ? eventLocationQuery(controls.questionText) : null
     if (locationPlan && !coverage[0].some(({ record }) =>
@@ -1657,6 +1668,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     }
     let completionReceipt = null
     let candidatePool = []
+    const selectionAttempted = new Set()
     const localPassages = new Map()
     let localDeepRecall = timeMeasureScan
       ? { queries: timeMeasureSearchPlans.map(plan => plan.query), tokens: timeMeasureScan.tokens, limit: DEEP_RECALL_TOKEN_LIMIT } : previousDeepRecall
@@ -1680,7 +1692,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     // comparison, even when its compact memory already supplies a value.
     const passagePlans = timeMeasureScan ? [] : (scopedQuantity || supplementAdvice) ? slotPlans : missingSlots.map(entry => entry.plan)
     if (!eventWindow && !discount && passagePlans.length > 0 && isRecallQuestion(query)) {
-      const plans = new Map(passagePlans.slice(0, MAX_RECALL_LOOKUPS)
+      const plans = new Map(passagePlans
         .filter(plan => (plan.timeIntent.kind === 'current' || plan.stateField) && !plan.requiresRelationTrace)
         .map(plan => [plan.query, plan]))
       if (plans.size > 0) {
@@ -1735,7 +1747,8 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     }
     if (!eventWindow && !discount && !comparison?.order && !scopedQuantity && !hasStateFields &&
         !timeMeasureScan?.matches.length && !incompleteLatestTime && latestTimeMeasure !== 'race-best' && missingSlots.length > 0) {
-      const lookupPlans = missingSlots.slice(0, MAX_RECALL_LOOKUPS).map(entry => entry.plan)
+      const lookupPlans = missingSlots.map(entry => entry.plan)
+      const keepGoing = () => isCurrentStep() && !payload.signal?.aborted && !activeTurn?.invalidated
       const lookupQueries = lookupPlans.map(plan => plan.searchQuery ?? plan.query)
       const datedOnly = lookupPlans.every(plan => plan.timeIntent.kind !== 'current')
       if (!datedOnly && !await prepareOriginals()) return withoutPrevious
@@ -1768,25 +1781,32 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
             ? { ...record, noteReferenceTimes: [noteTimes[index]] } : record,
         })
       } catch (error) { ctx.logger?.warn?.(`[dsh-memory] semantic lookup unavailable: ${error.message}`) }
-      if (payload?.signal?.aborted) return withoutPrevious
-      candidatePool = recallCandidatePool({
+      if (!keepGoing()) return withoutPrevious
+      candidatePool = await recallCandidatePool({
         plans: lookupPlans,
         index, knowledgeIndex, passageIndex, semanticLists, store, projectKey: identity.key,
-        now,
+        now, keepGoing,
       })
+      if (!keepGoing()) return withoutPrevious
       noteInFlightEvidence()
       // Search original user passages only through current active memory source grants.
       // The source resolver checks task completion, scope, exact byte ranges, deletion,
       // opt-out, quotation and sensitive-content guards before it returns a quote.
       if (missingSlots.some(entry => entry.plan.timeIntent.kind === 'current')) {
         readSupportingSource ??= sourceResolver(root, store, identity.key, now)
-        for (const entry of missingSlots.slice(0, MAX_RECALL_LOOKUPS)) {
+        const nonNoteCandidates = candidatePool.filter(item => item.record.kind !== 'knowledge')
+        for (const [slot, entry] of missingSlots.entries()) {
+          if (slot > 0 && slot % RECALL_LOOKUP_BATCH_SIZE === 0) {
+            await yieldLookupBatch()
+            if (!keepGoing()) return withoutPrevious
+          }
           if (entry.plan.timeIntent.kind !== 'current') continue
           const indexedCandidates = sourceIndex.search(entry.plan.searchQuery ?? entry.plan.query, {
             projectKey: identity.key, now, limit: 40,
           })
           const sourceCandidatesById = new Map()
-          for (const hit of [...indexedCandidates, ...candidatePool.filter(item => item.record.kind !== 'knowledge')]) {
+          for (const hit of [...indexedCandidates, ...nonNoteCandidates.filter(item =>
+            !item.matchesByQuery?.size || item.matchesByQuery.has(entry.plan.query))]) {
             if (!sourceCandidatesById.has(hit.record.id)) sourceCandidatesById.set(hit.record.id, hit)
           }
           const sourceCandidates = [...sourceCandidatesById.values()]
@@ -1806,7 +1826,8 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
-      const selectionSlots = missingSlots.slice(0, MAX_RECALL_LOOKUPS).filter(entry => !localPassages.has(entry.plan.query))
+      const needsSelection = entry => !localPassages.has(entry.plan.query)
+      const selectionSlots = missingSlots.filter(needsSelection)
       if (selectionSlots.length > 0 && isRecallQuestion(query) && !activeTurn?.private && !privateRecallQuery(query)) {
         const missingPlans = selectionSlots.map(entry => entry.plan)
         completionReceipt = await capture.selectRecall({
@@ -1817,17 +1838,33 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
           candidates: candidatePool,
           signal: payload?.signal,
           modelSelection: payload?.modelSelection,
+          canContinue: keepGoing,
         })
-        if (payload?.signal?.aborted === true) return withoutPrevious
-        const slotKeysMatch = completionReceipt.slotDigest === recallSelectionSlotDigest(missingPlans)
-        const refs = new Map((completionReceipt.candidateRefs ?? []).map(ref => [ref.id, ref.revision]))
-        const sentCandidates = candidatePool.filter(hit => refs.get(hit.record.id) === hit.record.revision)
-        const selections = slotKeysMatch && completionReceipt.state === 'completed' && Array.isArray(completionReceipt.selectionRefs)
-          ? recoverRecallSelectionRefs(completionReceipt.selectionRefs, missingPlans, sentCandidates) : []
-        const byId = new Map(sentCandidates.map(hit => [hit.record.id, hit]))
+        if (!keepGoing()) return withoutPrevious
+        const byId = new Map(candidatePool.map(hit => [hit.record.id, hit]))
+        const selections = []
+        for (const batch of completionReceipt.batches ?? [completionReceipt]) {
+          const legacy = !Number.isSafeInteger(batch.slotStart)
+          const group = legacy ? missingSlots.slice(0, LEGACY_SELECTION_SLOTS).filter(needsSelection)
+            : selectionSlots.slice(batch.slotStart, batch.slotStart + batch.slotCount)
+          const plans = group.map(entry => entry.plan)
+          if (batch.callState === 'not-sent' || batch.slotDigest !== recallSelectionSlotDigest(plans, { legacy })) continue
+          for (const plan of plans) selectionAttempted.add(plan.query)
+          if (batch.callState !== 'completed' || !['completed', 'partial'].includes(batch.state) || !Array.isArray(batch.selectionRefs)) continue
+          const sentCandidates = (batch.candidateRefs ?? []).flatMap(({ id, revision }) => {
+            const hit = byId.get(id)
+            return hit?.record.revision === revision ? [hit] : []
+          })
+          for (const result of recoverRecallSelectionRefs(batch.selectionRefs, plans, sentCandidates)) {
+            selections.push({ ...result, missingSlot: group[result.slot] })
+          }
+        }
+        for (const { plan } of selectionSlots) {
+          if (!selectionAttempted.has(plan.query)) deferredLookups.add(plan.query)
+        }
         const quoteListById = new Map()
         for (const selection of selections) {
-          const missingSlot = selectionSlots[selection.slot]
+          const { missingSlot } = selection
           const pooled = byId.get(selection.id)
           if (!missingSlot || !pooled) continue
           const candidate = pooled.matchesByQuery?.get(missingSlot.plan.query) ?? { ...pooled, semantic: false }
@@ -1870,8 +1907,13 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
           }
           const hit = { ...candidate, record: selectedRecord, score: Math.max(1, candidate.score ?? 0),
             matched: candidate.matched ?? [], termScores: candidate.termScores ?? [] }
+          const previous = hitsById.get(selection.id)
           if (!knowledge || missingSlot.plan.requiresRelationTrace) {
-            hit.selectedSlots = [...new Set([...(hitsById.get(selection.id)?.selectedSlots ?? []), missingSlot.plan.query])]
+            hit.selectedSlots = [...new Set([...(previous?.selectedSlots ?? []), missingSlot.plan.query])]
+          }
+          if (!knowledge && !missingSlot.plan.requiresRelationTrace) {
+            hit.selectedQuotes = new Map(previous?.selectedQuotes)
+            hit.selectedQuotes.set(missingSlot.plan.query, selection.quote)
           }
           if (missingSlot.plan.requiresRelationTrace) {
             const relationHit = { ...hit, record: { ...hit.record } }
@@ -1908,17 +1950,21 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
-      // An exact local passage can fill its own slot without a selection request.
-      // Semantic-only candidates still use the existing no-send fallback.
-      for (const { plan } of missingSlots.slice(0, MAX_RECALL_LOOKUPS)) {
+      // The local scan has its own shared read budget. Its exact passages do
+      // not depend on which questions entered the optional model request.
+      for (const { plan } of missingSlots) {
         const localPassage = localPassages.get(plan.query)
-        if (localPassage) {
-          const saved = appendPassageEvidence(hitsById, localPassage, plan)
-          if (!hasSubquestions) rootAcceptedById.set(saved.record.id, saved)
-          continue
-        }
-        if (completionReceipt?.callState !== 'not-sent') continue
+        if (!localPassage) continue
+        const saved = appendPassageEvidence(hitsById, localPassage, plan)
+        if (!hasSubquestions) rootAcceptedById.set(saved.record.id, saved)
+      }
+      const asksForValue = LOCAL_VALUE_QUESTION.test(controls.questionText)
+      for (const { plan } of missingSlots) {
+        if (localPassages.has(plan.query)) continue
+        if (!completionReceipt || selectionAttempted.has(plan.query)) continue
         const rankedCandidates = []
+        // The search form of a subquestion can omit question words such as “多少”.
+        const requireEvidence = asksForValue || LOCAL_VALUE_QUESTION.test(plan.query) || recallAnchorTerms(plan.query).length > 0
         for (const candidate of candidatePool) {
           const hit = candidate.matchesByQuery?.get(plan.query) ?? candidate
           if (!matchesRecallTime(hit.record, plan.timeIntent, now)) continue
@@ -1932,9 +1978,12 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
           if (hit.record.scope === 'global' && !isPreferenceQuery(plan.query) &&
               !slotEvidence(plan, [hit], hasSubquestions).length) continue
           const score = candidate.matchesByQuery?.get(plan.query)?.semanticScore ?? 0
-          if (score >= STRONG_SEMANTIC_SCORE && selectionFitsSlot(plan, hit, hit.record.recallContent ?? hit.record.content)) {
-            rankedCandidates.push({ hit, score })
-          }
+          if (score < STRONG_SEMANTIC_SCORE) continue
+          const quote = hit.record.recallContent ?? hit.record.content
+          if (!selectionFitsSlot(plan, hit, quote)) continue
+          // A local similarity score cannot establish the subject or value in an unverified quote.
+          if (requireEvidence && !slotEvidence(plan, [{ ...hit, record: { ...hit.record, recallQuote: quote } }], true).length) continue
+          rankedCandidates.push({ hit, score })
         }
         const candidate = rankedCandidates.sort((a, b) => b.score - a.score)[0]?.hit
         if (!candidate) continue
@@ -2063,7 +2112,8 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
             const selectedQuote = (measurements[0]?.quote ??
               itemPriceQuote ??
               (plan.stateField ? stateFieldEvidence(plan.stateField, evidence.recallQuote ?? evidence.content)?.quote : undefined) ??
-              notePassages.find(passage => passage.semantic && passage.verified !== false)?.quote)
+              notePassages.find(passage => passage.semantic && passage.verified !== false)?.quote ??
+              hit.selectedQuotes?.get(plan.query))
               ?.replace(/\s+/gu, ' ').trim()
             const reasonPhrases = plan.detail === 'reason' ? (evidence.notePassages ?? []).flatMap(passage => {
               const phrase = passage.tableReason?.replace(/\s+/gu, ' ').trim()
@@ -2097,7 +2147,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         missing: slotPlans.filter((_, index) => answerableCoverage[index].length === 0).map(plan => plan.query),
         unresolved: locationIncomplete ? [slotPlans[0].query] : missingSlots.map(entry => entry.plan.query),
         budgetOmitted: slotPlans.filter((_, index) => coverage[index].length > 0 && injectedCoverage[index].length === 0).map(plan => plan.query),
-        deferred: slotPlans.filter(plan => !searchPlan.includes(plan)).map(plan => plan.query),
+        deferred: missingSlots.map(({ plan }) => plan.query).filter(question => deferredLookups.has(question)),
         providerState: completionReceipt?.callState ?? (missingSlots.length === 0 ? 'not-needed' : 'not-sent'),
         completionState: completionReceipt?.state ?? (missingSlots.length === 0 ? 'not-needed' : 'not-sent'),
         provider: completionReceipt?.route ? { ...completionReceipt.route } : null,
@@ -2400,19 +2450,21 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       return withoutPrevious
     } finally {
       const currentTurn = sessionId ? recallTurnBySession.get(sessionId) : null
-      if (currentTurn && currentTurn.generation === activeRecallGeneration) currentTurn.recallInProgress = false
-      if (sessionId && payload?.signal?.aborted !== true) {
-        contextUsageBySession.delete(sessionId)
-        contextUsageBySession.set(sessionId, {
-          at: Date.now(),
-          tokens: deliveredBlock?.estimatedTokens ?? 0,
-          items: deliveredBlock ? deliveredBlock.itemCount + deliveredBlock.profileIds.length : 0,
-          budget: contextBudget,
-        })
-        if (contextUsageBySession.size > CONTEXT_USAGE_SESSION_LIMIT) {
-          contextUsageBySession.delete(contextUsageBySession.keys().next().value)
+      if (currentTurn && turnKey !== undefined && currentTurn.generation === activeRecallGeneration && isCurrentStep()) {
+        currentTurn.recallInProgress = false
+        // An empty continuation cannot overwrite what an earlier step delivered for this user turn.
+        if (!currentTurn.invalidated && !payload?.signal?.aborted && (deliveredBlock || !currentTurn.contextUsage?.tokens)) {
+          const usage = { at: Date.now(), tokens: deliveredBlock?.estimatedTokens ?? 0,
+            items: deliveredBlock ? deliveredBlock.itemCount + deliveredBlock.profileIds.length : 0, budget: contextBudget }
+          currentTurn.contextUsage = usage
+          contextUsageBySession.delete(sessionId)
+          contextUsageBySession.set(sessionId, { projectKey: currentTurn.projectKey, usage })
+          if (contextUsageBySession.size > CONTEXT_USAGE_SESSION_LIMIT) {
+            contextUsageBySession.delete(contextUsageBySession.keys().next().value)
+          }
         }
       }
+      if (preStepTurn && preStepTurn !== currentTurn) preStepTurn.recallInProgress = false
     }
   })
     hookHealth.preStepRegistered = true
@@ -2445,7 +2497,10 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     invalidateReferences,
     getLastRecallAsync,
     getLastInjection: () => lastInjection,
-    getContextUsage: sessionId => contextUsageBySession.get(sessionId),
+    getContextUsage(sessionId, projectKey) {
+      const sample = contextUsageBySession.get(sessionId)
+      return sample?.projectKey === projectKey ? sample?.usage : recallReportStore.getContextUsage(sessionId, projectKey)
+    },
     getMetrics: () => ({ recallAttempts, recallFailures, lexicalRuns, lexicalFailures, injectionCount }),
   }
 }

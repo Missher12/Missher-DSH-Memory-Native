@@ -11,12 +11,14 @@ const START = '<!-- dsh-memory:reading:start -->'
 const END = '<!-- dsh-memory:reading:end -->'
 const DEFAULT_SUPPLEMENT = '\n\n## 我的补充\n\n此处可自由记录。上方内容随同步整理；在上方直接修改的内容会另存为手动版本。\n'
 export const READING_DIRECTORIES = ['阅读', '阅读/项目', '阅读/主题', '阅读/手动修改', '阅读/决策', '阅读/知识库', '阅读/偏好', '阅读/经历']
-export const isGeneratedReadingPage = path => /^阅读\/(?:首页\.md|(?:主题|项目|决策|知识库|偏好|经历)\/[^/\\]+\.md)$/u.test(path)
+export const isGeneratedReadingPage = path => /^阅读\/(?:(?:首页|全部项目|按类型查看)\.md|(?:主题|项目|决策|知识库|偏好|经历)\/[^/\\]+\.md)$/u.test(path)
 const label = value => String(value ?? '').replace(/[\[\]|#\r\n]/gu, ' ').trim()
 const title = value => label(value).slice(0, 72) || '未命名'
 const filename = (name, key) => title(name).replace(/[<>:"/\\?*\u0000-\u001f]/gu, '-') + '-' + digest(key).slice(0, 8) + '.md'
 const wiki = (path, name) => `[[${path.replace(/\.md$/u, '')}|${label(name)}]]`
 const projectName = key => key === 'global' ? '全局' : key === 'unbound' ? '未指定范围' : key.replace(/-[a-f\d]{10,16}$/iu, '')
+const anonymousProject = key => /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}(?:-[a-f\d]{10,16})?$/iu.test(key)
+const projectLabel = key => anonymousProject(key) ? '未命名工作区 · ' + digest(key).slice(0, 6) : projectName(key)
 const scopeOf = record => record.scope === 'global' ? 'global' : record.scope === 'project' ? record.projectKey : 'unbound'
 const topicOf = value => typeof value === 'string' && value.trim() ? value.trim() : '未分类'
 const normalizedTopic = value => topicOf(value).normalize('NFKC').toLocaleLowerCase().replace(/\s+/gu, '')
@@ -24,6 +26,23 @@ const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
 const ALIAS_MARKERS = '(以下简称|简称|又称|亦称|也称|别名|别称|英文名|原名|全称)'
 const ALIAS_CUE_PATTERN = /(?:以下简称|简称|又称|亦称|也称|别名|别称|英文名|原名|全称)/u
 const currentEvidenceRecord = (record, now) => record?.status === 'active' && !record.quoted && !(record.validFrom > now) && !(Number.isFinite(record.validTo) && record.validTo <= now)
+const DECISION_GROUPS = [
+  ['版本与发布', /发布|发版|版本(?:号|规划|管理)|release|changelog|上\s*git|上线节奏/iu],
+  ['部署与运维', /部署|运维|容器|服务器|备份|恢复|监控|服务启动|docker|nginx|kubernetes/iu],
+  ['数据与安全', /隐私|权限|脱敏|数据(?:保留|隔离|格式|迁移|清理)|迁移数据|凭据|认证|加密|安全|schema/iu],
+  ['产品与体验', /界面|交互|排版|设置页|易用|导航|文案|显示|用户体验|ui\b|ux\b/iu],
+  ['架构与实现', /架构|性能|并发|实现|接口|索引|缓存|重构|依赖|算法|模块|api\b/iu],
+  ['协作与流程', /协作|分工|验收|审查|流程|沟通|排期|责任|自动化|合并规则/iu],
+]
+const OTHER_DECISIONS = '其他决策'
+
+function decisionGroup(record) {
+  for (const text of [record.topic, Array.isArray(record.tags) ? record.tags.join(' ') : '', record.content]) {
+    const group = DECISION_GROUPS.find(([, pattern]) => pattern.test(text ?? ''))
+    if (group) return group[0]
+  }
+  return OTHER_DECISIONS
+}
 const evidenceSourceIsCurrent = (source, byId, now) => {
   if (!source || source.quoted || source.validFrom > now || Number.isFinite(source.validTo) && source.validTo <= now) return false
   if (source.memoryId) return currentEvidenceRecord(byId.get(source.memoryId), now)
@@ -130,7 +149,7 @@ function topicComponents(entries, byId, now) {
   })
 }
 
-const READING_INPUT_VERSION = 1
+const READING_INPUT_VERSION = 2
 
 export function buildReadingPages({ records, notes, files, folder, now = Date.now(), previousInputs = {} }) {
   const pages = new Map(), sources = new Map(), aliasProofs = new Map(), groups = new Map(), projects = new Map(), collections = new Map()
@@ -146,7 +165,7 @@ export function buildReadingPages({ records, notes, files, folder, now = Date.no
   function recordInput(record) {
     let input = recordInputs.get(record)
     if (input === undefined) {
-      input = [record.id, files.get(record.id), record.kind, record.status, record.quoted, record.content,
+      input = [record.id, files.get(record.id), record.kind, record.status, record.quoted, record.content, record.tags,
         record.updatedAt ?? 0, record.updatedAt ?? record.createdAt, record.validFrom > now, Number.isFinite(record.validTo) && record.validTo <= now]
       recordInputs.set(record, input)
     }
@@ -197,7 +216,7 @@ export function buildReadingPages({ records, notes, files, folder, now = Date.no
     }
   }
   for (const group of [...groups.values()].sort((a, b) => a.key.localeCompare(b.key, 'zh'))) {
-    const name = projectName(group.scope), projectFile = '阅读/项目/' + filename(name, group.scope)
+    const name = projectLabel(group.scope), projectFile = '阅读/项目/' + filename(projectName(group.scope), group.scope)
     const file = '阅读/主题/' + filename(group.topic, group.key)
     const proofs = (group.merges ?? []).filter(merge => merge.source).map(merge => ({ source: merge.source, record: evidenceRecord(merge.source, byId) }))
     const dependencies = [group.key, (group.merges ?? []).map(merge => [merge.topic, merge.reason]), group.records.map(recordInput),
@@ -248,7 +267,7 @@ export function buildReadingPages({ records, notes, files, folder, now = Date.no
     for (const [kind, category] of Object.entries(categories)) {
       const matching = group.records.filter(record => record.kind === kind)
       if (!matching.length) continue
-      const collectionFile = `阅读/${category}/` + filename(name, group.scope)
+      const collectionFile = `阅读/${category}/` + filename(projectName(group.scope), group.scope)
       if (!collections.has(collectionFile)) collections.set(collectionFile, {
         category, project: name, projectFile, scope: group.scope, sections: [], count: 0,
       })
@@ -256,12 +275,14 @@ export function buildReadingPages({ records, notes, files, folder, now = Date.no
       collection.sections.push({ title: title(group.topic), file, records: matching })
       collection.count += matching.length
     }
-    if (!projects.has(group.scope)) projects.set(group.scope, { name, file: projectFile, groups: [], scope: group.scope })
-    projects.get(group.scope).groups.push({ file, topic: group.topic, count: group.records.length + group.notes.length })
+    if (!projects.has(group.scope)) projects.set(group.scope, { name, file: projectFile, groups: [], scope: group.scope, latest: 0 })
+    const project = projects.get(group.scope)
+    project.groups.push({ file, topic: group.topic, count: group.records.length + group.notes.length })
+    project.latest = group.records.reduce((latest, record) => Math.max(latest, record.updatedAt ?? record.createdAt ?? 0), project.latest)
   }
   for (const old of oldTopics) {
     const projectFile = '阅读/项目/' + filename(projectName(old.scope), old.scope)
-    const lines = [`# ${title(old.topic)}`, '', `${home} · ${wiki(pathTo(projectFile), projectName(old.scope))}`, '',
+    const lines = [`# ${title(old.topic)}`, '', `${home} · ${wiki(pathTo(projectFile), projectLabel(old.scope))}`, '',
       `此旧主题已归并至 ${wiki(pathTo(old.primary), old.canonical)}。原主题：“${old.topic}”。`,
       `归并依据：${old.reason}。`, '']
     const proof = old.source ? { source: old.source, record: evidenceRecord(old.source, byId) } : null
@@ -272,42 +293,74 @@ export function buildReadingPages({ records, notes, files, folder, now = Date.no
       if (proof) aliasProofs.set(old.legacy, [proof])
     }
   }
-  const homeLines = ['# DSH Memory', '', '先按用途阅读，再按项目和主题查找。每份汇集笔记保留完整原话与来源，原始文件仍可独立编辑和同步。', '', '## 按用途阅读', '']
+  const byTypeLines = ['# 按类型查看', '', home, '']
   for (const category of Object.values(categories)) {
     const entries = [...collections.entries()].filter(([, collection]) => collection.category === category)
     if (!entries.length) continue
-    homeLines.push('### ' + category, '')
+    byTypeLines.push('## ' + category, '')
     for (const [file, collection] of entries) {
       const dependencies = collection.sections.map(section => [section.title, section.file, section.records.map(recordInput)])
       if (remember(file, dependencies)) {
-        const lines = [`# ${title(collection.project)} · ${category}`, '', `${home} · ${wiki(pathTo(collection.projectFile), collection.project)}`, '',
-          '按主题汇集原话。时间、状态和来源与原记录一起保留，可从侧边大纲定位主题。', '']
+        const lines = [`# ${title(collection.project)} · ${category}`, '', `${home} · ${wiki(pathTo(collection.projectFile), collection.project)}`, '']
         const collectionRecords = []
+        const grouped = new Map()
         for (const section of collection.sections) {
-          lines.push(`## ${section.title}`, '', `${wiki(pathTo(section.file), '相关事实、决定与完整笔记')}`, '')
-          for (const record of section.records.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id))) {
-            const status = record.status === 'candidate' ? '待确认' : record.status === 'archived' ? '已归档' : record.status === 'superseded' ? '已被取代'
-              : record.quoted ? '引用资料' : record.validFrom > now ? '尚未生效' : Number.isFinite(record.validTo) && record.validTo <= now ? '已过期' : '当前生效'
-            lines.push(`**${status}**`, '', String(record.content).replaceAll(START, '&lt;!-- dsh-memory:reading:start -->').replaceAll(END, '&lt;!-- dsh-memory:reading:end -->'), '',
-              `${wiki(pathTo(files.get(record.id) ?? `${record.id}.md`), '原记录')} · ${new Date(record.updatedAt ?? record.createdAt).toISOString().slice(0, 10)}`, '')
-            collectionRecords.push(record)
+          const types = new Map()
+          for (const record of section.records) {
+            const type = category === '决策' ? decisionGroup(record) : null
+            if (!types.has(type)) types.set(type, [])
+            types.get(type).push(record)
+          }
+          for (const [type, records] of types) {
+            if (!grouped.has(type)) grouped.set(type, [])
+            grouped.get(type).push({ ...section, records })
+          }
+        }
+        for (const type of [null, ...DECISION_GROUPS.map(([label]) => label), OTHER_DECISIONS]) {
+          const sections = grouped.get(type)
+          if (!sections?.length) continue
+          if (type) lines.push(`## ${type}`, '')
+          for (const section of sections) {
+            lines.push(`${type ? '###' : '##'} ${section.title}`, '', `${wiki(pathTo(section.file), '查看主题资料')}`, '')
+            for (const record of section.records.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id))) {
+              const status = record.status === 'candidate' ? '待确认' : record.status === 'archived' ? '已归档' : record.status === 'superseded' ? '已被取代'
+                : record.quoted ? '引用资料' : record.validFrom > now ? '尚未生效' : Number.isFinite(record.validTo) && record.validTo <= now ? '已过期' : null
+              lines.push(String(record.content).replaceAll(START, '&lt;!-- dsh-memory:reading:start -->').replaceAll(END, '&lt;!-- dsh-memory:reading:end -->'), '',
+                [wiki(pathTo(files.get(record.id) ?? `${record.id}.md`), '原记录'), status,
+                  new Date(record.updatedAt ?? record.createdAt).toISOString().slice(0, 10)].filter(Boolean).join(' · '), '')
+              collectionRecords.push(record)
+            }
           }
         }
         pages.set(file, lines.join('\n')); sources.set(file, collectionRecords)
       }
-      homeLines.push(`- ${wiki(pathTo(file), collection.project)} · ${collection.count} 项来源`)
+      byTypeLines.push(`- ${wiki(pathTo(file), collection.project)} · ${collection.count} 项来源`)
     }
-    homeLines.push('')
+    byTypeLines.push('')
   }
-  homeLines.push('## 按项目查找', '')
+  if (remember('阅读/按类型查看.md', byTypeLines)) pages.set('阅读/按类型查看.md', byTypeLines.join('\n'))
   for (const project of projects.values()) {
-    const links = project.groups.map(group => `- ${wiki(pathTo(group.file), group.topic)} · ${group.count} 项来源`)
+    const links = [...project.groups].sort((a, b) => b.count - a.count || a.topic.localeCompare(b.topic, 'zh'))
+      .map(group => `- ${wiki(pathTo(group.file), group.topic)} · ${group.count} 项来源`)
     const reading = [...collections.entries()].filter(([, collection]) => collection.scope === project.scope)
-      .map(([file, collection]) => `- ${wiki(pathTo(file), collection.category)}`)
-    const lines = [`# ${title(project.name)}`, '', home, '', '## 阅读笔记', '', ...reading, '', '## 主题索引', '', ...links, '']
+      .map(([file, collection]) => wiki(pathTo(file), collection.category))
+    const lines = [`# ${title(project.name)}`, '', [home, ...reading].join(' · '), '', '## 主题', '', ...links.slice(0, 12), '']
+    if (links.length > 12) lines.push(`> [!note]- 更多主题（${links.length - 12}）`, ...links.slice(12).map(link => `> ${link}`), '')
     if (remember(project.file, lines)) pages.set(project.file, lines.join('\n'))
-    homeLines.push(`- ${wiki(pathTo(project.file), project.name)} · ${links.length} 个主题`)
   }
+  const orderedProjects = [...projects.values()].sort((a, b) => b.latest - a.latest || a.name.localeCompare(b.name, 'zh'))
+  const projectLink = project => `- ${wiki(pathTo(project.file), project.name)} · ${project.groups.length} 个主题`
+  const named = orderedProjects.filter(project => !anonymousProject(project.scope))
+  const anonymous = orderedProjects.filter(project => anonymousProject(project.scope))
+  const allProjects = ['# 全部项目', '', home, '', ...named.map(projectLink)]
+  if (anonymous.length) allProjects.push('', '## 未命名工作区', '', ...anonymous.map(projectLink))
+  if (remember('阅读/全部项目.md', allProjects)) pages.set('阅读/全部项目.md', allProjects.join('\n') + '\n')
+  const global = projects.get('global')
+  const entries = [wiki(pathTo('阅读/全部项目.md'), '全部项目'), wiki(pathTo('阅读/按类型查看.md'), '按类型查看')]
+  if (global) entries.push(wiki(pathTo(global.file), '全局记忆'))
+  const homeLines = [entries.join(' · '), '']
+  const recent = named.filter(project => project.scope !== 'global').slice(0, 6)
+  if (recent.length) homeLines.push('## 近期项目', '', ...recent.map(projectLink), '')
   if (!projects.size) homeLines.push('暂时没有可整理的内容。', '')
   if (remember('阅读/首页.md', homeLines)) pages.set('阅读/首页.md', homeLines.join('\n'))
   return { pages, sources, aliasProofs, inputs }

@@ -129,6 +129,7 @@ export class CaptureApplyCoordinator {
     // local retry sees one effective record instead of two conflicting actives.
     const reconciled = reconcileReplacements(root, this.#store, now)
     for (const record of reconciled) this.#index.upsert(record)
+    if (items.length === 0) return { applied: 0, rejected: 0 }
     const all = this.#store.listAll({ includeDeleted: true })
     const scopeIdOf = (scope, projectKey) => scope === 'global' ? 'global' : `project:${projectKey}`
     const seenByScope = new Map()

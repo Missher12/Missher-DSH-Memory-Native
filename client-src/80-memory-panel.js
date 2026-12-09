@@ -497,7 +497,7 @@
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
               stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
-              h(ExtractionStatus, { stats, call, t, locale, onSaved: load, focusRef: healthRef('extraction') }),
+              h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
               h(RecallReport, { report: activeSessionPanel?.report ?? null, t, locale, call, onSaved: reloadAfterRecallChange }),
               h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
               stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null)) : null)

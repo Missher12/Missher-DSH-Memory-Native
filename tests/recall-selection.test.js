@@ -7,10 +7,12 @@ import test from 'node:test'
 
 import { CapturePipeline } from '../host/capture.js'
 import { resolveConfig } from '../host/config.js'
+import { estimateTokens } from '../host/recall.js'
 import { MemoryIndex } from '../host/search.js'
 import { MemoryStore } from '../host/store.js'
-import { buildRecallSelectionPrompt, contextualRecallQuote, parseRecallSelectionResult, recoverRecallSelectionRefs } from '../host/recall-selection.js'
-import { readRecallSelection, recallSelectionId, scrubRecallSelectionReceipts } from '../host/recall-journal.js'
+import { buildRecallSelectionPrompt, contextualRecallQuote, parseRecallSelectionResult, planRecallSelectionBatches,
+  recallSelectionSlotDigest, recoverRecallSelectionRefs } from '../host/recall-selection.js'
+import { readRecallSelection, recallSelectionId, scrubRecallSelectionReceipts, writeRecallSelection } from '../host/recall-journal.js'
 
 const CWD = '/tmp/recall-selection-project'
 
@@ -62,14 +64,14 @@ test('a provider can echo the exact excerpt from its assigned candidate slot', (
   ]), [])
 })
 
-function setup(t, stream) {
+function setup(t, stream, maxInputTokens = 1000, contextWindow = undefined) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-memory-recall-selection-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   let calls = 0
   const prompts = []
   const usage = []
   const llm = {
-    async resolveModelInfo() { return {} },
+    async resolveModelInfo() { return { context: contextWindow === undefined ? undefined : { contextWindow } } },
     async *stream(options) {
       calls += 1
       prompts.push(options.messages[0].content[0].text)
@@ -78,7 +80,7 @@ function setup(t, stream) {
   }
   const create = () => new CapturePipeline({
     store: new MemoryStore({ root }).open(), index: new MemoryIndex(),
-    config: resolveConfig({ capture: { enabled: false, maxCallsPerDay: 50 }, extraction: { maxInputTokens: 1000, maxOutputTokens: 800 } }),
+    config: resolveConfig({ capture: { enabled: false, maxCallsPerDay: 50 }, extraction: { maxInputTokens, maxOutputTokens: 800 } }),
     ctx: { get: key => key === 'llm' ? llm : undefined },
     onUsage: entry => usage.push(entry),
   })
@@ -98,26 +100,209 @@ function request(overrides = {}) {
   }
 }
 
-test('recall selection is one bounded current-host call and is persisted per user message', async t => {
-  const response = JSON.stringify({ selections: [{ slot: 0, id: 'mem-db', revision: 3, quote: 'PostgreSQL 16.3' }] })
+function manySlotRequest(count, extraCharacters = 0) {
+  const slots = Array.from({ length: count }, (_, index) => ({ query: '核对交接记录 #' + index + ' 的确认编号。' }))
+  const candidates = slots.map(({ query }, index) => {
+    const record = { ...request().candidates[0], id: 'mem-multislot-' + index,
+      content: '确认编号为 CONF-' + index + '。' + '作为待核查的原文资料。'.repeat(extraCharacters) }
+    return { record, matchesByQuery: new Map([[query, { record, score: 1 }]]) }
+  })
+  return request({ slots, candidates })
+}
+
+function replyForAllSentSlots(options) {
+  const prompt = options.messages[0].content[0].text
+  const data = JSON.parse(prompt.slice(prompt.indexOf('\n\n') + 2))
+  const selections = data.slots.map(({ slot, query }) => {
+    const original = Number(/#(\d+)/u.exec(query)[1])
+    const { id, revision } = data.candidates.find(row => row.id === 'mem-multislot-' + original)
+    return { slot, id, revision, quote: '确认编号为 CONF-' + original + '。' }
+  })
+  return { prompt, data, selections }
+}
+
+test('property: every request that fits verifies 17, 46 and 67 slots in one charged call', async t => {
+  const env = setup(t, async function* (options) {
+    assert.equal(Object.hasOwn(options,'maxTokens'), false)
+    yield { type: 'text-delta', text: JSON.stringify({ selections: replyForAllSentSlots(options).selections }) }
+    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 7000, outputTokens: 19000 } }
+  }, 28000)
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  for (const count of [17, 46, 67]) {
+    const input = { ...manySlotRequest(count), turnKey: 'wide-' + count }
+    const before = env.calls()
+    const result = await pipeline.selectRecall(input)
+    assert.equal(result.state, 'completed')
+    assert.equal(result.selectionRefs.length, count)
+    assert.equal(result.selectionRefs.at(-1).slot, count - 1)
+    assert.equal(result.usage.outputTokens, 19000)
+    assert.equal(env.calls(), before + 1)
+  }
+})
+
+test('property: a narrow input window processes each bound slot once and reopens all prompt receipts', async t => {
+  const offered = []
+  const limit = 1500
+  const env = setup(t, async function* (options) {
+    const { prompt, data, selections } = replyForAllSentSlots(options)
+    assert.ok(estimateTokens(prompt) <= limit)
+    offered.push(...data.slots.map(row => row.query))
+    yield { type: 'text-delta', text: JSON.stringify({ selections }) }
+    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 130, outputTokens: 31 } }
+  }, 16000, 2000)
+  const [first, competing] = [env.create(), env.create()]
+  t.after(() => { first.dispose(); competing.dispose() })
+  const input = { ...manySlotRequest(35, 22), turnKey: 'narrow-window' }
+  const replies = await Promise.all([first.selectRecall(input), competing.selectRecall(input)])
+  const completed = replies.find(result => !result.reused)
+  assert.equal(completed.state, 'completed')
+  assert.ok(completed.batches.length > 1)
+  assert.deepEqual(offered, input.slots.map(slot => slot.query))
+  assert.equal(completed.batches.flatMap(batch => batch.selectionRefs).length, 35)
+  assert.equal(completed.usage.outputTokens, 31 * completed.batches.length)
+  const total = env.calls()
+  const restarted = env.create()
+  t.after(() => restarted.dispose())
+  assert.deepEqual((await restarted.selectRecall(input)).batches, completed.batches)
+  assert.equal(env.calls(), total)
+  assert.equal(restarted.status().budget.used, total)
+})
+
+test('uncertain batches and cancellation keep prior receipts without sending a charged batch twice', async t => {
+  let enabled = true
+  let sequence = 0
+  const env = setup(t, async function* (options) {
+    sequence++
+    if (sequence === 2) throw new Error('fixture transport loss')
+    const { selections } = replyForAllSentSlots(options)
+    yield { type:'text-delta', text:JSON.stringify({selections}) }
+    yield { type:'finish', reason:{kind:'stop'}, usage:{inputTokens:120,outputTokens:40} }
+    if (sequence === 3) enabled = false
+  }, 1500)
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  const input = { ...manySlotRequest(35, 22), turnKey:'partial-batch-run', canContinue: () => enabled }
+  const first = await pipeline.selectRecall(input)
+  assert.equal(first.state, 'partial')
+  assert.deepEqual(first.batches.map(batch => batch.callState), ['completed', 'unknown', 'completed'])
+  assert.ok(first.batchCount > first.batches.length)
+  assert.equal(first.usage.outputTokens, 80)
+  assert.match(first.reason, /仅包含已确认用量/u)
+  assert.equal(env.calls(), 3)
+  const recovered = env.create()
+  t.after(() => recovered.dispose())
+  enabled = true
+  const receipt = await recovered.selectRecall(input)
+  assert.equal(receipt.reused, true)
+  assert.deepEqual(receipt.batches, first.batches)
+  assert.equal(env.calls(), 3)
+  assert.equal(recovered.status().budget.used, 3)
+})
+
+test('receipt storage splits a large selection without capping its total slots', () => {
+  const slots = Array.from({ length: 1800 }, (_, index) => ({ query: 'Question ' + index + '?' }))
+  const record = request().candidates[0]
+  const candidates = [{ record, matchesByQuery: new Map(slots.map(slot => [slot.query, { record, score: 1 }])) }]
+  const input = { ...request(), slots, candidates, maxInputTokens: 200000 }
+  const unsplit = buildRecallSelectionPrompt(input)
+  assert.ok(unsplit.promptTokens < input.maxInputTokens)
+  assert.equal(unsplit.slots.length, slots.length)
+  const planned = planRecallSelectionBatches(input)
+  assert.ok(planned.batches.length > 1)
+  assert.deepEqual(planned.batches.flatMap(batch => batch.built.slots), slots.map(slot => slot.query))
+  assert.deepEqual(planned.deferredSlots, [])
+})
+
+test('a legacy single-request receipt still owns its turn after the new planner sees more slots', async t => {
+  const env = setup(t, async function* () { assert.fail('Legacy turn must not send another request') })
+  const input = manySlotRequest(46)
+  const id = recallSelectionId(input.session.id, input.turnKey)
+  const legacy = { id, state: 'completed', callState: 'completed', route: input.modelSelection,
+    slotDigest: recallSelectionSlotDigest(input.slots.slice(0, 16), { legacy: true }), usage: { outputTokens: 124 },
+    budgetReservation: { day: '2026-01-01', calls: 1, state: 'settled' }, selectionRefs: [] }
+  writeRecallSelection(env.root, legacy)
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  assert.deepEqual(await pipeline.selectRecall(input), { ...legacy, reused: true })
+  assert.equal(env.calls(), 0)
+})
+
+test('supplemental selection uses its configured input capacity and keeps the last eligible prompt candidate', async t => {
+  const candidates = Array.from({ length: 17 }, (_, index) => ({
+    id: 'mem-fill-' + index, revision: 1, kind: 'fact', scope: 'project', projectKey: 'recall-project',
+    status: 'active', content: '对照候选' + index + '。' + '资料按交接规范归档核对。'.repeat(26),
+  }))
+  const last = candidates.at(-1)
+  const quote = '扩容量验收标识是 A11-RECALL。'
+  last.content += quote
+  const env = setup(t, async function* () {
+    yield { type: 'text-delta',
+      text: JSON.stringify({ selections: [{ slot: 0, id: last.id, revision: last.revision, quote }], missing: [] }) }
+    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 6500, outputTokens: 70 } }
+  }, 8000)
+  const input = request({ candidates, turnKey: 'input-budget-capacity' })
+  const result = await env.create().selectRecall(input)
+  assert.equal(result.state, 'completed')
+  assert.ok(result.promptTokens > 4096 && result.promptTokens <= 8000)
+  assert.ok(env.prompts[0].includes(quote))
+  assert.equal(result.selectionRefs[0].id, last.id)
+  assert.equal((await env.create().selectRecall(input)).reused, true)
+  assert.equal(env.calls(), 1)
+})
+
+test('property: incremental prompt packing matches full serialization at each candidate boundary', () => {
+  const shapes = ['交接“甲”\n例行问答', 'quoted "field", path \\tmp', '🚦㐂日本語 📚 𠮷', '说明\t第一行\n第二行', 'ASCII \\u123a']
+  const candidates = Array.from({ length: 14 }, (_, index) => ({
+    id: 'mem-cost-' + index, revision: 1, kind: 'fact', status: 'active', scope: 'project', projectKey: 'recall-project',
+    content: (index + ' ' + shapes[index % shapes.length] + '。').repeat(index + 1),
+  }))
+  const input = { query: '替换候选的审批要求有哪些 \u{20000}？', slots: [{ query: 'Who reviews it?' }, { query: '审批要求是什么？' }], candidates }
+  const all = buildRecallSelectionPrompt({ ...input, maxInputTokens: 200000 })
+  const separator = all.prompt.indexOf('\n\n')
+  const prefix = all.prompt.slice(0, separator + 2)
+  const data = JSON.parse(all.prompt.slice(separator + 2))
+  const render = rows => prefix + JSON.stringify({ ...data, candidates: rows })
+  const limits = new Set([1, 1000, ...data.candidates.flatMap((_, index) => {
+    const n = estimateTokens(render(data.candidates.slice(0, index + 1)))
+    return [n - 1, n, n + 1]
+  })])
+  for (const maxInputTokens of limits) {
+    const kept = []
+    for (const record of data.candidates) {
+      if (estimateTokens(render([...kept, record])) <= maxInputTokens) kept.push(record)
+    }
+    const built = buildRecallSelectionPrompt({ ...input, maxInputTokens })
+    assert.deepEqual(built.candidates, kept)
+    assert.equal(built.prompt, render(kept))
+    assert.equal(built.promptTokens, estimateTokens(built.prompt))
+  }
+})
+
+test('a long recall selection uses the current model without a plugin output ceiling and persists only its references', async t => {
+  const response = '```json\n{"selections":' + ' '.repeat(21_000) +
+    JSON.stringify([{ slot: 0, id: 'mem-db', revision: 3, quote: 'PostgreSQL 16.3' }]) + '}\n```'
   const env = setup(t, async function* (options) {
     assert.equal(options.provider, 'live-provider')
     assert.equal(options.model, 'live-model')
     assert.equal(options.reasoningEffort, 'low')
-    assert.ok(options.maxTokens <= 800)
-    yield { type: 'text-delta', text: response }
-    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 212, outputTokens: 28, totalTokens: 240 } }
+    assert.equal(Object.hasOwn(options, 'maxTokens'), false)
+    for (let offset = 0; offset < response.length; offset += 4111) {
+      yield { type: 'text-delta', text: response.slice(offset, offset + 4111) }
+    }
+    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 212, outputTokens: 9051, totalTokens: 9263 } }
   })
   const pipeline = env.create()
   const first = await pipeline.selectRecall(request())
   assert.equal(first.state, 'completed')
   assert.equal(first.callState, 'completed')
-  assert.equal(first.usage.totalTokens, 240)
+  assert.equal(first.usage.totalTokens, 9263)
   assert.equal(first.budgetReservation.state, 'settled')
-  assert.equal(first.budgetReservation.actualTokens, 240)
-  assert.equal(first.budgetReservation.outputTokens, 800)
+  assert.equal(first.budgetReservation.actualTokens, 9263)
+  assert.equal(first.budgetReservation.outputTokens, undefined)
+  assert.equal(first.budgetReservation.totalTokens, undefined)
   assert.equal(env.usage.length, 1)
-  assert.deepEqual(env.usage[0].usage, { inputTokens: 212, outputTokens: 28, totalTokens: 240 })
+  assert.deepEqual(env.usage[0].usage, { inputTokens: 212, outputTokens: 9051, totalTokens: 9263 })
   assert.equal(env.calls(), 1)
   assert.match(env.prompts[0], /PostgreSQL 16\.3/u)
   const selectionDir = join(env.root, 'recall', 'selection')
@@ -130,7 +315,7 @@ test('recall selection is one bounded current-host call and is persisted per use
 
   const repeated = await pipeline.selectRecall(request())
   assert.deepEqual(repeated.selectionRefs, first.selectionRefs)
-  assert.equal(repeated.usage.totalTokens, 240)
+  assert.equal(repeated.usage.totalTokens, 9263)
   assert.equal(env.calls(), 1)
   assert.equal(env.usage.length, 1)
   pipeline.dispose()
@@ -147,6 +332,59 @@ test('recall selection is one bounded current-host call and is persisted per use
   assert.equal(env.calls(), 1)
   assert.equal(env.usage.length, 1)
   restarted.dispose()
+})
+
+test('property: a truncated selection retains only closed, verbatim evidence and replays it without another request', async t => {
+  const quote = '启用 "深夜" 模式时保留 {检查点}。'
+  const slots = [{ query: '深夜模式保留哪项？' }, { query: '哪个数据库版本？' }]
+  const candidates = [{ ...request().candidates[0], id: 'mem-mode', content: quote }, request().candidates[0]]
+  const verified = JSON.stringify({ slot: 0, id: 'mem-mode', revision: 3, quote })
+  const wrong = JSON.stringify({ slot: 1, id: 'mem-db', revision: 3, quote: 'MySQL 9' })
+  const tail = JSON.stringify({ slot: 1, id: 'mem-db', revision: 3, quote: 'PostgreSQL 16.3' })
+  let response = ''
+  const env = setup(t, async function* () {
+    for (let offset = 0; offset < response.length; offset += 7) yield { type: 'text-delta', text: response.slice(offset, offset + 7) }
+    yield { type: 'finish', reason: { kind: 'max-tokens' }, usage: { inputTokens: 120, outputTokens: 7000 } }
+  })
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  for (const end of [1, Math.floor(tail.length / 2), tail.length - 1]) {
+    response = '{"selections":[' + verified + ',' + wrong + ',' + tail.slice(0, end)
+    const prompt = request({ turnKey: `cut-${end}`, slots, candidates })
+    const receipt = await pipeline.selectRecall(prompt)
+    assert.equal(receipt.state, 'partial')
+    assert.equal(receipt.callState, 'completed')
+    assert.equal(receipt.finishKind, 'max-tokens')
+    assert.equal(receipt.budgetReservation.actualTokens, 7120)
+    assert.deepEqual(recoverRecallSelectionRefs(receipt.selectionRefs, slots, candidates.map(record => ({ record }))),
+      [{ slot: 0, id: 'mem-mode', revision: 3, quote }])
+    const restored = env.create()
+    try { assert.deepEqual((await restored.selectRecall(prompt)).selectionRefs, receipt.selectionRefs) }
+    finally { restored.dispose() }
+  }
+  assert.equal(env.calls(), 3)
+})
+
+test('a finished selection distinguishes a valid empty result from a response without usable evidence', async t => {
+  let output
+  const env = setup(t, async function* () {
+    if (output) yield { type: 'text-delta', text: output }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  for (const [turnKey, text, expected] of [
+    ['empty-array', '{"selections":[],"missing":[0]}', 'completed'],
+    ['reasoning-only', '', 'failed'],
+    ['invalid', '模型没形成选择 JSON。', 'failed'],
+    ['fabricated', '{"selections":[{"slot":0,"id":"mem-db","revision":3,"quote":"MySQL 9"}]}', 'failed'],
+  ]) {
+    output = text
+    const receipt = await pipeline.selectRecall(request({ turnKey }))
+    assert.equal(receipt.state, expected, turnKey)
+    assert.equal(receipt.callState, 'completed', turnKey)
+    assert.deepEqual(receipt.selectionRefs, [])
+  }
 })
 
 test('recall route falls back to the session request header when the step has no selection', async t => {
@@ -226,13 +464,14 @@ test('unknown selection receipt is never sent again for the same turn', async t 
     config: resolveConfig({ capture: { enabled: false, maxCallsPerDay: 1 }, extraction: { maxInputTokens: 1000, maxOutputTokens: 800 } }),
     ctx: { get: key => key === 'llm' ? env.llm : undefined },
   })
-  const exhausted = await restarted.selectRecall(request({ turnKey: 'message-2' }))
-  assert.equal(exhausted.callState, 'not-sent')
-  assert.equal(env.calls(), 1)
+  assert.equal((await restarted.selectRecall(request())).reused, true)
+  const another = await restarted.selectRecall(request({ turnKey: 'message-2' }))
+  assert.equal(another.callState, 'unknown')
+  assert.equal(env.calls(), 2)
   restarted.dispose()
 })
 
-test('recall selection shares the daily extraction call limit and restores it after restart', async t => {
+test('recall selection keeps its usage after restart and continues past an old daily limit', async t => {
   const response = JSON.stringify({ selections: [{ slot: 0, id: 'mem-db', revision: 3, quote: 'PostgreSQL 16.3' }] })
   const env = setup(t, async function* () {
     yield { type: 'text-delta', text: response }
@@ -251,14 +490,16 @@ test('recall selection shares the daily extraction call limit and restores it af
   firstPipeline.dispose()
 
   const restarted = limited()
-  const exhausted = await restarted.selectRecall(request({ turnKey: 'message-2' }))
-  assert.equal(exhausted.callState, 'not-sent')
-  assert.match(exhausted.reason, /预算已用尽/u)
-  assert.equal(env.calls(), 1)
+  const followUp = request({ turnKey: 'message-2' })
+  const next = await restarted.selectRecall(followUp)
+  assert.equal(next.callState, 'completed')
+  assert.equal((await restarted.selectRecall(followUp)).reused, true)
+  assert.equal(env.calls(), 2)
+  assert.deepEqual(restarted.status().budget, { used: 2 })
   restarted.dispose()
 })
 
-test('an in-flight extraction reserves the shared call allowance before recall can send', async t => {
+test('an in-flight extraction and a recall in another turn each record one independent call', async t => {
   let extractionStarted
   const started = new Promise(resolve => { extractionStarted = resolve })
   let continueExtraction
@@ -289,13 +530,17 @@ test('an in-flight extraction reserves the shared call allowance before recall c
   pipeline.observe(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   const flushing = pipeline.flush()
   await started
-  assert.equal(env.calls(), 1)
-  const denied = await pipeline.selectRecall(request({ turnKey: 'while-extraction' }))
-  assert.equal(denied.callState, 'not-sent')
-  assert.equal(env.calls(), 1)
-  continueExtraction()
-  await flushing
-  pipeline.dispose()
+  try {
+    assert.equal(env.calls(), 1)
+    const lookup = await pipeline.selectRecall(request({ turnKey: 'while-extraction' }))
+    assert.equal(lookup.callState, 'completed')
+    assert.equal(env.calls(), 2)
+    assert.equal(pipeline.status().budget.used, 2)
+  } finally {
+    continueExtraction()
+    await flushing
+    pipeline.dispose()
+  }
 })
 
 test('selection prompt is bounded and only exact candidate quotes survive validation', () => {
@@ -353,8 +598,10 @@ test('cancellation during provider streaming becomes unknown and keeps its share
     config: resolveConfig({ capture: { enabled: false, maxCallsPerDay: 1 }, extraction: { maxInputTokens: 1000, maxOutputTokens: 800 } }),
     ctx: { get: key => key === 'llm' ? env.llm : undefined },
   })
-  const exhausted = await restarted.selectRecall(request({ turnKey: 'message-2' }))
-  assert.equal(exhausted.callState, 'not-sent')
+  const restored = await restarted.selectRecall(request())
+  assert.equal(restored.callState, 'unknown')
+  assert.equal(restored.reused, true)
+  assert.equal(restarted.status().budget.used, 1)
   assert.equal(env.calls(), 1)
   restarted.dispose()
 })

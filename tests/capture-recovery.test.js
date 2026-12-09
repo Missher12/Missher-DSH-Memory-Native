@@ -46,7 +46,7 @@ test('same native message replayed later must not trigger another model call', a
   assert.equal(f.calls(), 1)
 })
 
-for (const mode of ['explicit', 'manual', 'automatic', 'recovered-automatic']) test(`daily automatic allowance keeps ${mode} accounting across restart`, async t => {
+for (const mode of ['explicit', 'manual', 'automatic', 'recovered-automatic']) test(`automatic usage keeps ${mode} accounting across restart`, async t => {
   const f = fixture(t, { budget: 1 })
   const p = f.create()
   if (mode === 'manual') p.setConfig(f.config(0))
@@ -71,8 +71,9 @@ for (const mode of ['explicit', 'manual', 'automatic', 'recovered-automatic']) t
   f.feed(next, f.session(), 'budget-after', '该项目构建时使用 pnpm 管理依赖。')
   await next.flush()
   const tasks = readCaptureTasks(f.root)
-  assert.equal(f.calls(), mode === 'automatic' ? 1 : 2)
-  assert.equal(tasks.filter(t => t.status === 'pending').length, ['automatic', 'recovered-automatic'].includes(mode) ? 1 : 0)
+  assert.equal(f.calls(), mode === 'recovered-automatic' ? 3 : 2)
+  assert.equal(tasks.filter(t => t.status === 'pending').length, 0)
+  assert.equal(next.status().budget.used, ['automatic', 'recovered-automatic'].includes(mode) ? 2 : 1)
 })
 
 test('completed turn survives shutdown before its asynchronous task enqueue', async t => {
@@ -127,7 +128,7 @@ test('retry of a saved partial parent resumes only failed children without reset
   await p.flush()
   const children = readCaptureTasks(f.root).filter(task => task.parentTaskId === original.id)
   assert.equal(children.length, 2)
-  assert.ok(children.every(task => task.status === 'done'), 'manual children must bypass the automatic budget')
+  assert.ok(children.every(task => task.status === 'done'), 'manual children must run while automatic calls are paused')
   updateCaptureTask(f.root, children[0].id, { status: 'failed', resultText: undefined, reason: 'known failure' })
   updateCaptureTask(f.root, children[1].id, { status: 'running', callState: 'requested' })
   updateCaptureTask(f.root, original.id, { status: 'partial' })

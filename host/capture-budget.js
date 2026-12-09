@@ -1,15 +1,84 @@
+import { parseExtraction } from './extract.js'
+
 export const MIN_CONTINUATION_CHARS = 1200
 export const MAX_CONTINUATION_DEPTH = 4
 export const MAX_COMPLETION_ROUNDS = 2
-export const RECOVERY_OUTPUT_TOKENS = 4096
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+export const graphemeAt = (text, offset) => graphemes.segment(text).containing(offset)
 
 export function emptyCapacityResult(task) {
   return task.callState === 'completed' && !String(task.resultText ?? '').trim() &&
     (['max-tokens', 'length'].includes(task.resultFinishKind) || /输出预算耗尽且无可用文本/u.test(task.reason ?? ''))
 }
 
-export function sameRoute(a, b) {
-  return a?.provider === b?.provider && a?.model === b?.model && a?.reasoningEffort === b?.reasoningEffort
+const routeKey = route => JSON.stringify([route?.provider, route?.model, route?.reasoningEffort])
+
+function originalTurnKey(task, byId) {
+  const seen = new Set()
+  let root = task
+  while (true) {
+    seen.add(root.id)
+    const parent = byId.get(root.parentTaskId ?? root.recoveryOf ?? root.completionOf)
+    if (!parent || seen.has(parent.id) || parent.sessionId !== task.sessionId || parent.projectKey !== task.projectKey) break
+    root = parent
+  }
+  return typeof root.sessionId === 'string' && root.sessionId !== '' && typeof root.turnKey === 'string' && root.turnKey !== ''
+    ? JSON.stringify([root.sessionId, root.projectKey, root.turnKey]) : null
+}
+
+const newerReceipt = (left, right) => left.task.lastCallAt - right.task.lastCallAt || left.index - right.index
+
+function usableCapacityResult(task) {
+  if (task.callState !== 'completed' || task.resultParseFailed === true || !task.resultText) return false
+  try {
+    const parsed = parseExtraction(task.resultText, task.requestMaxItems)
+    return parsed.items.length > 0 || parsed.complete !== false
+  } catch {
+    return false
+  }
+}
+
+/** A confirmed empty reply can pause related ranges, not independent turns. */
+export function requestOutputCapacity(tasks) {
+  const empty = tasks.flatMap((task, index) => Number.isFinite(task.lastCallAt) && emptyCapacityResult(task) ? [{ task, index }] : [])
+  const byId = empty.length ? new Map(tasks.filter(task => typeof task.id === 'string').map(task => [task.id, task])) : new Map()
+  const fences = new Map()
+  const keyFor = (turn, route, providerDefault) => JSON.stringify([turn, route, providerDefault])
+  for (const entry of empty) {
+    const { task } = entry
+    const turn = originalTurnKey(task, byId)
+    if (turn === null) continue
+    const key = keyFor(turn, routeKey(task.route), task.requestMaxTokens === null)
+    const previous = fences.get(key)
+    if (!previous || newerReceipt(entry, previous) > 0) fences.set(key, entry)
+  }
+  const latestUsable = new Map()
+  const usableAfter = (route, fence) => {
+    if (!latestUsable.has(route)) {
+      const recent = tasks.flatMap((task, index) => Number.isFinite(task.lastCallAt) && task.callState === 'completed' &&
+        task.resultText && routeKey(task.route) === route ? [{ task, index }] : [])
+      recent.sort((left, right) => newerReceipt(right, left))
+      latestUsable.set(route, recent.find(entry => usableCapacityResult(entry.task)))
+    }
+    const usable = latestUsable.get(route)
+    return usable !== undefined && newerReceipt(usable, fence) > 0
+  }
+  return (task, route = task.route) => {
+    const maxTokens = task.outputTokenLimit ?? undefined
+    if ((maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1)) ||
+        (task.singleRequest === true && task.outputTokenLimit === undefined)) return { maxTokens: undefined, blocked: true }
+    const providerDefault = maxTokens === undefined
+    if (fences.size === 0) return { maxTokens, blocked: false }
+    const modelRoute = routeKey(route)
+    const fence = fences.get(keyFor(originalTurnKey(task, byId), modelRoute, providerDefault))
+    // A null request limit identifies the provider's default. Finite or absent
+    // values in older receipts describe the cap previously imposed by the plugin.
+    const manualRecovery = task.manual === true && typeof task.recoveryOf === 'string'
+    const blocked = fence !== undefined && (providerDefault ? !manualRecovery : maxTokens <= (fence.task.requestMaxTokens ?? 800)) &&
+      !usableAfter(modelRoute, fence)
+    return { maxTokens, blocked }
+  }
 }
 
 export function dayKey(ms) {
@@ -23,8 +92,7 @@ export function nextDayStart(ms) {
   return date.getTime()
 }
 
-// Older receipts used UTC dates. Interpret their original call timestamp;
-// never reset an already-spent allowance merely because the plugin upgraded.
+// Older receipts used UTC dates. Keep their calls on the correct local usage day.
 export function receiptDay(day, at, calendar) {
   return calendar !== 'local' && Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === day
     ? dayKey(at) : day
@@ -43,8 +111,7 @@ export function combineSignals(...signals) {
   return controller.signal
 }
 
-// Explicit/manual calls bypass the automatic allowance. Preserve automatic
-// calls separately so a later manual retry cannot erase their budget usage.
+// Preserve automatic calls separately so a later manual retry cannot erase their usage.
 export function automaticBudget(task) {
   if (typeof task.automaticCallDay === 'string' && Number.isInteger(task.automaticCalls)) {
     return { day: receiptDay(task.automaticCallDay, task.automaticCallAt ?? task.lastCallAt, task.budgetReservation?.calendar),
@@ -76,35 +143,41 @@ export function normalizeUsage(value) {
   }
 }
 
-/**
- * Split source messages into segment entries without truncating text.
- * Each entry records the source id plus a character range into that source.
- */
 /** Split a task's covered source ranges into two contiguous children. */
-export function splitRanges(entries) {
+export function splitRanges(entries, textOf = () => undefined) {
   const total = entries.reduce((sum, entry) => sum + (entry.to - entry.from), 0)
   if (total < MIN_CONTINUATION_CHARS * 2) return null
-  const target = Math.floor(total / 2)
+  let target = Math.floor(total / 2)
+  let start = 0
+  for (const entry of entries) {
+    const end = start + entry.to - entry.from
+    if (target <= end) {
+      if (target > start && target < end) {
+        const text = textOf(entry)
+        const offset = entry.from + target - start
+        const cluster = typeof text === 'string' ? graphemeAt(text, offset) : undefined
+        if (cluster && cluster.index < offset) {
+          const candidates = [cluster.index, cluster.index + cluster.segment.length]
+            .filter(index => index >= entry.from && index <= entry.to)
+            .map(index => start + index - entry.from)
+            .filter(index => index >= MIN_CONTINUATION_CHARS && total - index >= MIN_CONTINUATION_CHARS)
+            .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))
+          if (candidates.length === 0) return null
+          target = candidates[0]
+        }
+      }
+      break
+    }
+    start = end
+  }
   const left = []
   const right = []
   let seen = 0
-  let split = false
   for (const entry of entries) {
-    const length = entry.to - entry.from
-    if (split) {
-      right.push({ ...entry })
-      continue
-    }
-    if (seen + length <= target) {
-      left.push({ ...entry })
-      seen += length
-      continue
-    }
-    const cut = target - seen
-    if (cut > 0) left.push({ ...entry, to: entry.from + cut })
-    if (entry.from + cut < entry.to) right.push({ ...entry, from: entry.from + cut })
-    split = true
-    seen += length
+    const cut = Math.max(entry.from, Math.min(entry.to, entry.from + target - seen))
+    if (cut > entry.from) left.push({ ...entry, to: cut })
+    if (cut < entry.to) right.push({ ...entry, from: cut })
+    seen += entry.to - entry.from
   }
   if (left.length === 0 || right.length === 0) return null
   return [left, right]

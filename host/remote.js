@@ -152,7 +152,8 @@ export function createPanelBackend(options) {
       const stats = computeStats(backend, input, trustedProjectKey)
       if (!backend.getLastRecallAsync) return stats
       return Promise.resolve(backend.getLastRecallAsync(input, trustedProjectKey))
-        .then(lastRecall => ({ ...stats, lastRecall: lastRecall ?? null }))
+        .then(lastRecall => ({ ...stats, lastRecall: lastRecall ?? null,
+          contextUsage: stats.contextUsage ?? lastRecall?.contextUsage ?? null }))
     }
     if (sessionId === undefined || backend.getSessionProjectKey === null) return withProject(undefined)
     return Promise.resolve().then(() => backend.getSessionProjectKey(sessionId)).catch(() => null).then(withProject)

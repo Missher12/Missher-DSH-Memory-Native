@@ -13,7 +13,7 @@ function estimateVisibleMessage(message) {
   return tokens
 }
 
-async function windowFor(ctx, selection, context, signal) {
+export async function modelWindowFor(ctx, selection, context, signal) {
   if (sameRoute(context, selection) && positive(context.contextWindow)) return context.contextWindow
   const llm = ctx.get('llm')
   if (typeof llm?.resolveModelInfo !== 'function') return null
@@ -34,7 +34,7 @@ async function windowFor(ctx, selection, context, signal) {
 /** Limit memories using the current route and the host's model-visible surface. */
 export async function memoryBudgetFor(ctx, { agent, session, selection, messages, maxTokens, signal }) {
   if (typeof selection?.provider !== 'string' || typeof selection.model !== 'string') return maxTokens
-  const window = await windowFor(ctx, selection, session.requestContext?.(), signal)
+  const window = await modelWindowFor(ctx, selection, session.requestContext?.(), signal)
   if (window === null) return maxTokens
 
   const header = session.requestHeader?.()

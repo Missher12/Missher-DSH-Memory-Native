@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -87,6 +88,27 @@ test('fresh cache restores full records, profile, scoring and project isolation'
   assert.equal(search(reopened, 'secretB', 'project-b').hits[0].record.id, 'b')
   assert.match(reopened.profile(2, fixedNow).traits[0].statement, /保留原文/u)
   assert.deepEqual(reopened.store.find('a', scopeA), new MemoryStore({ root }).open().find('a', scopeA))
+})
+
+test('a short vectored cache write is completed and opens on the next boot', (t) => {
+  const root = createFixture(t)
+  const writeVectors = fs.writevSync
+  const mock = t.mock.method(fs, 'writevSync', (fd, parts) =>
+    writeVectors(fd, [parts[0], parts[1].subarray(0, 7)]))
+  syncBuiltinESMExports()
+  let runtime
+  try {
+    runtime = openMemoryRuntime({ root, clock: () => fixedNow })
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    runtime?.dispose()
+  }
+  assert.equal(mock.mock.callCount(), 1)
+  const reopened = openMemoryRuntime({ root, clock: () => fixedNow })
+  t.after(() => reopened.dispose())
+  assert.equal(reopened.metrics.cacheHit, true)
+  assert.equal(search(reopened, 'ALPHA old').hits[0].record.id, 'a')
 })
 
 test('cache scopes without aggregates can be updated before first stats and aggregates stay out of the cache', (t) => {

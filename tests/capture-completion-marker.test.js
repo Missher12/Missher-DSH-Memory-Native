@@ -8,6 +8,7 @@ import { CapturePipeline } from '../host/capture.js'
 import { readCaptureTasks, updateCaptureTask, writeCaptureTask } from '../host/capture-journal.js'
 import { parseExtraction } from '../host/extract.js'
 import { resolveConfig } from '../host/config.js'
+import { projectIdentity } from '../host/paths.js'
 import { MemoryIndex } from '../host/search.js'
 import { MemoryStore } from '../host/store.js'
 
@@ -53,6 +54,56 @@ test('exactly four items with complete=true are done, not split', async (t) => {
   assert.equal(store.listAll().filter((record) => record.status === 'active').length, 4)
 })
 
+test('automatic extraction saves every supported item in a long, complete reply', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-extraction-items-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const memories = Array.from({ length: 26 }, (_, index) => item(index))
+  const calls = []
+  const llm = { async resolveModelInfo() { return {} }, async *stream(request) {
+    calls.push({ prompt: request.messages[0].content[0].text, hasCap: Object.hasOwn(request, 'maxTokens') })
+    yield { type: 'text-delta', text: JSON.stringify({ memories, complete: true }) }
+    yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 2200, outputTokens: 9541, totalTokens: 11741 } }
+  } }
+  const { store, pipeline } = pipelineFor(root, llm)
+  pipeline.setConfig(resolveConfig({ capture: { minTurnChars: 0 }, extraction: { maxOutputTokens: 800 } }))
+  t.after(() => pipeline.dispose())
+  await feed(pipeline, memories.map(memory => memory.content).join('。') + '。')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].hasCap, false)
+  assert.doesNotMatch(calls[0].prompt, /最多输出 \d+ 条/u)
+  const [task] = readCaptureTasks(root)
+  assert.equal(task.status, 'done')
+  assert.equal(task.resultUsage.outputTokens, 9541)
+  assert.equal(task.result.applied, memories.length)
+  assert.deepEqual(new Set(store.listAll().map(row => row.content)), new Set(memories.map(row => row.content)))
+})
+
+test('completing a truncated extraction includes verified facts beyond the old item limit', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-dense-completion-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const memories = Array.from({ length: 26 }, (_, index) => item(index))
+  const initial = memories.slice(0, -1)
+  const prompts = []
+  const llm = { async resolveModelInfo() { return {} }, async *stream({ messages }) {
+    prompts.push(messages[0].content[0].text)
+    if (prompts.length === 1) {
+      yield { type: 'text-delta', text: '{"memories":[' + initial.map(row => JSON.stringify(row)).join(',') + ',{"op":' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    } else {
+      yield { type: 'text-delta', text: JSON.stringify({ memories: memories.slice(-1), complete: true }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  } }
+  const { store, pipeline } = pipelineFor(root, llm)
+  t.after(() => pipeline.dispose())
+  await feed(pipeline, memories.map(row => row.content).join('。'))
+  assert.equal(prompts.length, 2)
+  const applied = prompts[1].split('## 本段已应用，勿重复\n')[1].split('\n\n## 本次对话')[0]
+  for (const { content } of initial) assert.ok(applied.includes(content), content)
+  assert.ok(readCaptureTasks(root).every(row => row.status === 'done'))
+  assert.deepEqual(new Set(store.listAll().map(row => row.content)), new Set(memories.map(row => row.content)))
+})
+
 test('complete=false on a dense segment uses a bounded applied-only completion prompt', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-complete-false-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -82,6 +133,74 @@ test('complete=false on a dense segment uses a bounded applied-only completion p
   assert.equal(child.status, 'done')
   assert.equal(parent.status, 'done')
   assert.equal(store.listAll().filter((record) => record.status === 'active').length, 5)
+})
+
+test('completion marks only committed records as already saved', async t => {
+  for (const forgottenIndex of [0, 1, 2]) {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-confirmed-completion-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const suggestions = [0, 1, 2].map(index => item(index))
+    const prompts = []
+    const llm = { async resolveModelInfo() { return {} }, async *stream({ messages }) {
+      prompts.push(messages[0].content[0].text)
+      const complete = prompts.length > 1
+      yield { type: 'text-delta', text: JSON.stringify({ memories: complete ? [] : suggestions, complete }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } }
+    const { store, pipeline } = pipelineFor(root, llm)
+    t.after(() => pipeline.dispose())
+    const projectKey = projectIdentity(CWD).key
+    const forgotten = store.write({ ...suggestions[forgottenIndex], projectKey }).record
+    assert.ok(store.remove(forgotten.id, [{ scope: 'project', projectKey }]))
+    await feed(pipeline, suggestions.map(suggestion => suggestion.content).join('。'))
+    assert.equal(prompts.length, 2)
+    const applied = prompts[1].split('## 本段已应用，勿重复\n')[1].split('\n\n## 本次对话')[0]
+    const expected = suggestions.filter((_, index) => index !== forgottenIndex).map(suggestion => suggestion.content)
+    for (const accepted of expected) assert.ok(applied.includes(accepted))
+    assert.ok(!applied.includes(forgotten.content))
+    const [parent, child] = readCaptureTasks(root)
+    assert.equal(parent.result.applied, expected.length)
+    assert.equal(child.status, 'done')
+    assert.deepEqual([...child.appliedContents].sort(), expected.sort())
+    assert.equal(store.find(forgotten.id, [{ scope: 'project', projectKey }]).status, 'deleted')
+  }
+})
+
+test('queued legacy completion discards an unverified applied list while retaining committed facts', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-legacy-applied-list-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const prompts = []
+  const llm = { async resolveModelInfo() { return {} }, async *stream({ messages }) {
+    prompts.push(messages[0].content[0].text)
+    yield { type: 'text-delta', text: '{"memories":[],"complete":true}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } }
+  const { store, pipeline } = pipelineFor(root, llm)
+  t.after(() => pipeline.dispose())
+  pipeline.setConfig(resolveConfig({ capture: { minTurnChars: 0, maxCallsPerDay: 0 } }))
+  await feed(pipeline, '已经存入的发布日为星期一，联调环境切换日仍待确认。')
+  const [parent] = readCaptureTasks(root)
+  const known = '已经存入的发布日为星期一'
+  const rejected = '未采纳的联调环境切换日为星期二'
+  const forgotten = '用户已撤回的值班日期'
+  assert.ok(store.write({ kind: 'fact', scope: 'project', projectKey: parent.projectKey,
+    content: known, captureTaskId: parent.id }).ok)
+  const old = store.write({ kind: 'fact', scope: 'project', projectKey: parent.projectKey,
+    content: forgotten, captureTaskId: parent.id }).record
+  const otherWriter = new MemoryStore({ root, clock: () => T + 1 }).open()
+  assert.ok(otherWriter.remove(old.id, [{ scope: 'project', projectKey: parent.projectKey }]))
+  const childId = 'cap_' + 'e'.repeat(24)
+  updateCaptureTask(root, parent.id, { status: 'partial', callState: 'completed', attempts: 1,
+    result: { items: 2, applied: 1, rejected: 1, complete: false }, continuationTaskIds: [childId] })
+  writeCaptureTask(root, { ...parent, id: childId, parentTaskId: parent.id, completionOf: parent.id,
+    completion: true, completionDepth: 1, appliedContents: [known, rejected, forgotten] })
+  assert.equal(pipeline.retry(childId).ok, true)
+  await pipeline.flush()
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0], /本段已应用，勿重复\n1\. 已经存入的发布日为星期一/u)
+  assert.ok(!prompts[0].includes(rejected))
+  assert.ok(!prompts[0].includes(forgotten))
+  assert.equal(readCaptureTasks(root).find(task => task.id === childId).status, 'done')
 })
 
 test('provider truncation cannot be made complete by a marker', async (t) => {
@@ -203,6 +322,29 @@ test('an unapplied paid result can replay locally without spending a completion 
   assert.equal(calls,0)
   assert.equal(store.list('project',original.projectKey).length,1)
   assert.equal(pipeline.status().tasks[0].recovery.eligible,false)
+})
+
+test('reopening replays every item under the limit saved on the original request', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-paid-replay-limit-'))
+  t.after(() => rmSync(root, { recursive:true, force:true }))
+  let calls = 0
+  const adapter = { async resolveModelInfo(){return {}}, async *stream(){calls++} }
+  const original = pipelineFor(root, adapter).pipeline
+  original.setConfig(resolveConfig({ capture:{minTurnChars:0,maxCallsPerDay:0} }))
+  const values = Array.from({ length: 7 }, (_, index) => item(index))
+  await feed(original, values.map(value => value.content).join('。') + '。')
+  const [task] = readCaptureTasks(root)
+  updateCaptureTask(root, task.id, { status:'pending', callState:'completed', attempts:1,
+    requestMaxItems:20, singleRequest:true, completion:true, resultText:JSON.stringify({memories:values,complete:true}) })
+  original.dispose()
+  const { pipeline, store } = pipelineFor(root, adapter)
+  t.after(() => pipeline.dispose())
+  await pipeline.flush()
+  const [applied] = readCaptureTasks(root)
+  assert.equal(calls, 0)
+  assert.equal(applied.status, 'done')
+  assert.equal(applied.result.applied, values.length)
+  assert.equal(store.list('project', task.projectKey).length, values.length)
 })
 
 test('split children receive already extracted facts rather than asking for the same four again', async (t) => {

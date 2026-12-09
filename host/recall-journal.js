@@ -1,4 +1,4 @@
-/** Durable receipts for one bounded semantic-selection request per user turn. */
+/** Durable receipts for the semantic-selection requests of a user turn. */
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -15,6 +15,8 @@ const SAFE_REASONS = new Set([
   '上次选择请求已发送但没有可用回执；不会自动重试',
   '请求发送前，本轮已取消',
   '模型已结束但选择输出不可用；不会自动重试',
+  '模型达到本次输出上限，未返回可核验的证据；不会自动重试',
+  '已保留可核验的证据，其余部分未完成；不会自动重试',
   '模型选择回执未知；不会自动重试',
 ])
 export const MAX_RECALL_SELECTION_BYTES = 256 * 1024
@@ -29,6 +31,11 @@ function pathOf(root, id) {
 export function recallSelectionId(sessionId, turnKey) {
   if (typeof sessionId !== 'string' || sessionId === '' || typeof turnKey !== 'string' || turnKey === '') return null
   return 'recall_' + createHash('sha256').update(sessionId + '\0' + turnKey).digest('hex').slice(0, 32)
+}
+
+export function recallSelectionBatchId(turnId, index) {
+  if (index === 0) return turnId
+  return 'recall_' + createHash('sha256').update(turnId + '\0batch\0' + index).digest('hex').slice(0, 32)
 }
 
 const unreadable = id => ({ id, callState: 'unknown', state: 'unknown', unreadable: true, reason: 'recall receipt is unreadable' })
@@ -101,7 +108,9 @@ export function writeRecallSelection(root, task, { createOnly = false } = {}) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     if (createOnly && (readRecallSelection(root, task.id) ||
         readdirSync(dirname(file)).some(name => TEMP_PATTERN.exec(name)?.[1] === task.id))) return false
-    atomicWritePrivate(file, encode(removeReceiptText(task)))
+    const bytes = encode(removeReceiptText(task))
+    if (bytes.length > MAX_RECALL_SELECTION_BYTES) throw new Error('recall receipt exceeds the storage limit')
+    atomicWritePrivate(file, bytes)
     return true
   })
 }

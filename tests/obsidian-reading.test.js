@@ -34,6 +34,30 @@ function setup(t) {
 const topicPages = dir => readdirSync(join(dir, '阅读/主题')).map(file => ({ file: join(dir, '阅读/主题', file), text: readFileSync(join(dir, '阅读/主题', file), 'utf8') }))
 const pageKeyFromFile = (base, file, pathApi = { relative, sep }) => pathApi.relative(base, file).split(pathApi.sep).join('/')
 
+test('the reading home stays short, and decisions are grouped within their project', t => {
+  const c = setup(t)
+  const scope = 'project-alpha'
+  const release = c.write({ projectKey: scope, kind: 'decision', topic: '发布节奏', content: '试用通过之后再发正式版。' })
+  c.write({ projectKey: scope, kind: 'decision', topic: 'Docker 部署', content: '先在本地验证服务迁移。' })
+  c.write({ projectKey: scope, kind: 'decision', topic: '设置页交互', content: '把常用操作放到第一屏。' })
+  c.write({ projectKey: scope, kind: 'decision', topic: '数据脱敏', content: '用样例替换涉及个人的内容。' })
+  for (let n = 0; n < 20; n++) c.write({ projectKey: `proj-${n}`, content: `独立项目 ${n} 的资料。`, topic: `项目背景 ${n}` })
+  const anonymous = '2fe04be1-8166-4d0a-85f6-bd8429e426af-ab914cfe17d2'
+  c.write({ projectKey: anonymous, content: '未命名工作区资料。' })
+  const { pages } = buildReadingPages({ records: c.store.listAll(), notes: [], files: new Map(), folder: 'DSH Memory' })
+  const home = pages.get('阅读/首页.md')
+  assert.ok((home.match(/\[\[/g) ?? []).length <= 10)
+  assert.doesNotMatch(home, /2fe04be1/u)
+  assert.match(home, /全部项目/u)
+  const all = pages.get('阅读/全部项目.md')
+  assert.match(all, /未命名工作区/u)
+  assert.match(all, /\|proj-19\]\]/u)
+  const [decision] = [...pages.values()].filter(body => body.startsWith('# project-alpha · 决策'))
+  for (const type of ['版本与发布', '部署与运维', '数据与安全', '产品与体验']) assert.match(decision, new RegExp(`## ${type}`, 'u'))
+  assert.ok(decision.includes(release.content))
+  assert.match(decision, /\|原记录\]\]/u)
+})
+
 test('Windows local topic paths map to stable POSIX reading keys', () => {
   const base = win32.resolve('C:\\vault\\DSH Memory')
   const file = win32.join(base, '阅读', '主题', 'CloudSync-deadbeef.md')
@@ -52,7 +76,7 @@ test('reading groups complete source text and decisions by topic, keeps project 
   assert.doesNotMatch(alpha.text, /另一个项目保留/u); assert.match(alpha.text, /## 完整笔记/u)
   const decisionFile = readdirSync(join(c.dir, '阅读/决策'))[0]
   assert.match(readFileSync(join(c.dir, '阅读/决策', decisionFile), 'utf8'), /因为凌晨导入任务到 06:00/u)
-  assert.match(readFileSync(join(c.dir, '阅读/首页.md'), 'utf8'), /## 按用途阅读/u)
+  assert.match(readFileSync(join(c.dir, '阅读/首页.md'), 'utf8'), /\|按类型查看\]\]/u)
   for (const file of ['阅读/首页.md', ...pages.map(p => pageKeyFromFile(c.dir, p.file))]) {
     for (const [, target] of readFileSync(join(c.dir, file), 'utf8').matchAll(/\[\[([^|\]]+)\|/gu)) assert.ok(statSync(join(c.config.vaultPath, target + '.md')).isFile(), target)
   }

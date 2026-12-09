@@ -2,6 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { buildExtractionPrompt, parseExtraction } from '../host/extract.js'
+
+test('recovering complete items from incomplete JSON cannot mark the entire range complete', () => {
+  const result = parseExtraction('{"memories":[{"content":"完整的第一条项目约定"}, {"content":"未写完')
+  assert.equal(result.items.length, 1)
+  assert.equal(result.complete, false)
+})
 import { estimateTokens } from '../host/recall.js'
 
 test('prompt contains rules, existing memories and the transcript', () => {

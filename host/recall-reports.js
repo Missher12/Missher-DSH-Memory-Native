@@ -109,6 +109,13 @@ function legacyNoteReader(root) {
   }
 }
 
+const validContextUsage = usage => isObject(usage) &&
+  [usage.at, usage.tokens, usage.items, usage.budget].every(value => Number.isSafeInteger(value) && value >= 0) &&
+  usage.tokens <= usage.budget
+
+const reportIdentity = report => report ? createHash('sha256')
+  .update(JSON.stringify([report.turnKey, report.at, report.outcome])).digest('hex') : null
+
 function finalizedReport(report) {
   const evidence = (item, injected = false) => isObject(item) && typeof item.id === 'string' &&
     Number.isSafeInteger(item.revision) && item.revision > 0 &&
@@ -122,8 +129,8 @@ function finalizedReport(report) {
     typeof item.answerCoverage === 'string' && (item.answerExcerpt === null || typeof item.answerExcerpt === 'string')
   return isObject(report) && isValidProjectKey(report.projectKey) &&
     (report.outcome === 'completed' || report.outcome === 'aborted') &&
-    Array.isArray(report.questions) && report.questions.length <= 64 &&
-    report.questions.every(question) &&
+    Array.isArray(report.questions) && report.questions.every(question) &&
+    (report.contextUsage === undefined || validContextUsage(report.contextUsage)) &&
     (report.localDeepRecall == null || isObject(report.localDeepRecall) && Array.isArray(report.localDeepRecall.queries) &&
       Number.isFinite(report.localDeepRecall.tokens) && Number.isFinite(report.localDeepRecall.limit))
 }
@@ -187,6 +194,7 @@ function readSessionIndex(file) {
 
 export function createRecallReportStore(root, profileIdentity) {
   const directory = join(root, 'recall-reports')
+  const contextUsageDirectory = join(directory, 'context-usage')
   const lockFile = join(directory, '.reports.lock')
   const tombstoneFile = join(directory, INVALIDATED_FILE)
   const sessionIndexFile = join(directory, SESSION_INDEX_FILE)
@@ -351,6 +359,10 @@ export function createRecallReportStore(root, profileIdentity) {
       }
       if (!sessionIndexDirty()) atomicWritePrivate(sessionIndexDirtyFile, `${JSON.stringify({ version: VERSION })}\n`)
       atomicWritePrivate(join(directory, `${key}.json`), serialized)
+      if (!pending && contextUsageDirectoryReady()) {
+        try { unlinkSync(contextUsagePath(key)) }
+        catch (error) { if (error?.code !== 'ENOENT') throw error }
+      }
       let sessions = readSessionIndexIfPresent()
       if (sessions === null) sessions = rebuildSessionIndexLocked()
       else {
@@ -364,6 +376,32 @@ export function createRecallReportStore(root, profileIdentity) {
       sessionStamps.delete(key)
       return true
     })
+  }
+
+  const contextUsagePath = key => join(contextUsageDirectory, `${key}.json`)
+
+  function contextUsageDirectoryReady() {
+    try { return lstatSync(contextUsageDirectory).isDirectory() }
+    catch (error) {
+      if (error?.code === 'ENOENT') return false
+      throw error
+    }
+  }
+
+  function readContextUsage(key, projectKey) {
+    try {
+      if (!contextUsageDirectoryReady()) return null
+      const file = contextUsagePath(key)
+      const stat = lstatSync(file)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return null
+      const row = JSON.parse(readFileSync(file, 'utf8'))
+      if (row?.version !== VERSION || row.sessionKey !== key || row.profileIdentity !== profileIdentity ||
+          row.projectKey !== projectKey || !validContextUsage(row.usage)) return null
+      const detail = readSession(key)
+      // A newly finalized detail already carries the exact usage for that turn.
+      if (detail?.projectKey === projectKey && reportIdentity(detail.report) !== row.afterReport) return null
+      return row.usage
+    } catch { return null }
   }
 
   return {
@@ -389,6 +427,26 @@ export function createRecallReportStore(root, profileIdentity) {
       let value
       try { value = readSession(key) } catch { return null }
       return value?.projectKey === projectKey ? value.report : null
+    },
+
+    getContextUsage(sessionId, projectKey) {
+      const key = recallReportSessionKey(sessionId)
+      return key !== null && isValidProjectKey(projectKey) ? readContextUsage(key, projectKey) : null
+    },
+
+    writeContextUsage(sessionId, projectKey, usage) {
+      const key = recallReportSessionKey(sessionId)
+      if (key === null || !isValidProjectKey(projectKey) || !validContextUsage(usage)) return false
+      ensureDirectory()
+      return withFileLock(lockFile, () => {
+        mkdirSync(contextUsageDirectory, { recursive: true, mode: 0o700 })
+        if (!contextUsageDirectoryReady()) return false
+        const detail = readSession(key)
+        const afterReport = detail?.projectKey === projectKey ? reportIdentity(detail.report) : null
+        const envelope = { version: VERSION, sessionKey: key, profileIdentity, projectKey, usage, afterReport }
+        atomicWritePrivate(contextUsagePath(key), `${JSON.stringify(envelope)}\n`)
+        return true
+      })
     },
 
     has(sessionId) {

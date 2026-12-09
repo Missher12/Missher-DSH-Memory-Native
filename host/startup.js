@@ -1,10 +1,10 @@
 /** Disposable startup cache for the JSONL authority and its search/profile views. */
 import { randomUUID } from 'node:crypto'
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writevSync } from 'node:fs'
 import { join } from 'node:path'
 import { deserialize, serialize } from 'node:v8'
 import { crc32 } from 'node:zlib'
-import { packCache, unpackCache } from './cache-binary.js'
+import { packCacheParts, unpackCache } from './cache-binary.js'
 import { capturePrefixes, planCacheAppends, replayCacheAppends } from './cache-replay.js'
 import { CACHE_FILE, hotRecord, packRecords, unpackRecords } from './cache-records.js'
 import { advanceProfileView, prepareProfileView, profileViewResult } from './profile.js'
@@ -12,7 +12,7 @@ import { MemoryIndex } from './search.js'
 import { fileStamp, MemoryStore, PURGED_IDS_FILE } from './store.js'
 import { isValidProjectKey } from './paths.js'
 import { readAuthorityIntent } from './authority-intent.js'
-import { acquireFileLock } from './persistence.js'
+import { acquireFileLock, writeAll } from './persistence.js'
 
 const CACHE_VERSION = 2
 const CACHE_FORMAT = 13
@@ -38,13 +38,28 @@ function graphView(records) {
   return { total: records.length, records: records.slice().sort((a, b) => (hotRecord(b).updatedAt ?? 0) - (hotRecord(a).updatedAt ?? 0)).slice(0, 1000) }
 }
 
+function writeCache(file, parts) {
+  const fd = openSync(file, 'wx', 0o600)
+  try {
+    let written = writevSync(fd, parts)
+    if (!Number.isSafeInteger(written) || written <= 0) throw new Error('cache write made no progress')
+    // A filesystem can accept only the first part of a vectored write.
+    for (const part of parts) {
+      if (written < part.length) writeAll(fd, part.subarray(written))
+      written = Math.max(0, written - part.length)
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** Open fully searchable data; cache failures always fall back to the authority. */
 export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevoke = null }) {
   const started = performance.now()
   const store = new MemoryStore({ root, clock, onRecallRevoke }).open()
-  const index = new MemoryIndex()
+  const index = new MemoryIndex({ accelerateRebuild: true })
   const cacheFile = join(root, CACHE_FILE)
-  const metrics = { cacheHit: false, loadMs: 0, indexMs: 0, profileMs: 0, cacheWriteMs: 0,
+  const metrics = { cacheHit: false, loadMs: 0, indexMs: 0, indexBackend: null, profileMs: 0, cacheWriteMs: 0,
     replayedRevisions: 0, replayedBytes: 0 }
   let stamp = authorityStamp(store), profile, graph, profileDirty = false, graphDirty = false, timer = null, profileTimer = null
   let checkpoint = null
@@ -103,6 +118,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
       const startIndex = performance.now()
       index.rebuild(records)
       metrics.indexMs = performance.now() - startIndex
+      metrics.indexBackend = index.rebuildBackend
       const startProfile = performance.now()
       profile = prepareProfileView(records, clock())
       graph = graphView(records)
@@ -122,21 +138,22 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
     try {
       if (profileDirty || graphDirty || new Map(stamp).get('intent') !== null || !same(stamp, authorityStamp(store))) return false
       const scopes = store.snapshot(), prefixes = capturePrefixes(root, stamp, scopes)
-      const packed = packRecords(scopes, index.snapshot(), graph)
+      const packed = packRecords(scopes, index.cacheSnapshot(), graph)
       const packedProfile = profile.bytes ? profile : { bytes: serialize(profile), nextFutureAt: profile.nextFutureAt }
-      const body = packCache({ ...packed, profile: packedProfile })
+      const parts = packCacheParts({ ...packed, profile: packedProfile })
+      const checksum = parts.reduce((value, part) => crc32(part, value), 0)
       const header = Buffer.from(JSON.stringify({ version: CACHE_VERSION, format: CACHE_FORMAT, v8: process.versions.v8, stamp,
-        prefixes, checksum: crc32(body) }))
+        prefixes, checksum }))
       if (header.length > MAX_HEADER_BYTES) return false
       const size = Buffer.allocUnsafe(4)
       size.writeUInt32BE(header.length)
-      const bytes = Buffer.concat([size, header, Buffer.alloc((8 - (4 + header.length) % 8) % 8), body])
+      const padding = Buffer.alloc((8 - (4 + header.length) % 8) % 8)
       // A disposable cache shouldn't wait on a busy authority writer.
       const release = acquireFileLock(join(root, '.write.lock'), 0)
       try {
         if (!same(stamp, authorityStamp(store))) return false
         temp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`
-        writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' })
+        writeCache(temp, [size, header, padding, ...parts])
         if (!same(stamp, authorityStamp(store))) return false
         renameSync(temp, cacheFile)
         temp = null

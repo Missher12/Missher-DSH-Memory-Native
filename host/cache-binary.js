@@ -16,7 +16,8 @@ function narrowUnsigned(values) {
   return values instanceof Uint16Array ? values : new Uint16Array(values)
 }
 
-export function packCache(data) {
+/** The serialized segments in file order. Array data remain borrowed views. */
+export function packCacheParts(data) {
   const blocks = []
   let offset = 0
   const part = value => {
@@ -53,8 +54,10 @@ export function packCache(data) {
   const encoded = serialize(meta)
   const head = Buffer.alloc(Math.ceil((4 + encoded.length) / 8) * 8)
   head.writeUInt32LE(encoded.length);encoded.copy(head,4)
-  return Buffer.concat([head,...blocks],head.length + offset)
+  return [head, ...blocks]
 }
+
+export const packCache = data => Buffer.concat(packCacheParts(data))
 
 export function unpackCache(body) {
   const size=body.readUInt32LE(0), start=Math.ceil((size+4)/8)*8

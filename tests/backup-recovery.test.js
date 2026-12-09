@@ -19,7 +19,7 @@ import { promoteMemoryToKnowledge } from '../host/knowledge.js'
 import { noteDigest, PURGED_NOTE_DIGESTS, readPurgedNoteDigests, serializeMemory } from '../host/obsidian-note.js'
 import { ObsidianSync } from '../host/obsidian-sync.js'
 import { grantSourceRecall, hasSourceRecallGrant } from '../host/source-passages.js'
-import { readRecallSelection, readRecallSelections, recallSelectionId } from '../host/recall-journal.js'
+import { readRecallSelection, readRecallSelections, recallSelectionBatchId, recallSelectionId, writeRecallSelection } from '../host/recall-journal.js'
 import { appendUsage, USAGE_FILE } from '../host/usage-log.js'
 
 const recoveryCli = fileURLToPath(new URL('../host/recovery-cli.js', import.meta.url))
@@ -101,6 +101,12 @@ test('both snapshot formats and old restores keep the selection ledger without c
   fs.mkdirSync(join(root, 'recall', 'selection'), { recursive: true })
   fs.writeFileSync(join(root, relative), raw)
   fs.writeFileSync(join(root, corruptRelative), statement)
+  const groupId = recallSelectionId('batch-session', 'batch-turn')
+  const first = { ...ledger, id: groupId, batchCount: 2, slotStart: 0, slotCount: 1 }
+  const second = { ...ledger, id: recallSelectionBatchId(groupId, 1), slotStart: 1, slotCount: 1,
+    state: 'unknown', callState: 'unknown', usage: null, budgetReservation: { day: '2023-11-14', calls: 1, state: 'reserved' } }
+  writeRecallSelection(root, first)
+  writeRecallSelection(root, second)
 
   const check = directory => {
     const clean = fs.readFileSync(join(directory, relative), 'utf8')
@@ -110,6 +116,8 @@ test('both snapshot formats and old restores keep the selection ledger without c
     assert.equal(readRecallSelection(directory, corruptId).callState, 'unknown')
     assert.deepEqual(readRecallSelections(directory, '2023-11-15').find(row => row.id === corruptId).budgetReservation,
       { day: '2023-11-15', calls: 1, state: 'reserved' })
+    assert.deepEqual(readRecallSelection(directory, first.id), first)
+    assert.deepEqual(readRecallSelection(directory, second.id), second)
   }
   let compatibilityBackup
   for (const format of ['fast', 'compatible']) {
@@ -120,6 +128,16 @@ test('both snapshot formats and old restores keep the selection ledger without c
     const target = join(parent, 'clean-' + format)
     await restoreBackup(backup, target)
     check(target)
+    let paidCalls = 0
+    const pipeline = new CapturePipeline({ store: new MemoryStore({ root: target }).open(), index: new MemoryIndex(),
+      config: resolveConfig({}), ctx: { get: () => ({ async *stream() { paidCalls++ } }) } })
+    try {
+      const reused = await pipeline.selectRecall({ session: { id: 'batch-session' }, turnKey: 'batch-turn', query: request,
+        slots: [{ query: 'first' }, { query: 'second' }] })
+      assert.deepEqual(reused.batches, [first, second])
+      assert.equal(reused.reused, true)
+      assert.equal(paidCalls, 0)
+    } finally { pipeline.dispose() }
     if (format === 'compatible') compatibilityBackup = backup
   }
   // Restore a V1 archive containing the original legacy receipt and its

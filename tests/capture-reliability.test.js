@@ -108,23 +108,23 @@ test('a long message is journaled in full and every segment is extracted', async
   assert.ok(!persisted.some((source) => source.text.includes('已截断')))
 })
 
-test('budget exhaustion leaves tasks pending and resume finishes them', async (t) => {
+test('a paused automatic capture leaves tasks pending and resume finishes them', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-capture-budget-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const long = 'B'.repeat(9000)
   const { pipeline, llm } = makePipeline(root, t, {
     config: { extraction: { maxInputTokens: 1000 } },
-    capture: { maxCallsPerDay: 1 },
+    capture: { automatic: false },
     reply: (call) => replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: `预算恢复事实第${call}条`, confidence: 0.8 }]),
   })
   feed(pipeline, sessionFor(), long)
   await pipeline.flush()
-  assert.equal(llm.calls(), 1)
+  assert.equal(llm.calls(), 0)
   const pending = readCaptureTasks(root).filter((task) => task.status === 'pending')
   assert.ok(pending.length >= 1)
-  assert.match(pending[0].reason, /预算/u)
+  assert.equal(pending[0].waitReason, 'automatic-paused')
 
-  pipeline.setConfig(resolveConfig({ capture: { minTurnChars: 0, maxCallsPerDay: 20 }, extraction: { maxInputTokens: 1000 } }))
+  pipeline.setConfig(resolveConfig({ capture: { minTurnChars: 0 }, extraction: { maxInputTokens: 1000 } }))
   // Host lifecycle hook, not a test-only flush.
   await pipeline.resume()
   assert.ok(llm.calls() >= 3)

@@ -30,13 +30,14 @@ const DEFAULT_HALF_LIFE_DAYS = 60
 
 /** Rough token estimate: one token per CJK char, ~0.3 per other char. */
 export function estimateTokens(text) {
-  let cjk = 0
-  let other = 0
-  for (const ch of String(text ?? '')) {
-    if (isCjk(ch)) cjk += 1
-    else other += 1
-  }
-  return Math.ceil(cjk + other * 0.3)
+  return Math.ceil(estimateTokenTenths(text) / 10)
+}
+
+/** The same estimate before rounding, so separate fragments can be added. */
+export function estimateTokenTenths(text) {
+  let tenths = 0
+  for (const ch of String(text ?? '')) tenths += isCjk(ch) ? 10 : 3
+  return tenths
 }
 
 /** Function-word bigrams that should never justify injecting a memory on their own. */
@@ -540,7 +541,7 @@ export function matchesResponseStylePreference(record, query) {
 }
 
 // Bound retrieval work, never the list of questions whose coverage is reported.
-export const MAX_RECALL_LOOKUPS = 16
+export const RECALL_LOOKUP_BATCH_SIZE = 16
 
 /** Preserve each explicitly enumerated object or attribute independently. */
 function compoundRecallParts(query) {

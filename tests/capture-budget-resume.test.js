@@ -22,8 +22,8 @@ function fixture(t, limit = 1) {
     yield { type: 'text-delta', text: '{"memories":[],"complete":true}' }
     yield { type: 'finish', reason: { kind: 'stop' } }
   } }
-  const create = () => {
-    const p = new CapturePipeline({ store, index, clock: () => now, config: config(limit), ctx: { get: () => llm } })
+  const create = (legacyLimit = limit) => {
+    const p = new CapturePipeline({ store, index, clock: () => now, config: config(legacyLimit), ctx: { get: () => llm } })
     t.after(() => p.dispose())
     return p
   }
@@ -35,44 +35,45 @@ function fixture(t, limit = 1) {
   return { root, create, feed, config, calls: () => calls, now: () => now, advance: ms => { now += ms } }
 }
 
-test('budget wait is durable and periodic checks do not rewrite the same task', async t => {
+test('an upgraded queue finishes tasks parked until midnight without rewriting the completed receipts', async t => {
   const f = fixture(t), p = f.create()
-  f.feed(p, 'first'); f.feed(p, 'second'); await p.flush()
+  f.feed(p, 'first'); await p.flush()
+  const completed = readCaptureTasks(f.root)[0]
+  p.setConfig(f.config(0))
+  f.feed(p, 'second'); await p.flush()
   const waiting = readCaptureTasks(f.root).find(t => t.status === 'pending')
-  assert.equal(waiting.waitReason, 'daily-budget')
-  assert.equal(waiting.resumeAt, new Date(2026, 10, 8).getTime())
-  await p.resume(); await p.resume()
-  assert.deepEqual(readCaptureTasks(f.root).find(t => t.id === waiting.id), waiting)
+  updateCaptureTask(f.root, waiting.id, { waitReason: 'daily-budget', resumeAt: new Date(2026, 10, 8).getTime() })
+  p.dispose()
   assert.equal(f.calls(), 1)
+  const next = f.create()
+  await next.resume(); await next.resume()
+  assert.equal(f.calls(), 2)
+  const all = readCaptureTasks(f.root)
+  assert.deepEqual(all.find(row => row.id === completed.id), completed)
+  assert.equal(all.find(row => row.id === waiting.id).attempts, 1)
+  assert.ok(all.every(row => row.status === 'done'))
+  assert.deepEqual(next.status().budget, { used: 2 })
 })
 
-test('local midnight automatically resumes once without another turn or manual flush', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('local midnight rolls over the usage display without sending or replaying any requests', async t => {
   const f = fixture(t), p = f.create()
   f.feed(p, 'first'); f.feed(p, 'second'); await p.flush()
-  f.advance(1100); t.mock.timers.tick(1100)
-  await yieldLoop(); await yieldLoop()
-  assert.equal(f.calls(), 2)
-  assert.ok(readCaptureTasks(f.root).every(t => t.status === 'done'))
+  const receipts = readCaptureTasks(f.root)
+  assert.deepEqual(p.status().budget, { used: 2 })
+  f.advance(1100)
   await p.resume()
   assert.equal(f.calls(), 2)
+  assert.deepEqual(p.status().budget, { used: 0 })
+  assert.deepEqual(readCaptureTasks(f.root), receipts)
+  f.feed(p, 'second-day'); await p.flush()
+  assert.equal(f.calls(), 3)
+  assert.deepEqual(p.status().budget, { used: 1 })
 })
 
-test('restart restores the wait and disposal cancels its wake-up', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const f = fixture(t), old = f.create()
-  f.feed(old, 'first'); f.feed(old, 'second'); await old.flush(); old.dispose()
-  const next = f.create(); await next.resume()
-  f.advance(1100); t.mock.timers.tick(1100)
-  await yieldLoop(); await yieldLoop()
-  assert.equal(f.calls(), 2)
-  assert.equal(readCaptureTasks(f.root)[1].attempts, 1)
-})
-
-test('zero allowance does not advertise a timed retry; a changed limit wakes pending work', async t => {
+test('a legacy pause wakes pending work when automatic calls are enabled', async t => {
   const f = fixture(t, 0), p = f.create()
   f.feed(p, 'first'); await p.flush()
-  assert.equal(p.status().budget.resumeAt, null)
+  assert.deepEqual(p.status().budget, { used: 0, automaticPaused: true })
   assert.equal(f.calls(), 0)
   p.setConfig(f.config(1))
   await yieldLoop(); await yieldLoop()
@@ -80,15 +81,16 @@ test('zero allowance does not advertise a timed retry; a changed limit wakes pen
 })
 
 test('manual recovery and unknown receipts never receive a second automatic request', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
   const f = fixture(t), p = f.create()
-  f.feed(p, 'first'); f.feed(p, 'manual'); f.feed(p, 'unknown'); await p.flush()
+  f.feed(p, 'first'); await p.flush()
+  p.setConfig(f.config(0))
+  f.feed(p, 'manual'); f.feed(p, 'unknown'); await p.flush()
   const pending = readCaptureTasks(f.root).filter(t => t.status === 'pending')
   updateCaptureTask(f.root, pending[1].id, { status: 'pending', callState: 'requested', attempts: 1 })
   assert.equal(p.retry(pending[0].id).ok, true)
   await p.flush()
-  f.advance(1100); t.mock.timers.tick(1100)
-  await yieldLoop(); await p.resume()
+  p.setConfig(f.config(1))
+  await p.resume()
   assert.equal(f.calls(), 2)
   assert.equal(readCaptureTasks(f.root).find(t => t.id === pending[1].id).callState, 'unknown')
 })
@@ -103,6 +105,6 @@ test('legacy UTC call receipts still count after a local-calendar upgrade', asyn
     automaticCallDay: new Date(task.lastCallAt).toISOString().slice(0, 10),
     budgetReservation: { ...task.budgetReservation, calendar: undefined, at: undefined } })
   const next = f.create(); f.feed(next, 'second'); await next.flush()
-  assert.equal(f.calls(), 1)
-  assert.equal(next.status().budget.remaining, 0)
+  assert.equal(f.calls(), 2)
+  assert.deepEqual(next.status().budget, { used: 2 })
 })

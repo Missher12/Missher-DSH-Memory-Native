@@ -4,6 +4,14 @@ import { join } from 'node:path'
 import { atomicWritePrivate } from './persistence.js'
 import { isValidMemoryId } from './records.js'
 
+export const OBSIDIAN_SOURCE_FOLDER = '原始记录'
+
+export function hasObsidianSourceFolder(dir) {
+  const entry = lstatSync(join(dir, OBSIDIAN_SOURCE_FOLDER), { throwIfNoEntry: false })
+  if (entry && !entry.isDirectory()) throw new Error('原始记录目录必须是普通文件夹')
+  return entry !== undefined
+}
+
 function frontmatterValue(value) {
   return typeof value === 'string' ? JSON.stringify(value) : value
 }

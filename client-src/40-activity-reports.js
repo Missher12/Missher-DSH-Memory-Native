@@ -327,14 +327,16 @@
       }
       const title = t('recall.title')
       if (!report) return h(ActivityDisclosure, { title, value: t('recall.empty') })
-      const stateKey = { 'not-needed': 'local', completed: 'completed', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
+      const stateKey = { 'not-needed': 'local', completed: 'completed', partial: 'partial', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
       const sent = ['completed', 'unknown', 'requested'].includes(report.providerState)
       const tokens = report.usage?.totalTokens
       const questions = Array.isArray(report.questions) ? report.questions : []
       const covered = questions.filter(question => question.answerCoverage === 'covered').length
       const coverage = t('recall.coverage', { covered: String(covered), total: String(report.total ?? questions.length) })
-      const warning = report.outcome === 'aborted' || ['failed', 'unknown', 'budget'].includes(stateKey)
-      const value = [coverage, report.outcome === 'pending' ? t('recall.answer.pending') : report.outcome === 'aborted' ? t('recall.answer.aborted') : ''].filter(Boolean).join(' · ')
+      const warning = report.outcome === 'aborted' || ['partial', 'failed', 'unknown', 'budget'].includes(stateKey)
+      const status = { pending: 'recall.answer.pending', aborted: 'recall.answer.aborted' }[report.outcome]
+        ?? (stateKey === 'partial' ? 'recall.partial' : null)
+      const value = [coverage, status && t(status)].filter(Boolean).join(' · ')
       const evidenceNode = (evidence, showInjected = false) => {
         const refs = Array.isArray(evidence.sourceRefs) ? evidence.sourceRefs : []
         const source = evidence.noteTitle ?? t('recall.memorySource', {

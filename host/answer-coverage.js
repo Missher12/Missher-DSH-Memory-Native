@@ -28,6 +28,7 @@ const OUTSIDE_EXPLICIT_DATE = /\d{4}(?:\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|[-
 const CLOCK_ATOM = /(?<![\d:])(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*[ap]\.?\s*m\.?(?![a-z\d])|(?<![\d:])(?:[01]?\d|2[0-3])[:：][0-5]\d(?![\d:])|(?:凌晨|早上|上午|下午|晚上|每日|每天).{0,6}[一二三四五六七八九十\d]+点/giu
 const RETENTION_ATOM = /\d+(?:\.\d+)?\s*(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b|(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十半]+)\s*(?:天|日|周|星期|个月|月|年|小时|分钟|秒)|(?:永久|长期)(?=保留)/giu
 const RETENTION_PREDICATE = /保留|留存|保存|\b(?:retain(?:ed|s)?|retention|keep|kept|stored for)\b/iu
+const COMPACT_IDENTIFIER = /^(?=[a-z\d._-]*[a-z])(?=[a-z\d._-]*\d)[a-z\d]+(?:[._-][a-z\d]+)+$/iu
 const LEADERSHIP_QUERY = /^how many (?<unit>[a-z]+(?: [a-z]+){0,2}) (?:do|did) (?<actor>i|we) lead (?<when>now|currently|when \k<actor> (?:just )?(?:started|began) (?:my|our|the) (?:new )?role as (?<role>[a-z][a-z0-9 -]{1,70}))[?？]?$/iu
 const LEADERSHIP_AMOUNT = String.raw`(?:\d+|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[- ][a-z]+|[a-z]+)`
 const LEADERSHIP_CURRENT = /\b(?:now|currently|at present)\b/iu
@@ -56,10 +57,11 @@ function normalizedAnswerText(text) {
   return String(text ?? '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
-function matchesSelectedQuote(quote, sentence, query) {
+function matchesSelectedQuote(quote, sentence, query, allowParaphrase) {
   if (UNCONFIRMED_VALUE.test(sentence)) return false
   const normalizedQuote = normalizedAnswerText(quote)
   if (normalizedQuote.length >= 8 && normalizedAnswerText(sentence).includes(normalizedQuote)) return true
+  if (!allowParaphrase) return false
   // For a semantic match, the answer may share words with the evidence rather
   // than with the question. Count distinct words beyond the question itself.
   const words = text => new Set(text.toLowerCase().replace(/\b(?:sign[- ]off|authori[sz]ation)\b/gu, 'approval')
@@ -282,11 +284,12 @@ function leadershipCountCoverage(question, answer, questions) {
 function compactRetentionAnswer(question, questions, answer) {
   if (question.detail !== 'retention') return null
   const fields = questions.map(item => item.detail)
-  if (new Set(fields).size !== fields.length ||
-      fields.some(detail => !['clock', 'retention', 'reason'].includes(detail))) return null
+  if (new Set(fields).size !== fields.length || !fields.includes('retention') ||
+      fields.some(detail => detail != null && !['clock', 'retention', 'reason'].includes(detail))) return null
   const subject = subjectKey(question), now = Date.now()
   const time = explicitTimeKey(question.query, now)
-  if (questions.some(item => subjectKey(item) !== subject || explicitTimeKey(item.query, now) !== time)) return null
+  if (questions.some(item => explicitTimeKey(item.query, now) !== time ||
+      ((time !== null || fields.includes('reason')) && subjectKey(item) !== subject))) return null
   const parts = String(answer ?? '').trim().replace(/[。.]$/u, '').split(/[，,；;\n]+/u).map(part => part.trim())
   if (parts.length !== fields.length || parts.some(part => !part)) return null
   const matchesEntire = (part, pattern) => {
@@ -298,6 +301,13 @@ function compactRetentionAnswer(question, questions, answer) {
   if (clock >= 0 && !matchesEntire(parts[clock], CLOCK_ATOM)) return null
   if (reason >= 0 && (RETENTION_PREDICATE.test(parts[reason]) ||
       [...parts[reason].matchAll(RETENTION_ATOM)].length > 0)) return null
+  const identifier = fields.findIndex(detail => detail == null)
+  if (identifier >= 0) {
+    const value = parts[identifier].normalize('NFKC')
+    const slot = questions[identifier]
+    if (!COMPACT_IDENTIFIER.test(value) || !slot.injected?.some(item => item.verified === true &&
+        answerEvidenceAtoms(slot, item.text).includes(normalizedAnswerText(value)))) return null
+  }
   const retention = parts[fields.indexOf('retention')]
   return retention && matchesEntire(retention, RETENTION_ATOM) ? retention : null
 }
@@ -572,9 +582,11 @@ export function assessAnswerCoverage(question, answer, questions = []) {
   for (const evidence of question.injected) {
     if (evidence.verified !== true) continue
     if (!question.detail && typeof evidence.selectedQuote === 'string' && evidence.text.includes(evidence.selectedQuote)) {
-      const match = sourceSentences(answer).find(sentence => matchesSelectedQuote(evidence.selectedQuote, sentence, question.query))
+      const semanticNote = evidence.kind === 'knowledge'
+      const match = sourceSentences(answer).find(sentence =>
+        matchesSelectedQuote(evidence.selectedQuote, sentence, question.query, semanticNote))
       if (match) return { answerCoverage: 'covered', answerExcerpt: match.slice(0, 240) }
-      continue
+      if (semanticNote) continue
     }
     const atoms = answerEvidenceAtoms(question, evidence.text)
     for (const sentence of sentences) {

@@ -1,0 +1,246 @@
+//! Disposable BM25 index tables. The host supplies already normalized text.
+//! There are no host imports, filesystem paths, or storage operations.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Term {
+    last_slot: Option<usize>,
+    last_entry: usize,
+    document_frequency: u32,
+}
+
+struct Builder {
+    ids: HashMap<Box<[u8]>, usize>,
+    terms: Vec<Term>,
+    names: Vec<u8>,
+    lengths: Vec<u32>,
+    offsets: Vec<u32>,
+    document_terms: Vec<u32>,
+    document_frequencies: Vec<u32>,
+    total_length: u32,
+}
+
+impl Builder {
+    fn new(documents: usize) -> Self {
+        let mut offsets = Vec::with_capacity(documents + 1);
+        offsets.push(0);
+        Self {
+            ids: HashMap::new(),
+            terms: Vec::new(),
+            names: Vec::new(),
+            lengths: Vec::with_capacity(documents),
+            offsets,
+            document_terms: Vec::new(),
+            document_frequencies: Vec::new(),
+            total_length: 0,
+        }
+    }
+
+    fn add_token(&mut self, bytes: &[u8], slot: usize) {
+        let id = if let Some(&id) = self.ids.get(bytes) {
+            id
+        } else {
+            let id = self.terms.len();
+            self.ids.insert(bytes.into(), id);
+            self.terms.push(Term::default());
+            self.names.extend_from_slice(bytes);
+            self.names.push(0);
+            id
+        };
+        let term = &mut self.terms[id];
+        if term.last_slot == Some(slot) {
+            self.document_frequencies[term.last_entry] += 1;
+        } else {
+            term.last_slot = Some(slot);
+            term.last_entry = self.document_terms.len();
+            term.document_frequency += 1;
+            self.document_terms.push(id as u32);
+            self.document_frequencies.push(1);
+        }
+        self.total_length = self.total_length.checked_add(1).expect("too many tokens");
+    }
+
+    fn add_document(&mut self, text: &str) {
+        let slot = self.lengths.len();
+        let before = self.total_length;
+        let bytes = text.as_bytes();
+        let mut characters = text.char_indices().peekable();
+        while let Some((start, ch)) = characters.next() {
+            let mut end = start + ch.len_utf8();
+            if is_cjk(ch) {
+                // Match the JS order: unigrams in a run, then adjacent bigrams.
+                self.add_token(&bytes[start..end], slot);
+                while let Some((at, c)) = characters.next_if(|&(_, c)| is_cjk(c)) {
+                    end = at + c.len_utf8();
+                    self.add_token(&bytes[at..end], slot);
+                }
+                let mut previous = start;
+                for (at, c) in text[start..end].char_indices().skip(1) {
+                    self.add_token(&bytes[previous..start + at + c.len_utf8()], slot);
+                    previous = start + at;
+                }
+            } else if is_word(ch) {
+                while let Some((at, _)) = characters.next_if(|&(_, c)| is_word(c)) {
+                    end = at + 1;
+                }
+                self.add_token(&bytes[start..end], slot);
+            }
+        }
+        self.lengths.push(self.total_length - before);
+        self.offsets.push(self.document_terms.len() as u32);
+    }
+
+    fn finish(self) -> PackedIndex {
+        let Self {
+            terms,
+            names,
+            lengths,
+            offsets,
+            document_terms,
+            document_frequencies,
+            total_length,
+            ids,
+        } = self;
+        drop(ids);
+        let mut posting_offsets = Vec::with_capacity(terms.len() + 1);
+        let mut term_document_frequencies = Vec::with_capacity(terms.len());
+        posting_offsets.push(0);
+        for term in terms {
+            let end = posting_offsets.last().unwrap() + term.document_frequency;
+            posting_offsets.push(end);
+            term_document_frequencies.push(term.document_frequency);
+        }
+
+        let mut cursors = posting_offsets[..term_document_frequencies.len()].to_vec();
+        let mut posting_slots = vec![0; document_terms.len()];
+        let mut posting_frequencies = vec![0; document_terms.len()];
+        let mut max_frequency = 0;
+        for (slot, window) in offsets.windows(2).enumerate() {
+            for entry in window[0] as usize..window[1] as usize {
+                let cursor = &mut cursors[document_terms[entry] as usize];
+                let frequency = document_frequencies[entry];
+                posting_slots[*cursor as usize] = slot as u32;
+                posting_frequencies[*cursor as usize] = frequency;
+                max_frequency = max_frequency.max(frequency);
+                *cursor += 1;
+            }
+        }
+
+        PackedIndex {
+            names,
+            lengths,
+            offsets,
+            document_terms,
+            document_frequencies,
+            total_length,
+            posting_offsets,
+            posting_slots,
+            posting_frequencies,
+            term_document_frequencies,
+            max_frequency,
+            layout: [0; 16],
+        }
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x3040..=0x30ff | 0xac00..=0xd7af)
+}
+
+fn is_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+struct PackedIndex {
+    names: Vec<u8>,
+    lengths: Vec<u32>,
+    offsets: Vec<u32>,
+    document_terms: Vec<u32>,
+    document_frequencies: Vec<u32>,
+    total_length: u32,
+    posting_offsets: Vec<u32>,
+    posting_slots: Vec<u32>,
+    posting_frequencies: Vec<u32>,
+    term_document_frequencies: Vec<u32>,
+    max_frequency: u32,
+    layout: [u32; 16],
+}
+
+impl PackedIndex {
+    // Byte offsets in wasm32 memory. The arrays are live until the host copies
+    // the existing snapshot layout and discards the instance.
+    fn layout(&mut self) -> *const u32 {
+        self.layout = [
+            2,
+            self.lengths.len() as u32,
+            self.term_document_frequencies.len() as u32,
+            self.document_terms.len() as u32,
+            self.total_length,
+            self.names.as_ptr() as u32,
+            self.names.len() as u32,
+            self.lengths.as_ptr() as u32,
+            self.offsets.as_ptr() as u32,
+            self.document_terms.as_ptr() as u32,
+            self.document_frequencies.as_ptr() as u32,
+            self.posting_offsets.as_ptr() as u32,
+            self.posting_slots.as_ptr() as u32,
+            self.posting_frequencies.as_ptr() as u32,
+            self.term_document_frequencies.as_ptr() as u32,
+            self.max_frequency,
+        ];
+        self.layout.as_ptr()
+    }
+}
+
+struct Rebuild {
+    input: Vec<u8>,
+    builder: Option<Builder>,
+    result: Option<PackedIndex>,
+}
+
+thread_local! {
+    static REBUILD: RefCell<Option<Rebuild>> = const { RefCell::new(None) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lexical_start(documents: usize) {
+    REBUILD.with_borrow_mut(|state| {
+        *state = Some(Rebuild {
+            input: Vec::new(),
+            builder: Some(Builder::new(documents)),
+            result: None,
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lexical_input(bytes: usize) -> *mut u8 {
+    REBUILD.with_borrow_mut(|state| {
+        let input = &mut state.as_mut().unwrap().input;
+        if bytes > input.len() {
+            input.resize(bytes, 0);
+        }
+        input.as_mut_ptr()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lexical_document(bytes: usize) {
+    REBUILD.with_borrow_mut(|state| {
+        let state = state.as_mut().unwrap();
+        let text = std::str::from_utf8(&state.input[..bytes]).unwrap();
+        state.builder.as_mut().unwrap().add_document(text);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lexical_finish() -> *const u32 {
+    REBUILD.with_borrow_mut(|state| {
+        let state = state.as_mut().unwrap();
+        let packed = state.builder.take().unwrap().finish();
+        state.result.insert(packed).layout()
+    })
+}

@@ -34,6 +34,58 @@ function rootFor(t) {
   return root
 }
 
+test('property: only the matching profile, project and session can read a report, even after a forget', t => {
+  const root = rootFor(t)
+  const alternate = 'c'.repeat(64)
+  const writer = createRecallReportStore(root, PROFILE)
+  const sessions = Array.from({ length: 12 }, (_, index) => ({
+    id: 'property-session-' + index, project: index % 2 === 0 ? PROJECT : alternate,
+    source: index % 3 === 0 ? SOURCE_A : SOURCE_B,
+    memory: 'mem_property_' + index,
+    contextUsage: { at: 1_700_000_000_000 + index, tokens: 24 + index, items: 1, budget: 360 },
+  }))
+  for (const row of sessions) {
+    assert.equal(writer.write(row.id, row.project, { ...report(row.id, row.memory, row.source), projectKey: row.project,
+      contextUsage: row.contextUsage }), true)
+  }
+  const local = createRecallReportStore(root, PROFILE)
+  const foreign = createRecallReportStore(root, 'd'.repeat(64))
+  function checkReaders(forgotten = false) {
+    for (const row of sessions) for (const reader of [local, foreign]) for (const project of [PROJECT, alternate]) {
+      const actual = reader.get(row.id, project)
+      const readable = reader === local && project === row.project && !(forgotten && row.source === SOURCE_A)
+      assert.equal(actual?.questions[0].hits[0].id ?? null, readable ? row.memory : null)
+      assert.deepEqual(actual?.contextUsage ?? null, readable ? row.contextUsage : null)
+    }
+    assert.equal(local.get('property-session-missing', PROJECT), null)
+  }
+  checkReaders()
+  writer.invalidateReferences({ sourceIds: [SOURCE_A] })
+  checkReaders(true)
+})
+
+test('property: standalone usage stays within its session, project and profile, and cannot revive after a newer detail', t => {
+  const root = rootFor(t)
+  const alternate = 'c'.repeat(64)
+  const writer = createRecallReportStore(root, PROFILE)
+  const local = createRecallReportStore(root, PROFILE)
+  const foreign = createRecallReportStore(root, 'd'.repeat(64))
+  const sessions = ['ordinary-local', 'ordinary-alternate']
+  const projects = [PROJECT, alternate]
+  const samples = [{ at: 10, tokens: 0, items: 0, budget: 360 }, { at: 10, tokens: 42, items: 1, budget: 360 }]
+  for (const [index, session] of sessions.entries()) assert.ok(writer.writeContextUsage(session, projects[index], samples[index]))
+  for (const [index, session] of sessions.entries()) for (const reader of [local, foreign]) for (const project of projects) {
+    assert.deepEqual(reader.getContextUsage(session, project), reader === local && project === projects[index] ? samples[index] : null)
+  }
+  const detail = { ...report('new-detail', 'mem_new', SOURCE_A), contextUsage: samples[1] }
+  assert.ok(writer.write(sessions[0], PROJECT, detail))
+  assert.equal(local.getContextUsage(sessions[0], PROJECT), null)
+  assert.deepEqual(local.get(sessions[0], PROJECT).contextUsage, samples[1])
+  writer.invalidateReferences({ sourceIds: [SOURCE_A] })
+  assert.equal(local.getContextUsage(sessions[0], PROJECT), null)
+  assert.deepEqual(local.getContextUsage(sessions[1], alternate), samples[1])
+})
+
 test('per-session report writes are private, replace atomically, and reject pending reports', t => {
   const root = rootFor(t)
   const store = createRecallReportStore(root, PROFILE)

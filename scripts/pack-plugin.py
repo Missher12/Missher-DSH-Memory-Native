@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = ["package.json", "index.js", "client.js", "local-server.js", "cordis.patch.yml", "icon.svg",
          "README.md", "LOCAL-SHARING.md", "THIRD_PARTY_NOTICES.md"]
 HOST_SUFFIX = ".js"
+LEXICAL_WASM = "host/lexical-rebuild.wasm"
 LOCALE = {"en.json", "zh.json"}
 WEB = {"local-sharing.html", "local-sharing.js", "local-sharing.css"}
 EMBEDDING = {"ort.wasm.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm",
@@ -35,6 +36,7 @@ def collect() -> list[str]:
     for path in sorted(host.iterdir()):
         if path.is_file() and path.suffix == HOST_SUFFIX:
             names.append(f"host/{path.name}")
+    names.append(LEXICAL_WASM)
     for name in sorted(LOCALE):
         if (ROOT / "locale" / name).is_file():
             names.append(f"locale/{name}")
@@ -107,8 +109,11 @@ def main() -> int:
                     "package/web/local-sharing.js", "package/web/local-sharing.css",
                     "package/locale/en.json", "package/locale/zh.json"}
         required.update(f"package/{name}" for name in YAML)
+        required.add(f"package/{LEXICAL_WASM}")
         if not required.issubset(names_in_archive):
             raise SystemExit("package is missing required files")
+        if archive.extractfile(f"package/{LEXICAL_WASM}").read(8) != b"\x00asm\x01\x00\x00\x00":
+            raise SystemExit("package is missing a valid lexical WASM header")
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     print(output)
     print(f"sha256 {digest}")

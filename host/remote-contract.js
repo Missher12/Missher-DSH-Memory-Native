@@ -301,6 +301,7 @@ export function captureRetry(backend, raw) {
   const result = backend.retryCapture(taskId, {
     confirmUnknown: input.confirmUnknown === true,
     ...(Number.isSafeInteger(input.expectedRevision) ? { expectedRevision: input.expectedRevision } : {}),
+    ...(input.singleRequest === true ? { singleRequest: true, maxOutputTokens: input.maxOutputTokens } : {}),
   })
   if (result === null || typeof result !== 'object' || result.ok !== true) {
     throw new PanelInputError(result?.reason ?? 'capture task could not be retried')
@@ -312,12 +313,13 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
   const input = asObject(raw)
   const { scope, projectKey } = normalizeScope(input)
   const sessionId = optionalText(input.sessionId, 'sessionId', 180)
+  const matches = sessionId !== undefined && isValidProjectKey(trustedSessionProjectKey) &&
+    (projectKey === null || projectKey === trustedSessionProjectKey)
+  const contextUsage = matches ? (backend.getContextUsage?.(sessionId, trustedSessionProjectKey) ?? null) : null
   if (input.sessionOnly === true) {
-    const matches = sessionId !== undefined && isValidProjectKey(trustedSessionProjectKey) &&
-      (projectKey === null || projectKey === trustedSessionProjectKey)
     return {
       injectEnabled: backend.config?.inject?.enabled === true,
-      contextUsage: matches ? (backend.getContextUsage?.(sessionId) ?? null) : null,
+      contextUsage,
       lastRecall: matches ? (backend.getLastRecall?.(sessionId, projectKey) ?? null) : null,
     }
   }
@@ -362,7 +364,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
   const current = isValidProjectKey(trustedSessionProjectKey) ? trustedSessionProjectKey : fallbackProject
   const maintenance = backend.root ? readMaintenance(backend.root) : null
   const settingsIssue = backend.getSettingsIssue?.() ?? null
-  const captureState = backend.getCaptureStatus?.()
+  const captureState = backend.getCaptureStatus?.({ includeTasks: false })
   const healthChecks = backend.getHealthChecks?.(captureState) ?? {}
   return {
     health: memoryHealth({ isolation: backend.isolation, settingsIssue, maintenance, capture: captureState?.counts, store: backend.store, total, deleted, checks: healthChecks }),
@@ -385,7 +387,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
     idleMaintenance: backend.getIdleStatus?.() ?? null,
     settingsIssue,
     lastInjection: typeof backend.getLastInjection === 'function' ? backend.getLastInjection() : null,
-    contextUsage: sessionId === undefined ? null : (backend.getContextUsage?.(sessionId) ?? null),
+    contextUsage,
     lastExtraction: typeof backend.getLastExtraction === 'function' ? backend.getLastExtraction() : null,
     lastRecall: typeof backend.getLastRecall === 'function' ? backend.getLastRecall(sessionId, input.projectKey) : null,
     semantic: backend.getSemanticStatus?.() ?? null,
@@ -869,6 +871,9 @@ export function obsidianStatus(backend) {
 export function syncObsidian(backend, raw) {
   if (!backend.syncService) throw new PanelInputError('自动同步服务不可用')
   const input = asObject(raw)
+  if (input.organizeSourceNotes === true) {
+    return backend.syncService.run({ fullScan: true, manual: true, organizeSourceNotes: true })
+  }
   return backend.syncService.run(input.fullScan === true ? { fullScan: true, manual: true } : null)
 }
 

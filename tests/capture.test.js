@@ -351,7 +351,7 @@ test('bare remember respects pending input, opt-outs, inherited messages and per
   assert.deepEqual(look('河心索引'), [])
 })
 
-test('original user passages stay available when extraction waits for budget, without granting opt-outs or assistant replies', async t => {
+test('original user passages stay available during an automatic pause, without granting opt-outs or assistant replies', async t => {
   const {root,capture,session,llm}=setup(t,{reply:'{"memories":[]}',config:{capture:{maxCallsPerDay:0,minTurnChars:1000}}})
   t.after(()=>capture.dispose())
   feed(capture,session,'岚石交接地点定在东侧三楼。','助手猜测备用地点是西门。')
@@ -460,14 +460,14 @@ test('a truncated extraction keeps the complete leading items', async (t) => {
   assert.ok(capture.status().counts.partial >= 1, 'the parent and its bounded completion child remain explicitly partial')
 })
 
-test('budget exhaustion skips non-explicit turns', async (t) => {
+test('a legacy automatic pause holds non-explicit turns', async (t) => {
   const { llm, capture, session } = setup(t, { reply: REPLY, config: { capture: { minTurnChars: 0, maxCallsPerDay: 0 } } })
   feed(capture, session, '这是一个普通的长对话，没有显式要求记忆。')
   await capture.flush()
   assert.equal(llm.calls(), 0)
 })
 
-test('an explicit remember request bypasses the exhausted budget', async (t) => {
+test('an explicit remember request works during a legacy automatic pause', async (t) => {
   const { llm, capture, session } = setup(t, { reply: REPLY, config: { capture: { minTurnChars: 0, maxCallsPerDay: 0 } } })
   feed(capture, session, '记住：这个仓库用 pnpm。')
   await capture.flush()
@@ -526,7 +526,7 @@ test('a long turn is extracted in chunks', async (t) => {
   assert.equal(records.length, 2)
 })
 
-test('the daily budget stops mid-turn chunking', async (t) => {
+test('an old daily limit cannot stop a segmented turn midway through capture', async (t) => {
   const reply = () => JSON.stringify({ memories: [
     { op: 'ADD', kind: 'fact', scope: 'project', content: '预算受限的抽取测试', tags: [], confidence: 0.85, importance: 0.6 },
   ] })
@@ -538,7 +538,11 @@ test('the daily budget stops mid-turn chunking', async (t) => {
   capture.observe(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   await capture.flush()
 
-  assert.equal(llm.calls(), 1)
+  assert.equal(llm.calls(), 2)
+  const status = capture.status()
+  assert.equal(status.counts.pending, 0)
+  assert.equal(status.budget.used, 2)
+  assert.equal(Object.hasOwn(status.budget, 'limit'), false)
 })
 
 test('a very long turn keeps every source and extracts after turn/end', async (t) => {

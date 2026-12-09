@@ -162,9 +162,8 @@ window.__ModuleLoader__.load({
         'library.exportResult': 'Exported {written} notes · skipped {skipped}.',
         'library.importResult': 'Imported {imported} · skipped {skipped} · conflicts {conflicts}.',
         'library.syncFailed': 'Sync failed: {reason}',
-        'settings.captureAllowance': 'Automatic calls today: {used}/{limit} · shared by extraction and deeper recall',
-        'settings.captureResume': '{count} waiting · resumes {time} local. Manual recovery uses extra calls.',
-        'settings.capturePaused': '{count} waiting · automatic capture or its allowance is off.',
+        'settings.captureCallsToday': 'Automatic model calls today · {used}',
+        'settings.capturePaused': 'Automatic model calls are paused.',
         'settings.captureStorage': 'Capture storage: {sources} sources · {size} · {tasks} tasks',
         'settings.captureStorageChecking': 'Checking capture storage…',
         'settings.captureStorageUnavailable': 'Capture storage unavailable',
@@ -513,6 +512,7 @@ window.__ModuleLoader__.load({
         'recall.budgetOmitted': 'Found, but omitted by the context limit',
         'recall.local': 'Local evidence was sufficient',
         'recall.completed': 'Additional lookup completed',
+        'recall.partial': 'Additional lookup partly completed',
         'recall.failed': 'Additional lookup failed; no automatic retry',
         'recall.unknown': 'Outcome unknown; no automatic retry',
         'recall.notSent': 'No additional request sent',
@@ -617,9 +617,8 @@ window.__ModuleLoader__.load({
         'library.exportResult': '已导出 {written} 条 · 跳过 {skipped} 条。',
         'library.importResult': '已导入 {imported} 条 · 跳过 {skipped} 条 · 冲突 {conflicts} 条。',
         'library.syncFailed': '同步失败：{reason}',
-        'settings.captureAllowance': '今日自动调用 {used}/{limit} · 提炼与深查共用',
-        'settings.captureResume': '{count} 项等额度 · {time} 自动续跑。手动恢复会额外调用。',
-        'settings.capturePaused': '{count} 项暂停 · 捕获关闭或额度为 0。',
+        'settings.captureCallsToday': '今日自动调用 {used} 次',
+        'settings.capturePaused': '自动模型调用已暂停。',
         'settings.captureStorage': '原文 {sources} 条 · {size} · 任务 {tasks} 项',
         'settings.captureStorageChecking': '正在核验原文占用…',
         'settings.captureStorageUnavailable': '暂时无法核验原文占用',
@@ -968,6 +967,7 @@ window.__ModuleLoader__.load({
         'recall.budgetOmitted': '已找到，但受上下文限额未放入本轮',
         'recall.local': '本地证据已覆盖问题',
         'recall.completed': '已完成补充查证',
+        'recall.partial': '部分查证完成',
         'recall.failed': '补充查证失败，未自动重试',
         'recall.unknown': '请求结果未知，未自动重试',
         'recall.notSent': '未发送补充请求',
@@ -2154,14 +2154,16 @@ window.__ModuleLoader__.load({
       }
       const title = t('recall.title')
       if (!report) return h(ActivityDisclosure, { title, value: t('recall.empty') })
-      const stateKey = { 'not-needed': 'local', completed: 'completed', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
+      const stateKey = { 'not-needed': 'local', completed: 'completed', partial: 'partial', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
       const sent = ['completed', 'unknown', 'requested'].includes(report.providerState)
       const tokens = report.usage?.totalTokens
       const questions = Array.isArray(report.questions) ? report.questions : []
       const covered = questions.filter(question => question.answerCoverage === 'covered').length
       const coverage = t('recall.coverage', { covered: String(covered), total: String(report.total ?? questions.length) })
-      const warning = report.outcome === 'aborted' || ['failed', 'unknown', 'budget'].includes(stateKey)
-      const value = [coverage, report.outcome === 'pending' ? t('recall.answer.pending') : report.outcome === 'aborted' ? t('recall.answer.aborted') : ''].filter(Boolean).join(' · ')
+      const warning = report.outcome === 'aborted' || ['partial', 'failed', 'unknown', 'budget'].includes(stateKey)
+      const status = { pending: 'recall.answer.pending', aborted: 'recall.answer.aborted' }[report.outcome]
+        ?? (stateKey === 'partial' ? 'recall.partial' : null)
+      const value = [coverage, status && t(status)].filter(Boolean).join(' · ')
       const evidenceNode = (evidence, showInjected = false) => {
         const refs = Array.isArray(evidence.sourceRefs) ? evidence.sourceRefs : []
         const source = evidence.noteTitle ?? t('recall.memorySource', {
@@ -3062,7 +3064,7 @@ window.__ModuleLoader__.load({
       return { removed: before.slice(start, endBefore + 1), added: after.slice(start, endAfter + 1) }
     }
 
-    function ExtractionStatus({ stats, call, t, locale, onSaved, focusRef }) {
+    function ExtractionStatus({ stats, call, t, onSaved, focusRef }) {
       const [retrying, setRetrying] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [inspection, setInspection] = React.useState(null)
@@ -3084,7 +3086,6 @@ window.__ModuleLoader__.load({
       const value = [...(stats.captureEnabled ? [] : [t('activity.off')]),
         ...[...states, 'stopped'].filter(state => displayCounts[state] > 0)
           .map(state => t('activity.queue.' + state, { count: displayCounts[state] }))].join(' · ') || t('activity.idle')
-      const budget = stats.captureBudget
       const inspect = async () => {
         if (!call) return
         const generation = ++inspectGeneration.current
@@ -3148,10 +3149,8 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'dsh-memory-extraction-status' },
         h('div', { className: 'dsh-memory-activity-line' },
           h(ActivityHeading, { title: t('activity.extraction'), value, warning })),
-        budget?.waiting > 0 ? h('p', { className: 'dsh-memory-muted', role: 'status' },
-          t(budget.resumeAt ? 'settings.captureResume' : 'settings.capturePaused', {
-            count: budget.waiting, time: formatTime(budget.resumeAt, locale),
-          })) : null,
+        stats.captureBudget?.automaticPaused && counts.pending > 0
+          ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.capturePaused')) : null,
         showTasks && call ? h('details', { ref: focusRef, className: 'dsh-memory-disclosure dsh-memory-extraction-tasks',
           onToggle: event => { if (event.currentTarget.open) void inspect() } },
           h('summary', { className: 'dsh-memory-disclosure-head' }, t('settings.captureInspect')),
@@ -3173,6 +3172,7 @@ window.__ModuleLoader__.load({
 
     function ActivityTrends({ stats, activity, locale, t }) {
       const storage = stats.captureStorage
+      const calls = stats.captureBudget?.used
       const storageNotice = stats.captureStorageState === 'checking' ? 'settings.captureStorageChecking'
         : stats.captureStorageState === 'unavailable' ? 'settings.captureStorageUnavailable' : null
       const [open, setOpen] = React.useState(true)
@@ -3181,8 +3181,8 @@ window.__ModuleLoader__.load({
         open ? h('div', { className: 'dsh-memory-trends-body' },
           h(ActivityHeatmap, { activity, t, locale }),
           h(TokenTrend, { usage: stats.usage, t }),
-          stats.captureBudget || storage || storageNotice ? h('div', { className: 'dsh-memory-trend-facts' },
-            stats.captureBudget ? h('span', null, t('settings.captureAllowance', stats.captureBudget)) : null,
+          Number.isSafeInteger(calls) || storage || storageNotice ? h('div', { className: 'dsh-memory-trend-facts' },
+            Number.isSafeInteger(calls) ? h('span', null, t('settings.captureCallsToday', { used: calls.toLocaleString(locale) })) : null,
             storage ? h('span', null, t('settings.captureStorage', {
               sources: String(storage.sources?.count ?? 0),
               size: ((storage.bytes ?? 0) / 1024 / 1024).toFixed(1) + ' MB',
@@ -3787,7 +3787,7 @@ window.__ModuleLoader__.load({
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
               stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
-              h(ExtractionStatus, { stats, call, t, locale, onSaved: load, focusRef: healthRef('extraction') }),
+              h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
               h(RecallReport, { report: activeSessionPanel?.report ?? null, t, locale, call, onSaved: reloadAfterRecallChange }),
               h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
               stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null)) : null)

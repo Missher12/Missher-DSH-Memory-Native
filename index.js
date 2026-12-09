@@ -300,16 +300,16 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
     obsidianSync,
     getConfig: () => config,
     getLastInjection: () => recallFlow.getLastInjection(),
-    getContextUsage: sessionId => recallFlow.getContextUsage(sessionId),
+    getContextUsage: (sessionId, projectKey) => recallFlow.getContextUsage(sessionId, projectKey),
     getLastExtraction: () => lastExtraction,
     getSessionProjectKey: sessionId => hostSessionProjectKey(ctx, sessionId),
     getLastRecallAsync: (input, resolvedProjectKey = undefined) => recallFlow.getLastRecallAsync(input, resolvedProjectKey),
     getSemanticStatus: () => semanticIndex.status(),
     prepareSemantic: (input) => semanticIndex.prepare(input),
     getHealthChecks: (captureSnapshot) => {
-      const snapshot = captureSnapshot ?? capture.status()
+      const snapshot = captureSnapshot ?? capture.status({ includeTasks: false })
       const counts = snapshot.counts ?? {}
-      const routeUnavailable = snapshot.tasks?.filter(task => task.status === 'pending' && task.reason === '模型路由暂不可用').length ?? 0
+      const routeUnavailable = snapshot.routeUnavailable ?? 0
       const obsidian = obsidianSync.status()
       return {
         storage: storageHealth,
@@ -329,7 +329,7 @@ export function apply(ctx, rawConfig, testOptions = undefined) {
     onPanelRequest: () => { panelHealth.selfTest = 'ready' },
     getSettingsIssue: () => settingsIssue,
     isolation: storage.isolation,
-    getCaptureStatus: () => capture.status(),
+    getCaptureStatus: options => capture.status(options),
     refreshKnowledge: () => knowledgeIndex.refresh(),
     retryCapture: (taskId, options) => capture.retry(taskId, options),
     applySettings,

@@ -15,11 +15,18 @@
 
 import { queryTerms, tokenize } from './tokenize.js'
 import { hotRecord } from './cache-records.js'
+import { tryLexicalRebuild } from './lexical-rebuild.js'
 
 const K1 = 1.2
 const B = 0.75
+const MIN_WASM_RECORDS = 512
 const isUint8Or16 = values => values instanceof Uint8Array || values instanceof Uint16Array
 const isPackedUnsigned = values => isUint8Or16(values) || values instanceof Uint32Array
+
+function indexText(record) {
+  if (record === null || typeof record !== 'object' || typeof record.id !== 'string') return null
+  return `${record.content ?? ''} ${Array.isArray(record.tags) ? record.tags.join(' ') : ''} ${record.topic ?? ''}`
+}
 
 export class MemoryIndex {
   #slots = []
@@ -39,13 +46,32 @@ export class MemoryIndex {
   #encodeTerm = null
   #totalLength = 0
   #stalePostings = 0
+  #accelerateRebuild
+  #rebuildBackend = null
+
+  constructor({ accelerateRebuild = false } = {}) {
+    this.#accelerateRebuild = accelerateRebuild
+  }
 
   get size() {
     return this.#slotById.size
   }
 
+  get rebuildBackend() {
+    return this.#rebuildBackend
+  }
+
   /** Replace the whole index with the given records. */
   rebuild(records) {
+    this.#rebuildBackend = 'javascript'
+    if (this.#accelerateRebuild && this.#encodeTerm === null && Array.isArray(records) && records.length >= MIN_WASM_RECORDS) {
+      const packed = tryLexicalRebuild(records, indexText)
+      if (packed !== null) {
+        this.restore(packed)
+        this.#rebuildBackend = 'rust-wasm'
+        return this
+      }
+    }
     this.#recordAt = this.#hotAt = null
     this.#slots = []
     this.#hotSlots = []
@@ -97,9 +123,21 @@ export class MemoryIndex {
       const extra = this.#postings.get(i)
       if (extra !== undefined) { slots.set(extra.slots, at); freqs.set(extra.freqs, at) }
     }
+    return this.#snapshot({ offsets: docOffsets, terms: docTerms, freqs: docFreqs }, { offsets, slots, freqs })
+  }
+
+  /** Read directly from packed tables during synchronous cache serialization. */
+  cacheSnapshot() {
+    if (this.#packedDocs !== null && this.#packedPostings !== null &&
+        this.#docTerms.length === 0 && this.#stalePostings === 0) {
+      return this.#snapshot(this.#packedDocs, this.#packedPostings)
+    }
+    return this.snapshot()
+  }
+
+  #snapshot(docs, postings) {
     return { slots: this.#recordAt ? this.#slots.map(slot => this.#record(slot)) : this.#slots, lengths: this.#lengths, slotById: this.#slotById,
-      termIds: this.#termIds, termNames: this.#termNames, df: this.#df, totalLength: this.#totalLength,
-      docs: { offsets: docOffsets, terms: docTerms, freqs: docFreqs }, postings: { offsets, slots, freqs } }
+      termIds: this.#termIds, termNames: this.#termNames, df: this.#df, totalLength: this.#totalLength, docs, postings }
   }
 
   /** Restore only data produced by snapshot(); callers validate its authority. */
@@ -116,9 +154,9 @@ export class MemoryIndex {
       throw new Error('invalid derived index')
     }
     this.#slots = data.slots
-    this.#hotSlots = data.slots.slice()
     this.#recordAt = data.recordAt ?? null
     this.#hotAt = data.hotAt ?? null
+    this.#hotSlots = this.#recordAt ? data.slots.slice() : data.slots.map(hotRecord)
     this.#encodeTerm = data.encodeTerm ?? null
     this.#lengths = data.lengths
     this.#slotById = data.slotById
@@ -163,8 +201,8 @@ export class MemoryIndex {
   }
 
   #add(record) {
-    if (record === null || typeof record !== 'object' || typeof record.id !== 'string') return this
-    const text = `${record.content ?? ''} ${Array.isArray(record.tags) ? record.tags.join(' ') : ''} ${record.topic ?? ''}`
+    const text = indexText(record)
+    if (text === null) return this
     const tokens = tokenize(text)
     const frequencies = new Map()
     for (const token of tokens) {

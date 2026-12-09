@@ -20,11 +20,11 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   statSync,
   unlinkSync,
-  writeSync,
 } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { gunzipSync, gzipSync } from 'node:zlib'
@@ -32,7 +32,7 @@ import { dirname, join } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 import { nextRevision } from './records.js'
-import { atomicWritePrivate, syncDirectory, truncateFile } from './persistence.js'
+import { atomicWritePrivate, syncDirectory, truncateFile, withFileLock, writeAll } from './persistence.js'
 import { readRevocationLedger, revocationKey } from './revocation-ledger.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { normalizeClientTimeZone, sourceEventSequence, sourceEventTime } from './source-time.js'
@@ -48,10 +48,32 @@ export const REPLACEMENTS_FILE = 'capture-replacements.jsonl'
 export const TASK_STATUSES = Object.freeze(['pending', 'running', 'done', 'partial', 'failed', 'unknown', 'skipped'])
 export const CALL_STATES = Object.freeze(['not-sent', 'requested', 'completed', 'failed', 'unknown'])
 const TASKS_COMPACT_BYTES = 512 * 1024
+const TASKS_COMPACT_REVISIONS = 128
 const SOURCE_ID_PATTERN = /^src_[a-f0-9]{24}$/u
 const TASK_ID_PATTERN = /^cap_[a-f0-9]{24}$/u
 const TURN_ID_PATTERN = /^turn_[a-f0-9]{24}$/u
 const REPLACEMENT_ID_PATTERN = /^rep_[a-f0-9]{24}$/u
+const LEDGERS = [
+  ['tasks', TASKS_FILE, TASK_ID_PATTERN],
+  ['turns', TURNS_FILE, TURN_ID_PATTERN],
+  ['replacements', REPLACEMENTS_FILE, REPLACEMENT_ID_PATTERN],
+]
+const writerIndexes = new Map()
+
+function journalStamp(info) {
+  return info?.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null
+}
+
+function journalFileStamp(file) {
+  try { return journalStamp(statSync(file, { bigint: true, throwIfNoEntry: false })) }
+  catch { return null }
+}
+
+function rememberWriterIndex(file, index) {
+  writerIndexes.delete(file)
+  if (index !== null) writerIndexes.set(file, index)
+  if (writerIndexes.size > 2) writerIndexes.delete(writerIndexes.keys().next().value)
+}
 
 function hash(value) {
   return createHash('sha256').update(String(value)).digest('hex')
@@ -70,27 +92,13 @@ function fsyncDir(dir) {
   }
 }
 
-/** Write every byte, resuming at the returned byte offset on a legal short write. */
-function writeAllSync(fd, content) {
-  const buffer = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8')
-  let offset = 0
-  while (offset < buffer.length) {
-    const written = writeSync(fd, buffer, offset, buffer.length - offset)
-    if (!Number.isInteger(written) || written <= 0) {
-      throw new Error(`short write made no progress at byte ${offset}/${buffer.length}`)
-    }
-    offset += written
-  }
-  return buffer.length
-}
-
-function writeAtomic(file, content) {
+function writeAtomic(file, content, syncParent = true) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const temp = `${file}.tmp`
   const fd = openSync(temp, 'w', 0o600)
   let complete = false
   try {
-    writeAllSync(fd, content)
+    writeAll(fd, content)
     fsyncSync(fd)
     complete = true
   } finally {
@@ -100,22 +108,42 @@ function writeAtomic(file, content) {
     }
   }
   renameSync(temp, file)
-  fsyncDir(dirname(file))
+  if (syncParent) fsyncDir(dirname(file))
 }
 
-function appendDurable(file, value) {
+function withJournalWriter(file, callback) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  const fd = openSync(file, 'a', 0o600)
-  let start = 0
+  return withFileLock(file + '.lock', callback)
+}
+
+// The caller owns the journal lock across read, append and any rollback.
+function appendDurable(file, value) {
+  const fd = openSync(file, 'a+', 0o600)
+  let start
   try {
-    start = fstatSync(fd).size
-    writeAllSync(fd, `${JSON.stringify(value)}\n`)
+    const before = fstatSync(fd, { bigint: true })
+    const size = Number(before.size)
+    const tail = Buffer.alloc(1)
+    if (size > 0 && readSync(fd, tail, 0, 1, size - 1) !== 1) throw new Error('could not read the journal boundary')
+    const separator = size > 0 && tail[0] !== 0x0a ? '\n' : ''
+    const line = JSON.stringify(value)
+    start = size
+    writeAll(fd, `${separator}${line}\n`)
     fsyncSync(fd)
+    const length = Buffer.byteLength(line), offset = start + separator.length
+    // Index bookkeeping is optional once the append is durable.
+    try {
+      const after = fstatSync(fd, { bigint: true })
+      return after.size === BigInt(offset + length + 1)
+        ? { before: journalStamp(before), after: journalStamp(after), offset, length } : null
+    } catch { return null }
   } catch (error) {
     // Never leave a partial journal line that could be mistaken for a task
     // identity; roll back to the pre-append byte offset.
-    try { truncateFile(file, start) }
-    catch (rollback) { error.rollbackFailed = rollback?.code ?? 'unknown' }
+    if (start !== undefined) {
+      try { truncateFile(file, start) }
+      catch (rollback) { error.rollbackFailed = rollback?.code ?? 'unknown' }
+    }
     throw error
   } finally {
     closeSync(fd)
@@ -188,6 +216,25 @@ export function someRecordSource(record, matches) {
  * @returns {{ id: string, sessionId: string, messageId: string | null, role: string, at: number, chars: number, identityKind: string }}
  */
 export function saveSource(root, input) {
+  return persistSource(root, input)
+}
+
+/** Durably publish a turn's verified sources before the intake can reference them. */
+export function saveTurnSources(root, inputs) {
+  const batch = { dirty: false }
+  try {
+    return inputs.map(input => {
+      try { return canReadSource(root, input.id) ? { source: persistSource(root, input, batch) } : {} }
+      catch (error) { return { error } }
+    })
+  } finally {
+    // Each gzip was synced before its metadata became visible. The last
+    // directory sync covers any metadata not already covered by the next gzip.
+    if (batch.dirty) fsyncDir(sourceDir(root))
+  }
+}
+
+function persistSource(root, input, batch) {
   const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : ''
   const text = typeof input?.text === 'string' ? input.text : ''
   const role = input?.role === 'user' ? 'user' : 'assistant'
@@ -224,7 +271,8 @@ export function saveSource(root, input) {
       try { unlinkSync(gzipFile) } catch { /* best effort */ }
       throw new Error('source gzip write-back verification failed')
     }
-    writeAtomic(file, `${JSON.stringify(payload)}\n`)
+    writeAtomic(file, `${JSON.stringify(payload)}\n`, batch === undefined)
+    if (batch) batch.dirty = true
   }
   const back = readSource(root, id)
   if (back === null || back.text !== text) throw new Error('source read-back verification failed')
@@ -379,58 +427,124 @@ function tasksPath(root) {
   return join(captureDir(root), TASKS_FILE)
 }
 
-function compactTasks(file) {
-  let size
-  try {
-    size = statSync(file).size
-  } catch {
-    return
-  }
-  if (size <= TASKS_COMPACT_BYTES) return
-  const { map } = readJournal(file, TASK_ID_PATTERN)
-  const lines = [...map.values()].map((task) => JSON.stringify(task)).join('\n')
-  if (lines !== '') writeAtomic(file, `${lines}\n`)
+function compactJournal(file, { map, corrupt }) {
+  // An unreadable consent row may contain a no-save decision. Keep corrupt
+  // lines visible for verification instead of treating them as permission.
+  if (corrupt > 0 || map.size === 0) return false
+  const lines = [...map.values()].map(row => JSON.stringify(row)).join('\n')
+  writeAtomic(file, `${lines}\n`)
+  return true
 }
 
 /** Read a JSONL journal, tracking corrupt lines instead of pretending it is complete. */
-function readJournal(file, pattern, strict = false) {
+function readJournal(file, pattern, strict = false, locations) {
   const map = new Map()
   let corrupt = 0
-  let text
+  let superseded = 0
+  let bytes
   try {
-    text = readFileSync(file, 'utf8')
+    bytes = readFileSync(file, locations === undefined ? 'utf8' : undefined)
   } catch (error) {
     if (strict && error?.code !== 'ENOENT') throw error
-    return { map, corrupt }
+    return { map, corrupt, superseded, readable: error?.code === 'ENOENT' }
   }
-  for (const line of text.split('\n')) {
-    if (line.trim() === '') continue
+  function addLine(line, offset, length) {
+    if (line.trim() === '') return
     try {
       const value = JSON.parse(line)
       if (value === null || typeof value !== 'object' || typeof value.id !== 'string' || !pattern.test(value.id)) {
         corrupt += 1
-        continue
+        return
       }
       const current = map.get(value.id)
-      if (current === undefined || (value.revision ?? 1) >= (current.revision ?? 1)) map.set(value.id, value)
+      if (current !== undefined) superseded++
+      if (current === undefined || (value.revision ?? 1) >= (current.revision ?? 1)) {
+        map.set(value.id, value)
+        locations?.set(value.id, { offset, length })
+      }
     } catch {
       corrupt += 1
     }
   }
-  return { map, corrupt }
+  if (typeof bytes === 'string') {
+    for (const line of bytes.split('\n')) addLine(line)
+  } else {
+    for (let offset = 0; offset < bytes.length;) {
+      const next = bytes.indexOf(10, offset)
+      const end = next === -1 ? bytes.length : next
+      addLine(bytes.toString('utf8', offset, end), offset, end - offset)
+      offset = end + 1
+    }
+  }
+  return { map, corrupt, superseded, readable: true }
 }
 
-/** Journal health for the panel; corrupt lines are visible instead of silently dropped. */
-export function captureJournalHealth(root) {
-  const { corrupt } = readJournal(tasksPath(root), TASK_ID_PATTERN)
-  return { corruptTasks: corrupt }
+function readIndexedRevision(file, id, stamp, { offset, length }) {
+  let fd
+  try {
+    fd = openSync(file, 'r')
+    if (journalStamp(fstatSync(fd, { bigint: true })) !== stamp) return null
+    const bytes = Buffer.alloc(length)
+    for (let done = 0; done < length;) {
+      const count = readSync(fd, bytes, done, length - done, offset + done)
+      if (count === 0) return null
+      done += count
+    }
+    const row = JSON.parse(bytes.toString('utf8'))
+    return row?.id === id && journalStamp(fstatSync(fd, { bigint: true })) === stamp ? row : null
+  } catch { return null }
+  finally { if (fd !== undefined) closeSync(fd) }
 }
+
+/** Under the writer lock, reuse offsets only for the same journal bytes. */
+function locateWriteRevision(file, pattern, id) {
+  const stamp = journalFileStamp(file)
+  const cached = writerIndexes.get(file)
+  if (stamp !== null && cached?.stamp === stamp) {
+    const location = cached.locations.get(id)
+    if (location === undefined) return { index: cached, previous: undefined }
+    const previous = readIndexedRevision(file, id, stamp, location)
+    if (previous !== null) return { index: cached, previous }
+  }
+  const locations = new Map()
+  const scan = readJournal(file, pattern, true, locations)
+  const index = { stamp: journalFileStamp(file) === stamp ? stamp : null, locations,
+    corrupt: scan.corrupt, superseded: scan.superseded }
+  rememberWriterIndex(file, index.stamp === null ? null : index)
+  return { index, previous: scan.map.get(id), scan }
+}
+
+/** Identify the sources of a panel snapshot, including atomic replacements and same-size edits. */
+export function captureLedgerVersion(root) {
+  const stamps = []
+  try {
+    for (const [, name] of LEDGERS) {
+      const info = statSync(join(captureDir(root), name), { bigint: true, throwIfNoEntry: false })
+      if (info && !info.isFile()) return null
+      stamps.push(info ? journalStamp(info) : '-')
+    }
+  } catch { return null }
+  return stamps.join('/')
+}
+
+const sortedTasks = map => [...map.values()].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
 
 /** All latest task revisions, oldest first. */
 export function readCaptureTasks(root) {
-  const file = tasksPath(root)
-  return [...readJournal(file, TASK_ID_PATTERN).map.values()]
-    .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+  return sortedTasks(readJournal(tasksPath(root), TASK_ID_PATTERN).map)
+}
+
+/** Read each ledger needed for the panel once, sharing counts with storage reporting. */
+export function readCapturePanelJournals(root, verifiedSources) {
+  const journals = Object.fromEntries(LEDGERS.filter(([key]) => verifiedSources || key !== 'replacements')
+    .map(([key, name, pattern]) => [key, readJournal(join(captureDir(root), name), pattern)]))
+  const { tasks, turns } = journals
+  return {
+    tasks: sortedTasks(tasks.map), corruptTasks: tasks.corrupt,
+    intakes: { intakes: [...turns.map.values()], corrupt: turns.corrupt },
+    storage: verifiedSources ? captureStorageStatus(root, verifiedSources, journals) : null,
+    readable: Object.values(journals).every(journal => journal.readable),
+  }
 }
 
 /** Distinguish missing evidence from unreadable evidence when freezing a backup. */
@@ -441,9 +555,13 @@ export function readCaptureTaskJournal(root) {
 
 /** Remove denied text from every saved revision while keeping its call receipt. */
 export function retireRestoredCaptureTasks(root, denied) {
-  const ids = new Set()
-  if (!denied.size) return ids
   const file = tasksPath(root)
+  if (!denied.size || !statSync(file, { throwIfNoEntry: false })) return new Set()
+  return withJournalWriter(file, () => retireDeniedTaskRows(file, denied))
+}
+
+function retireDeniedTaskRows(file, denied) {
+  const ids = new Set()
   let text
   try { text = readFileSync(file, 'utf8') }
   catch (error) { if (error?.code === 'ENOENT') return ids; throw error }
@@ -487,26 +605,39 @@ export function captureTaskIdOf(input) {
 }
 
 /** Append a new task revision (full object) durably. */
-export function writeCaptureTask(root, task) {
-  const file = tasksPath(root)
-  compactTasks(file)
-  const previous = readJournal(file, TASK_ID_PATTERN).map.get(task.id)
-  const next = {
-    ...task,
-    revision: previous === undefined ? 1 : (previous.revision ?? 1) + 1,
-    createdAt: previous?.createdAt ?? task.createdAt ?? Date.now(),
-    updatedAt: Date.now(),
-  }
-  appendDurable(file, next)
-  return next
+export function writeCaptureTask(root, task, options) {
+  return writeTimedRevision(tasksPath(root), TASK_ID_PATTERN, task, options)
 }
 
 /** Update task fields by id; a missing task is an error. */
-export function updateCaptureTask(root, id, patch) {
+export function updateCaptureTask(root, id, patch, options) {
   if (typeof id !== 'string' || !TASK_ID_PATTERN.test(id)) throw new Error('invalid capture task id')
-  const current = readJournal(tasksPath(root), TASK_ID_PATTERN).map.get(id)
-  if (current === undefined) throw new Error('capture task not found')
-  return writeCaptureTask(root, { ...current, ...patch, id })
+  return writeTimedRevision(tasksPath(root), TASK_ID_PATTERN, { ...patch, id }, { ...options, merge: true })
+}
+
+function writeTimedRevision(file, pattern, row, { merge = false, expectedRevision, ifAbsent = false } = {}) {
+  return withJournalWriter(file, () => {
+    const { index, previous, scan } = locateWriteRevision(file, pattern, row.id)
+    if (merge && previous === undefined) throw new Error(pattern === TASK_ID_PATTERN ? 'capture task not found' : 'capture turn intake not found')
+    if (expectedRevision !== undefined && (previous?.revision ?? 1) !== expectedRevision) return null
+    if (ifAbsent && previous !== undefined) return previous
+    if (pattern === TASK_ID_PATTERN && index.corrupt === 0 && index.superseded >= TASKS_COMPACT_REVISIONS &&
+        statSync(file).size > TASKS_COMPACT_BYTES && compactJournal(file, scan ?? readJournal(file, pattern, true))) {
+      index.stamp = null
+    }
+    const now = Date.now()
+    const next = { ...(merge ? previous : {}), ...row,
+      revision: previous === undefined ? 1 : (previous.revision ?? 1) + 1,
+      createdAt: previous?.createdAt ?? row.createdAt ?? now, updatedAt: now }
+    const written = appendDurable(file, next)
+    if (index.stamp !== null && written?.before === index.stamp && written.after !== null) {
+      index.stamp = written.after
+      index.locations.set(next.id, { offset: written.offset, length: written.length })
+      if (previous !== undefined) index.superseded++
+      rememberWriterIndex(file, index)
+    } else rememberWriterIndex(file, null)
+    return next
+  })
 }
 
 /** Deterministic turn-intake id from its sources. */
@@ -516,16 +647,7 @@ export function turnIdOf(input) {
 
 /** Persist an accepted turn synchronously, before any async route/segmentation. */
 export function writeTurnIntake(root, intake) {
-  const file = join(captureDir(root), TURNS_FILE)
-  const previous = readJournal(file, TURN_ID_PATTERN).map.get(intake.id)
-  const next = {
-    ...intake,
-    revision: previous === undefined ? 1 : (previous.revision ?? 1) + 1,
-    createdAt: previous?.createdAt ?? intake.createdAt ?? Date.now(),
-    updatedAt: Date.now(),
-  }
-  appendDurable(file, next)
-  return next
+  return writeTimedRevision(join(captureDir(root), TURNS_FILE), TURN_ID_PATTERN, intake)
 }
 
 /** Latest turn intakes, oldest first, plus corrupt-line count. */
@@ -554,10 +676,7 @@ export function noSaveSourceIds(intakes) {
 /** Update one intake status durably. */
 export function updateTurnIntake(root, id, patch) {
   if (typeof id !== 'string' || !TURN_ID_PATTERN.test(id)) throw new Error('invalid capture turn id')
-  const file = join(captureDir(root), TURNS_FILE)
-  const current = readJournal(file, TURN_ID_PATTERN).map.get(id)
-  if (current === undefined) throw new Error('capture turn intake not found')
-  return writeTurnIntake(root, { ...current, ...patch, id })
+  return writeTimedRevision(join(captureDir(root), TURNS_FILE), TURN_ID_PATTERN, { ...patch, id }, { merge: true })
 }
 
 /** Deterministic supersede intent id. */
@@ -568,10 +687,12 @@ export function replacementIdOf(oldId, newId) {
 /** Persist the intent to replace `oldId` with `newId` before appending either. */
 export function writeReplacementIntent(root, intent) {
   const file = join(captureDir(root), REPLACEMENTS_FILE)
-  const previous = readJournal(file, REPLACEMENT_ID_PATTERN).map.get(intent.id)
-  const next = { ...intent, status: intent.status ?? 'pending', revision: (previous?.revision ?? 0) + 1 }
-  appendDurable(file, next)
-  return next
+  return withJournalWriter(file, () => {
+    const previous = readJournal(file, REPLACEMENT_ID_PATTERN, true).map.get(intent.id)
+    const next = { ...intent, status: intent.status ?? 'pending', revision: (previous?.revision ?? 0) + 1 }
+    appendDurable(file, next)
+    return next
+  })
 }
 
 /** Latest supersede intents. */
@@ -656,7 +777,13 @@ export function recoverCaptureTasks(root) {
       continue
     }
     if (task.status !== 'running') continue
-    if (typeof task.resultText === 'string') {
+    if (['requested', 'unknown'].includes(task.callState)) {
+      updateCaptureTask(root, task.id, {
+        status: 'unknown',
+        callState: 'unknown',
+        reason: '提取请求发送后进程退出，结果未知；请确认后手动重试',
+      })
+    } else if (typeof task.resultText === 'string') {
       updateCaptureTask(root, task.id, {
         status: 'pending',
         callState: 'completed',
@@ -668,12 +795,6 @@ export function recoverCaptureTasks(root) {
         status: 'unknown',
         callState: 'unknown',
         reason: '模型已结束但结果未持久化，无法自动重放；请人工确认后重试',
-      })
-    } else if (task.callState === 'requested') {
-      updateCaptureTask(root, task.id, {
-        status: 'unknown',
-        callState: 'unknown',
-        reason: '提取请求发送后进程退出，结果未知；请确认后手动重试',
       })
     } else {
       updateCaptureTask(root, task.id, { status: 'pending', callState: 'not-sent', reason: '进程重启时尚未发送请求' })
@@ -788,7 +909,7 @@ export async function compressCaptureSourcesInBatches(root, shouldContinue) {
 }
 
 /** Observable capture-storage footprint; no source text is returned. */
-export function captureStorageStatus(root, verifiedSources) {
+export function captureStorageStatus(root, verifiedSources, journals = {}) {
   const status = { sources: { count: 0, bytes: 0, ...verifiedSources }, tasks: 0, turns: 0, replacements: 0, bytes: 0 }
   const dir = sourceDir(root)
   if (verifiedSources === undefined && existsSync(dir)) {
@@ -808,14 +929,10 @@ export function captureStorageStatus(root, verifiedSources) {
       }
     }
   }
-  const entries = [
-    ['tasks', tasksPath(root)],
-    ['turns', join(captureDir(root), TURNS_FILE)],
-    ['replacements', join(captureDir(root), REPLACEMENTS_FILE)],
-  ]
-  for (const [key, file] of entries) {
+  for (const [key, name, pattern] of LEDGERS) {
+    const file = join(captureDir(root), name)
     try {
-      status[key] = readJournal(file, key === 'tasks' ? TASK_ID_PATTERN : key === 'turns' ? TURN_ID_PATTERN : REPLACEMENT_ID_PATTERN).map.size
+      status[key] = (journals[key] ?? readJournal(file, pattern)).map.size
       status.bytes += statSync(file).size
     } catch {
       // Missing ledgers count as zero.
@@ -827,22 +944,17 @@ export function captureStorageStatus(root, verifiedSources) {
 
 /** Compact append-only ledgers while preserving the latest revision per id. */
 export function compactCaptureLedgers(root) {
-  const entries = [
-    [join(captureDir(root), TURNS_FILE), TURN_ID_PATTERN, 256 * 1024],
-    [join(captureDir(root), REPLACEMENTS_FILE), REPLACEMENT_ID_PATTERN, 256 * 1024],
-  ]
   let compacted = 0
-  for (const [file, pattern, threshold] of entries) {
+  for (const [key, name, pattern] of LEDGERS) {
+    const file = join(captureDir(root), name)
+    const threshold = key === 'tasks' ? TASKS_COMPACT_BYTES : 256 * 1024
     try {
       if (statSync(file).size <= threshold) continue
-      const { map } = readJournal(file, pattern)
-      const lines = [...map.values()].map((value) => JSON.stringify(value)).join('\n')
-      if (lines !== '') writeAtomic(file, `${lines}\n`)
-      compacted += 1
+      const changed = withJournalWriter(file, () => compactJournal(file, readJournal(file, pattern, true)))
+      if (changed && key !== 'tasks') compacted++
     } catch {
       // Missing or unreadable ledgers are left untouched.
     }
   }
-  compactTasks(tasksPath(root))
   return compacted
 }

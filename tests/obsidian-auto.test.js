@@ -52,6 +52,37 @@ test('automatic reconciliation imports and exports only changed content, includi
  assert.equal(existsSync(c.file),false)
 })
 
+test('organizing source files preserves the raw bytes and keeps nested notes in incremental sync', async t => {
+  const c = setup(t)
+  c.config.autoSync = false
+  await c.sync.run()
+  const unowned = join(c.vault, c.config.folder, '私人草稿.md')
+  const moved = join(c.vault, c.config.folder, '原始记录', c.record.id + '.md')
+  const initial = readFileSync(c.file)
+  writeFileSync(unowned, '我的私人笔记。\n')
+  const result = await c.sync.run({ organizeSourceNotes: true })
+  assert.deepEqual(result.errors, [])
+  assert.equal(result.movedSourceNotes, 1)
+  assert.equal(existsSync(c.file), false)
+  assert.deepEqual(readFileSync(moved), initial)
+  assert.equal(readFileSync(unowned, 'utf8'), '我的私人笔记。\n')
+  const revision = c.record.revision
+  assert.equal(c.store.find(c.record.id).revision, revision)
+  writeFileSync(moved, readFileSync(moved, 'utf8').replace('原始事实 12345', '新位置修改 24680'))
+  const changed = await c.sync.run({ fullScan: false, files: ['原始记录/' + c.record.id + '.md'] })
+  assert.equal(changed.mode, 'incremental')
+  assert.equal(changed.imported, 1)
+  assert.equal(c.store.find(c.record.id).content, '新位置修改 24680')
+  c.sync.dispose()
+  const next = c.make()
+  t.after(() => next.dispose())
+  assert.deepEqual((await next.run()).errors, [])
+  assert.equal(existsSync(c.file), false)
+  const newRecord = c.store.write({ kind: 'fact', scope: 'global', content: '整理后新增的记录。' }).record
+  await next.run({ fullScan: false, recordIds: [newRecord.id] })
+  assert.ok(existsSync(join(c.vault, c.config.folder, '原始记录', newRecord.id + '.md')))
+})
+
 test('a legacy memory imported from JSON still syncs with its original ID',async t=>{
  const c=setup(t), id='mem_legacy_v1'
  const old={...c.record,id,content:'迁移前的记忆正文。'}
@@ -871,8 +902,8 @@ test('a different writer can revoke memory before either the note or reading pag
 test('reading watcher repairs an edited generated page and a full scan restores a missing page',async t=>{
  const c=setup(t);await c.sync.run()
  const home=join(c.vault,c.config.folder,'阅读','首页.md')
- writeFileSync(home,readFileSync(home,'utf8').replace('先按用途阅读','手动改过的首页标题'))
- await waitFor(()=>readFileSync(home,'utf8').includes('先按用途阅读'))
+ writeFileSync(home,readFileSync(home,'utf8').replace('|按类型查看]]','|手动改过的首页标题]]'))
+ await waitFor(()=>readFileSync(home,'utf8').includes('|按类型查看]]'))
  const copies=readdirSync(join(c.vault,c.config.folder,'阅读','手动修改'))
  assert.equal(copies.length,1)
  assert.ok(readFileSync(join(c.vault,c.config.folder,'阅读','手动修改',copies[0]),'utf8').includes('手动改过的首页标题'))
@@ -899,12 +930,12 @@ test('a directory-only reading event after a generated write preserves the user 
  const reading = join(c.vault, c.config.folder, '阅读')
  const home = join(reading, '首页.md')
  const baseline = readFileSync(home, 'utf8')
- const edit = baseline.replace('先按用途阅读', '未附文件名的修改')
+ const edit = baseline.replace('|按类型查看]]', '|未附文件名的修改]]')
  assert.notEqual(edit, baseline)
  assert.ok(callbacks.has(reading))
  writeFileSync(home, edit)
  callbacks.get(reading)('change', null)
- await waitFor(() => !sync.status().running && readFileSync(home, 'utf8').includes('先按用途阅读'))
+ await waitFor(() => !sync.status().running && readFileSync(home, 'utf8').includes('|按类型查看]]'))
  const copies = readdirSync(join(reading, '手动修改'))
  assert.equal(copies.length, 1)
  assert.equal(readFileSync(join(reading, '手动修改', copies[0]), 'utf8'), edit)
@@ -916,7 +947,7 @@ test('a named reading edit only audits the affected page', async t => {
  const c = setup(t), { sync, callbacks } = observeWatchers(t, c)
  await sync.run()
  const dir = join(c.vault, c.config.folder), reading = join(dir, '阅读'), home = join(reading, '首页.md')
- const baseline = readFileSync(home, 'utf8'), edited = baseline.replace('先按用途阅读', '从阅读页补充的标题')
+ const baseline = readFileSync(home, 'utf8'), edited = baseline.replace('|按类型查看]]', '|从阅读页补充的标题]]')
  const opened = new Set(), read = sync.existingText.bind(sync)
  sync.existingText = file => {
   opened.add(relative(dir, file).split(sep).join('/'))
@@ -958,7 +989,7 @@ test('moving reading directories repairs the canonical pages and rebinds subsequ
  assert.equal(readFileSync(join(savedReading, '首页.md'), 'utf8'), homeBefore)
  oldReadingWatcher('change', null)
  assert.equal(sync.status().pendingFiles, 0)
- const edited = homeBefore.replace('先按用途阅读', '重绑后仍能同步')
+ const edited = homeBefore.replace('|按类型查看]]', '|重绑后仍能同步]]')
  writeFileSync(home, edited)
  callbacks.get(reading)('change', '首页.md')
  await waitFor(() => !sync.status().running && readFileSync(home, 'utf8').includes('查看手动版本'))

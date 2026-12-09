@@ -32,7 +32,8 @@ import { hasKnowledgeLink, knowledgeLineageAllowed, withKnowledgeWriter } from '
 import { isValidProjectKey } from './paths.js'
 import { buildRecord, isValidMemoryId, MEMORY_KINDS, MEMORY_STATUSES, nextRevision } from './records.js'
 import { MemoryStore } from './store.js'
-import { noteDigest, obsidianSyncStateFile, readExportedKnowledge, serializeMemory, writeExportedKnowledge } from './obsidian-note.js'
+import { hasObsidianSourceFolder, noteDigest, OBSIDIAN_SOURCE_FOLDER, obsidianSyncStateFile, readExportedKnowledge,
+  serializeMemory, writeExportedKnowledge } from './obsidian-note.js'
 export { serializeMemory } from './obsidian-note.js'
 
 export const DEFAULT_FOLDER = 'DSH Memory'
@@ -78,16 +79,33 @@ function writeAtomic(file, content) {
   renameSync(temp, file)
 }
 
+function listMemoryNotePaths(dir, organized) {
+  const namesIn = (folder, prefix) => readdirSync(folder, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.md') && !entry.name.startsWith('_'))
+    .map(entry => prefix + entry.name)
+  const names = namesIn(dir, '')
+  if (organized) names.push(...namesIn(join(dir, OBSIDIAN_SOURCE_FOLDER), OBSIDIAN_SOURCE_FOLDER + '/'))
+  return names
+}
+
 /** Export current memories to `<vault>/<folder>`; returns counts + directory. */
 export function exportToObsidian(options) {
   const { store } = options
   const { dir } = resolveObsidianTarget(options.vaultPath, options.folder)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const records = store.listAll().filter((record) => record.status !== 'deleted')
+  const organized = hasObsidianSourceFolder(dir)
+  const seen = new Map()
+  if (organized) for (const file of listMemoryNotePaths(dir, true)) {
+    const data = parseMemoryNote(readFileSync(join(dir, file), 'utf8'))?.data
+    if (data?.dsh_memory !== true || !isValidMemoryId(data.id)) continue
+    if (seen.has(data.id)) throw new Error('多个笔记使用相同记忆 id')
+    seen.set(data.id, file)
+  }
   let written = 0
   let skipped = 0
   for (const record of records) {
-    const file = join(dir, `${record.id}.md`)
+    const file = join(dir, seen.get(record.id) ?? (organized ? `${OBSIDIAN_SOURCE_FOLDER}/${record.id}.md` : `${record.id}.md`))
     const content = serializeMemory(record)
     let existing = null
     try {
@@ -113,7 +131,7 @@ export function importFromObsidian(options) {
   const { dir } = resolveObsidianTarget(options.vaultPath, options.folder)
   if (!existsSync(dir)) throw new Error('Obsidian folder does not exist; export first')
   const dryRun = options.dryRun === true
-  const files = readdirSync(dir).filter((name) => name.endsWith('.md') && !name.startsWith('_'))
+  const files = listMemoryNotePaths(dir, hasObsidianSourceFolder(dir))
   const authority = new Map(store.listAll({ includeDeleted: true }).map(record => [record.id, record]))
   const purged = store.purgedIds()
   let imported = 0

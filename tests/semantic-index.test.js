@@ -109,6 +109,30 @@ test('semantic candidate limits apply independently after each query’s eligibi
   assert.equal(index.status().indexed, 31, 'date filtering leaves cached vectors available to future requests')
 })
 
+test('a slow local embedding batch preserves earlier results and checks the last query', async t => {
+  const { root, key, record } = fixture(t)
+  const model = engine()
+  const embed = model.embed.bind(model), batches = []
+  model.embed = async (texts, mode) => {
+    if (mode === 'query') {
+      batches.push(texts)
+      if (texts.includes('question 16')) await new Promise(resolve => setTimeout(resolve, 120))
+    }
+    return embed(texts)
+  }
+  const index = new SemanticRecallIndex(root, { engine: model })
+  t.after(() => index.dispose())
+  await index.search(['warm-up'], [record], { projectKey: key })
+  await index.settle()
+  batches.length = 0
+  const queries = Array.from({ length: 38 }, (_, index) => 'question ' + index)
+  const results = await index.search(queries, [record], { projectKey: key, waitMs: 60 })
+  assert.deepEqual(batches.flat(), queries)
+  assert.equal(results.at(0)[0]?.record.id, record.id)
+  assert.deepEqual(results[16], [])
+  assert.equal(results.at(-1)[0]?.record.id, record.id)
+})
+
 test('dated subsets reuse vectors across restart and leave complete authority reconciliation intact', async t => {
   const { root, key, record } = fixture(t)
   const other = { ...record, id: 'mem_later', content: 'This record applies to a different period.' }

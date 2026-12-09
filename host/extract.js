@@ -12,10 +12,17 @@
 import { normalizeContent } from './records.js'
 
 export const MAX_MEMORIES_PER_PASS = 4
+const MAX_MEMORIES_PER_SCOPED_COMPLETION = 20
 export const MAX_EXISTING = 6
 export const MAX_EXISTING_CONTENT_CHARS = 80
 
-const RULES = `你是记忆抽取器。从对话中提取跨会话仍有价值的信息，只输出 JSON。
+export function extractionItemLimit(value) {
+  if (value === null) return Infinity
+  return Number.isSafeInteger(value)
+    ? Math.min(MAX_MEMORIES_PER_SCOPED_COMPLETION, Math.max(MAX_MEMORIES_PER_PASS, value)) : MAX_MEMORIES_PER_PASS
+}
+
+const extractionRules = maxItems => `你是记忆抽取器。从对话中提取跨会话仍有价值的信息，只输出 JSON。
 
 类型：preference（用户稳定偏好/习惯）、fact（项目/技术事实、约束、环境）、decision（已做出的选择及理由）、episode（任务中可复用的教训）。
 不保存：一次性细节、未确认猜测、助手建议、敏感信息（密钥/密码/证件）、与已有记忆完全重复的内容。
@@ -31,8 +38,8 @@ const RULES = `你是记忆抽取器。从对话中提取跨会话仍有价值�
 - 普通聊天里的确定决定也要保存。用户明确说出的决定、变更原因、否定和条件一起保留；只提到决定就不补理由。每条用 quotes 列出最多三段支持 content 的用户原句（sourceId 和逐字 text），不要改写引文，不截掉否定或条件。不同对象的配置分别存，不因词相似而覆盖。改值应 SUPERSEDE，只有原值继续成立的补充才 UPDATE。
 - quoted 为 true 表示内容来自引用/转述，不是用户直接确认。
 - topic 是 2–8 字主题标签，没有就留空字符串。
-- 最多输出 4 条，宁少勿多；只输出 JSON，不要解释，不要 markdown 代码块。
-- complete=true 仅当本段所有可记信息都已输出、没有遗漏；恰好 4 条但确已完整也必须为 true。还有未输出内容时 complete=false。
+- ${Number.isFinite(maxItems) ? `最多输出 ${maxItems} 条。` : '逐条输出本段所有有依据、值得长期保存的独立信息。'}只输出 JSON，不要解释，不要 markdown 代码块。
+- complete=true 仅当本段所有可记信息都已输出、没有遗漏。还有未输出内容时 complete=false。
 - 只写用户证据直接支持的事实；助手文本里提到的项目名/实体不能擅自加到用户没有指定的事实上。
 - 补全请求中会列出本段已应用内容；只输出遗漏，禁止重复改写已应用条目。
 - 用户明确要求长期保存的项目名称、代号、配置标识等，即使很短、看起来像测试内容也要保存；纯填充文本可以忽略，但不得因此丢掉明确保存的标识。
@@ -65,9 +72,9 @@ export function buildExtractionPrompt(input) {
   const applied = Array.isArray(input.applied) ? input.applied.filter((item) => typeof item === 'string' && item.trim() !== '') : []
   const appliedText = applied.length === 0
     ? null
-    : applied.slice(0, 20).map((item, index) => `${index + 1}. ${item.slice(0, 240)}`).join('\n')
+    : applied.map((item, index) => `${index + 1}. ${item.slice(0, 240)}`).join('\n')
   const transcript = String(input.transcript ?? '')
-  const sections = [RULES, '', '## 已有相关记忆', existingText, '']
+  const sections = [extractionRules(extractionItemLimit(input.maxItems)), '', '## 已有相关记忆', existingText, '']
   if (context.length > 0) {
     sections.push('## 消息开头语境（仅供解释，不是本次证据）')
     sections.push(context.slice(0, 4).map((item) => `[${item.sourceId}] ${sourceLabelText(item)}：${item.text.slice(0, 600)}`).join('\n\n'))
@@ -81,20 +88,8 @@ export function buildExtractionPrompt(input) {
   return sections.join('\n')
 }
 
-/**
- * Recover complete items from a truncated `memories` array.
- *
- * With a 400-token output cap a long JSON payload can be cut mid-object; the
- * leading, fully written objects are still usable. Returns `null` when no
- * complete object can be recovered.
- * @param {string} raw
- */
-function salvageMemories(raw) {
-  const text = String(raw ?? '')
-  const key = text.indexOf('"memories"')
-  if (key < 0) return null
-  const open = text.indexOf('[', key)
-  if (open < 0) return null
+/** Recover only fully parsed objects from a model's truncated JSON array. */
+export function recoverJsonArrayObjects(text, open, maxItems) {
   const items = []
   let depth = 0
   let objectStart = -1
@@ -128,13 +123,20 @@ function salvageMemories(raw) {
     } else if (char === ']' && depth === 0) {
       break
     }
-    if (items.length >= MAX_MEMORIES_PER_PASS) break
+    if (items.length >= maxItems) break
   }
   return items.length === 0 ? null : items
 }
 
+function salvageMemories(text, maxItems) {
+  const key = text.indexOf('"memories"')
+  const open = key < 0 ? -1 : text.indexOf('[', key)
+  return open < 0 ? null : recoverJsonArrayObjects(text, open, maxItems)
+}
+
 /** Turn the model text into an operation list. Throws on unusable output. */
-export function parseExtraction(raw) {
+export function parseExtraction(raw, requestMaxItems) {
+  const maxItems = extractionItemLimit(requestMaxItems)
   const text = String(raw ?? '')
   const start = text.indexOf('{')
   const end = text.lastIndexOf('}')
@@ -143,15 +145,15 @@ export function parseExtraction(raw) {
   try {
     parsed = JSON.parse(text.slice(start, end + 1))
   } catch {
-    const salvaged = salvageMemories(text)
+    const salvaged = salvageMemories(text, maxItems)
     if (salvaged === null) throw new Error('extraction response is not valid JSON')
-    parsed = { memories: salvaged }
+    parsed = { memories: salvaged, complete: false }
   }
   if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.memories)) {
     throw new Error('extraction response has no memories array')
   }
   const items = []
-  for (const rawItem of parsed.memories.slice(0, MAX_MEMORIES_PER_PASS)) {
+  for (const rawItem of parsed.memories.slice(0, maxItems)) {
     if (rawItem === null || typeof rawItem !== 'object') continue
     const op = typeof rawItem.op === 'string' ? rawItem.op.toUpperCase() : 'ADD'
     if (!['ADD', 'UPDATE', 'SUPERSEDE', 'NOOP'].includes(op)) continue
@@ -180,7 +182,7 @@ export function parseExtraction(raw) {
   return {
     items,
     skipReason: typeof parsed.skipReason === 'string' ? parsed.skipReason : '',
-    complete: parsed.memories.length > MAX_MEMORIES_PER_PASS ? false
+    complete: parsed.memories.length > maxItems ? false
       : parsed.complete === true ? true : parsed.complete === false ? false : undefined,
   }
 }

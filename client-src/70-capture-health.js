@@ -14,7 +14,7 @@
       return { removed: before.slice(start, endBefore + 1), added: after.slice(start, endAfter + 1) }
     }
 
-    function ExtractionStatus({ stats, call, t, locale, onSaved, focusRef }) {
+    function ExtractionStatus({ stats, call, t, onSaved, focusRef }) {
       const [retrying, setRetrying] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [inspection, setInspection] = React.useState(null)
@@ -36,7 +36,6 @@
       const value = [...(stats.captureEnabled ? [] : [t('activity.off')]),
         ...[...states, 'stopped'].filter(state => displayCounts[state] > 0)
           .map(state => t('activity.queue.' + state, { count: displayCounts[state] }))].join(' · ') || t('activity.idle')
-      const budget = stats.captureBudget
       const inspect = async () => {
         if (!call) return
         const generation = ++inspectGeneration.current
@@ -100,10 +99,8 @@
       return h('section', { className: 'dsh-memory-extraction-status' },
         h('div', { className: 'dsh-memory-activity-line' },
           h(ActivityHeading, { title: t('activity.extraction'), value, warning })),
-        budget?.waiting > 0 ? h('p', { className: 'dsh-memory-muted', role: 'status' },
-          t(budget.resumeAt ? 'settings.captureResume' : 'settings.capturePaused', {
-            count: budget.waiting, time: formatTime(budget.resumeAt, locale),
-          })) : null,
+        stats.captureBudget?.automaticPaused && counts.pending > 0
+          ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.capturePaused')) : null,
         showTasks && call ? h('details', { ref: focusRef, className: 'dsh-memory-disclosure dsh-memory-extraction-tasks',
           onToggle: event => { if (event.currentTarget.open) void inspect() } },
           h('summary', { className: 'dsh-memory-disclosure-head' }, t('settings.captureInspect')),
@@ -125,6 +122,7 @@
 
     function ActivityTrends({ stats, activity, locale, t }) {
       const storage = stats.captureStorage
+      const calls = stats.captureBudget?.used
       const storageNotice = stats.captureStorageState === 'checking' ? 'settings.captureStorageChecking'
         : stats.captureStorageState === 'unavailable' ? 'settings.captureStorageUnavailable' : null
       const [open, setOpen] = React.useState(true)
@@ -133,8 +131,8 @@
         open ? h('div', { className: 'dsh-memory-trends-body' },
           h(ActivityHeatmap, { activity, t, locale }),
           h(TokenTrend, { usage: stats.usage, t }),
-          stats.captureBudget || storage || storageNotice ? h('div', { className: 'dsh-memory-trend-facts' },
-            stats.captureBudget ? h('span', null, t('settings.captureAllowance', stats.captureBudget)) : null,
+          Number.isSafeInteger(calls) || storage || storageNotice ? h('div', { className: 'dsh-memory-trend-facts' },
+            Number.isSafeInteger(calls) ? h('span', null, t('settings.captureCallsToday', { used: calls.toLocaleString(locale) })) : null,
             storage ? h('span', null, t('settings.captureStorage', {
               sources: String(storage.sources?.count ?? 0),
               size: ((storage.bytes ?? 0) / 1024 / 1024).toFixed(1) + ' MB',

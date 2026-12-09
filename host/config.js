@@ -17,8 +17,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   projectKey: null,
   capture: Object.freeze({
     enabled: true,
+    automatic: true,
     minTurnChars: 200,
-    maxCallsPerDay: 50,
     autoApproveConfidence: 0.75,
   }),
   extraction: Object.freeze({
@@ -26,8 +26,6 @@ export const DEFAULT_CONFIG = Object.freeze({
     model: null,
     reasoningEffort: null,
     maxInputTokens: 12000,
-    // Some host routes count reasoning inside this cap, including with "off".
-    maxOutputTokens: 4096,
   }),
   inject: Object.freeze({
     enabled: true,
@@ -92,8 +90,9 @@ export function resolveConfig(raw) {
     projectKey: optionalString(input.projectKey),
     capture: Object.freeze({
       enabled: capture.enabled !== false,
+      // A legacy zero allowance explicitly paused automatic model calls.
+      automatic: capture.automatic !== false && !(Number.isFinite(capture.maxCallsPerDay) && capture.maxCallsPerDay < 1),
       minTurnChars: integerIn(capture.minTurnChars, DEFAULT_CONFIG.capture.minTurnChars, 0, 100000),
-      maxCallsPerDay: integerIn(capture.maxCallsPerDay, DEFAULT_CONFIG.capture.maxCallsPerDay, 0, 10000),
       autoApproveConfidence: numberIn(capture.autoApproveConfidence, DEFAULT_CONFIG.capture.autoApproveConfidence, 0, 1),
     }),
     extraction: Object.freeze({
@@ -101,7 +100,6 @@ export function resolveConfig(raw) {
       model: optionalString(extraction.model),
       reasoningEffort: optionalString(extraction.reasoningEffort),
       maxInputTokens: integerIn(extraction.maxInputTokens, DEFAULT_CONFIG.extraction.maxInputTokens, 1000, 200000),
-      maxOutputTokens: integerIn(extraction.maxOutputTokens, DEFAULT_CONFIG.extraction.maxOutputTokens, 100, 32000),
     }),
     inject: Object.freeze({
       enabled: inject.enabled !== false,

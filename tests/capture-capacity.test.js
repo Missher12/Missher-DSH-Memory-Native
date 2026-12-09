@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { CapturePipeline } from '../host/capture.js'
+import { CaptureApplyCoordinator } from '../host/capture-apply.js'
 import {
   captureStorageStatus,
   captureTaskIdOf,
@@ -30,6 +31,17 @@ import { MemoryStore } from '../host/store.js'
 const NOW = 1_800_000_000_000
 const CWD = '/tmp/capacity-project'
 const KEY = projectIdentity(CWD).key
+
+test('an extraction with no items leaves the store unchanged without an all-record scan', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-empty-apply-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new MemoryStore({ root }).open()
+  const listAll = t.mock.method(store, 'listAll')
+  const capture = new CaptureApplyCoordinator({ store, index: new MemoryIndex(), config: resolveConfig({}), clock: () => NOW })
+  const outcome = capture.apply([], { scopes: [], identity: { key: KEY }, session: {}, entries: [], task: {}, grants: [] })
+  assert.deepEqual(outcome, { applied: 0, rejected: 0 })
+  assert.equal(listAll.mock.callCount(), 0)
+})
 
 function pipelineFor(root, store, index) {
   return new CapturePipeline({
@@ -229,6 +241,50 @@ test('sources are transparently gzipped and read back byte-for-byte', (t) => {
   const inlineBytes = Buffer.byteLength(JSON.stringify({ ...metadata, text }), 'utf8')
   assert.ok(compressedBytes < inlineBytes * 0.9, `${compressedBytes} vs ${inlineBytes}`)
   assert.equal(readSource(root, source.id).text, text)
+})
+
+test('property: a turn syncs source metadata together and publishes only verified originals', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-turn-source-batch-'))
+  const originalOpen = fs.openSync
+  t.after(() => { fs.openSync = originalOpen; syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }) })
+
+  for (const [count, failAt] of [[1, 0], [2, 0], [5, 0], [8, 3], [13, 1]]) {
+    const directory = join(root, String(count))
+    const sourceDir = join(directory, 'capture', 'sources')
+    const capture = pipelineFor(directory, new MemoryStore({ root: directory }).open(), new MemoryIndex())
+    const session = { id: `session-${count}`, header: { cwd: CWD } }
+    const texts = Array.from({ length: count }, (_, i) => `手稿 ${i} 中文🙂e\u0301。${'校对文档。'.repeat(i * 80)}`)
+    let parentSyncs = 0
+    let metadataWrites = 0
+    fs.openSync = function (path, ...args) {
+      if (path === sourceDir && args[0] === 'r') parentSyncs++
+      if (String(path).startsWith(sourceDir + '/') && String(path).endsWith('.json.tmp') && ++metadataWrites === failAt) {
+        throw Object.assign(new Error('test metadata write failure'), { code: 'EIO' })
+      }
+      return originalOpen.call(this, path, ...args)
+    }
+    syncBuiltinESMExports()
+    const submit = () => {
+      texts.forEach((text, i) => capture.observe(session, { type: 'user/message',
+        data: { id: `source-${i}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } }))
+      capture.observe(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    }
+    try {
+      submit()
+      assert.equal(parentSyncs, count + 1, 'each gzip precedes its metadata and one final directory sync closes the turn')
+      const withoutFailed = texts.filter((_, i) => i + 1 !== failAt)
+      const readback = intake => intake.sourceIds.map(id => readSource(directory, id)?.text)
+      assert.deepEqual(readback(readTurnIntakes(directory).intakes[0]), withoutFailed)
+      if (failAt) {
+        submit()
+        assert.ok(readTurnIntakes(directory).intakes.some(intake => JSON.stringify(readback(intake)) === JSON.stringify(texts)))
+      }
+    } finally {
+      capture.dispose()
+      fs.openSync = originalOpen
+      syncBuiltinESMExports()
+    }
+  }
 })
 
 test('legacy inline sources are compressed by maintenance and stay readable', (t) => {

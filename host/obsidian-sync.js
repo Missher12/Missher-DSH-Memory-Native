@@ -11,7 +11,8 @@ import { buildRecord, nextRevision, MEMORY_KINDS, MEMORY_STATUSES, isValidMemory
 import { isValidProjectKey } from './paths.js'
 import { isGeneratedReadingPage, READING_DIRECTORIES, refreshReadingPages } from './obsidian-reading.js'
 import { atomicWritePrivate } from './persistence.js'
-import { memoryNoteDigests, obsidianSyncStateFile, readExportedKnowledge, readPurgedNoteDigests } from './obsidian-note.js'
+import { hasObsidianSourceFolder, memoryNoteDigests, OBSIDIAN_SOURCE_FOLDER, obsidianSyncStateFile,
+  readExportedKnowledge, readPurgedNoteDigests } from './obsidian-note.js'
 import { conflictCopyName, findManagedCopies, managedHistoryName, recoverManagedCleanup, removeManagedCopies } from './obsidian-artifacts.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -57,6 +58,15 @@ function directoryIdentity(path) {
 async function names(path) {
   try { return (await readdir(path, { withFileTypes: true })).filter(e => e.isFile() && e.name.endsWith('.md') && !e.name.startsWith('_')).map(e => e.name).sort() }
   catch (e) { if (e.code === 'ENOENT') return []; throw e }
+}
+function isMemoryNotePath(file) {
+  if (typeof file !== 'string' || file.includes('\\') || !file.endsWith('.md')) return false
+  const parts = file.split('/')
+  return (parts.length === 1 || parts.length === 2 && parts[0] === OBSIDIAN_SOURCE_FOLDER) && !parts.at(-1).startsWith('_')
+}
+
+function sameFile(left, right) {
+  return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino
 }
 function regularText(file) {
   try {
@@ -152,8 +162,9 @@ export class ObsidianSync {
   #watch(path, prefix) {
     if (this.disposed) return false
     const reading = READING_DIRECTORIES.includes(prefix)
-    const identity = reading ? directoryIdentity(path) : null
-    if (reading && identity === null) return false
+    const trackIdentity = reading || prefix === OBSIDIAN_SOURCE_FOLDER
+    const identity = trackIdentity ? directoryIdentity(path) : null
+    if (trackIdentity && identity === null) return false
     try {
       const watcher = this.watcherFactory(path, { persistent: false }, (_event, filename) => {
         if (this.disposed || this.stopped || this.watchedPaths.get(path)?.watcher !== watcher) return
@@ -171,6 +182,13 @@ export class ObsidianSync {
         }
         const name = String(filename).replaceAll('\\', '/')
         const relativeFile = prefix ? `${prefix}/${name}` : name
+        if (relativeFile === OBSIDIAN_SOURCE_FOLDER || prefix === OBSIDIAN_SOURCE_FOLDER &&
+            name === OBSIDIAN_SOURCE_FOLDER && this.#watchDirectoryChanged(path)) {
+          this.#closeWatcher(join(this.watchTarget, OBSIDIAN_SOURCE_FOLDER))
+          this.fullScanRequested = true
+          this.#scheduleWatcherRun()
+          return
+        }
         if (reading && name === basename(path) && this.#watchDirectoryChanged(path)) {
           this.#queueReadingAudit(prefix, true)
           return
@@ -235,7 +253,10 @@ export class ObsidianSync {
       this.watchTarget = dir
     }
     if (!includeReading && this.watchedTarget === dir) return
+    const sourceFolder = join(dir, OBSIDIAN_SOURCE_FOLDER)
+    if (this.#watchDirectoryChanged(sourceFolder)) this.#closeWatcher(sourceFolder)
     const directories = [[dir, ''], [join(dir, 'knowledge'), 'knowledge'], [join(this.root, 'knowledge'), 'knowledge'],
+      ...(directoryIdentity(sourceFolder) ? [[sourceFolder, OBSIDIAN_SOURCE_FOLDER]] : []),
       ...(includeReading ? READING_DIRECTORIES.map(name => [join(dir, name), name]) : [])]
     let complete = true
     for (const [path, prefix] of directories) {
@@ -501,8 +522,52 @@ export class ObsidianSync {
         { resolution, fullScan, changedFiles, changedRecordIds, purgedRecordIds })
     })
   }
+
+  async #organizeSourceNotes(dir, config, topFiles, records, result) {
+    const history = join(dir, '_history')
+    for (const name of topFiles) {
+      const id = name.slice(0, -3)
+      const record = records.get(id)
+      if (!id.startsWith('mem_') || !record || record.status === 'deleted') continue
+      this.#checkDestination(config)
+      const from = join(dir, name), to = join(dir, OBSIDIAN_SOURCE_FOLDER, name)
+      const before = await this.existingText(from)
+      if (before === null || before !== this.memory(record).text) continue
+      await directory(history)
+      const staged = join(history, `${Date.now()}-${randomUUID()}-${name}`)
+      this.#beginSelfWrite(from)
+      this.#beginSelfWrite(to)
+      let archived = false
+      try {
+        try { linkSync(from, to) }
+        catch (error) {
+          if (error.code !== 'EEXIST' || !sameFile(lstatSync(from), lstatSync(to))) throw error
+        }
+        // Stage the original before discarding the extra link. A concurrent
+        // replacement of the source stays recoverable at its old path.
+        renameSync(from, staged)
+        archived = true
+        if (!sameFile(lstatSync(staged), lstatSync(to)) || regularText(staged) !== before) {
+          throw new Error('笔记整理时内容已变化，原件已保留')
+        }
+        unlinkSync(staged)
+        result.movedSourceNotes++
+      } catch (error) {
+        if (archived) {
+          try { linkSync(staged, from) } catch (restore) { if (restore.code !== 'EEXIST') throw restore }
+        }
+        result.errors.push({ file: name, message: error.message })
+      } finally {
+        for (const file of [from, to]) { this.files.delete(file); this.#markSelfWrite(file) }
+      }
+    }
+  }
+
   async #reconcile(options, config, dir, stateFile, { resolution, fullScan, changedFiles, changedRecordIds, purgedRecordIds }) {
     await directory(dir); await directory(join(dir, 'knowledge'))
+    if (options.organizeSourceNotes === true) await directory(join(dir, OBSIDIAN_SOURCE_FOLDER))
+    const organized = hasObsidianSourceFolder(dir)
+    const defaultFile = id => organized ? `${OBSIDIAN_SOURCE_FOLDER}/${id}.md` : `${id}.md`
     const knowledgeRoot = join(this.root, 'knowledge')
     await directory(knowledgeRoot)
     const targetChanged = this.target !== dir
@@ -514,7 +579,7 @@ export class ObsidianSync {
     this.#ensureWatchers(dir, false)
     this.synchronize()
     const result = { at: Date.now(), dir, mode: fullScan ? 'full' : 'incremental', exported: 0, imported: 0,
-      purgedCopies: 0, conflicts: [], errors: [] }
+      purgedCopies: 0, movedSourceNotes: 0, conflicts: [], errors: [] }
     this.#checkDestination(config)
     recoverManagedCleanup(this.root, dir, result)
     const readingPaths = new Set([...changedFiles].filter(file => isGeneratedReadingPage(file) || READING_DIRECTORIES.includes(file.slice(0, -1)) && file.endsWith('/')))
@@ -554,18 +619,22 @@ export class ObsidianSync {
       previousFiles.set(entry.file, previousFiles.has(entry.file) ? null : key)
     }
     const verifiedRecords = new Map()
-    const rootFiles = fullScan ? await names(dir) : [...changedFiles].filter(file => !file.startsWith('knowledge/') && !file.startsWith('阅读/'))
+    const topFiles = fullScan ? await names(dir) : []
+    if (fullScan && options.organizeSourceNotes === true) await this.#organizeSourceNotes(dir, config, topFiles, records, result)
+    const nested = fullScan && organized ? await names(join(dir, OBSIDIAN_SOURCE_FOLDER)) : []
+    const rootFiles = fullScan ? [...topFiles, ...nested.map(file => `${OBSIDIAN_SOURCE_FOLDER}/${file}`)] :
+      [...changedFiles].filter(isMemoryNotePath)
     const changedRootFiles = new Set(rootFiles)
     if (fullScan) {
       for (const [id, record] of records) {
         const key = `memory:${id}`, previous = this.state.entries[key]
         delete this.state.purged[id]
-        pairs.set(key, { key, id, record, file: previous?.file ?? `${id}.md`, kind: 'memory' })
+        pairs.set(key, { key, id, record, file: isMemoryNotePath(previous?.file) ? previous.file : defaultFile(id), kind: 'memory' })
       }
       for (const [key, entry] of Object.entries(this.state.entries)) {
         if (!key.startsWith('memory:')) continue
         const id = key.slice('memory:'.length)
-        if (!records.has(id) && (this.state.purged[id] === true || purgedRecordIds.has(id))) {
+        if (isMemoryNotePath(entry.file) && !records.has(id) && (this.state.purged[id] === true || purgedRecordIds.has(id))) {
           pairs.set(key, { key, id, record: null, file: entry.file, kind: 'memory', purged: true })
         }
       }
@@ -580,7 +649,7 @@ export class ObsidianSync {
         if (pairs.has(key)) continue
         const record = records.get(id) ?? null
         if (!record && !previous) continue
-        pairs.set(key, { key, id, record, file: previous?.file ?? `${id}.md`, kind: 'memory',
+        pairs.set(key, { key, id, record, file: isMemoryNotePath(previous?.file) ? previous.file : defaultFile(id), kind: 'memory',
           purged: options.purgedRecordIds instanceof Set ? options.purgedRecordIds.has(id) : Array.isArray(options.purgedRecordIds) && options.purgedRecordIds.includes(id) })
       }
     }
@@ -618,7 +687,7 @@ export class ObsidianSync {
         if (seen.has(key)) { blocked.add(key); throw new Error('多个笔记使用相同记忆 id') }
         seen.add(key)
         const previousFile = this.state.entries[key]?.file
-        if (previousFile && previousFile !== file && !changedRootFiles.has(previousFile) && await this.existingText(join(dir, previousFile)) !== null) {
+        if (isMemoryNotePath(previousFile) && previousFile !== file && !changedRootFiles.has(previousFile) && await this.existingText(join(dir, previousFile)) !== null) {
           blocked.add(key); throw new Error('多个笔记使用相同记忆 id')
         }
         if (record) delete this.state.purged[input.id]

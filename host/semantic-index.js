@@ -4,8 +4,10 @@ import { createReadStream } from 'node:fs'
 import { mkdir, appendFile, writeFile, rename, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { isValidProjectKey } from './paths.js'
 import { EMBEDDING_MODEL, LocalEmbedding } from './embedding.js'
+import { RECALL_LOOKUP_BATCH_SIZE } from './recall.js'
 
 const digest = text => createHash('sha256').update(text).digest('hex')
 const encode = vector => Buffer.from(new Float32Array(vector).buffer).toString('base64')
@@ -419,7 +421,6 @@ export class SemanticRecallIndex {
       return requested?.revision === record.revision && requested.contentHash === record.contentHash ? requested : null
     }
     if (hasDatedNotes) scope.datedSearches.add(notes)
-    let timer, stopWaiting
     try {
       const retired = this.#reconcile(scope, corpus, projectKey, partial)
       await this.#tombstone(scope, retired)
@@ -427,11 +428,31 @@ export class SemanticRecallIndex {
       const keys = partial ? [...new Set(corpus.flatMap(record =>
         indexable(record, projectKey) ? scope.records.get(record.id)?.keys ?? [] : []))] : null
       this.#pump()
-      const timeout = new Promise(resolve => {
-        stopWaiting = () => resolve(null)
-        timer = setTimeout(stopWaiting, waitMs)
-      })
-      signal?.addEventListener?.('abort', stopWaiting, { once: true })
+      const hits = queries.map(() => [])
+      for (let start = 0; start < positions.length; start += RECALL_LOOKUP_BATCH_SIZE) {
+        if (start > 0) await yieldToHost()
+        if (signal?.aborted || this.#disposed) return queries.map(() => [])
+        if (this.#error) break
+        await this.#rankQueryBatch({
+          queries, positions: positions.slice(start, start + RECALL_LOOKUP_BATCH_SIZE), hits, scope, projectKey,
+          signal, waitMs, eligibleForQuery, recordForQuery, keys, requestedRecord,
+        })
+      }
+      return signal?.aborted || this.#disposed ? queries.map(() => []) : hits
+    } finally {
+      if (hasDatedNotes) scope.datedSearches.delete(notes)
+    }
+  }
+
+  async #rankQueryBatch({ queries, positions, hits, scope, projectKey, signal, waitMs,
+    eligibleForQuery, recordForQuery, keys, requestedRecord }) {
+    let timer, stopWaiting
+    const timeout = new Promise(resolve => {
+      stopWaiting = () => resolve(null)
+      timer = setTimeout(stopWaiting, waitMs)
+    })
+    signal?.addEventListener?.('abort', stopWaiting, { once: true })
+    try {
       const vectors = await Promise.race([
         this.#engine.embed(positions.map(index => queries[index]), 'query').catch(error => {
           if (error?.name !== 'AbortError') { this.#error = error.message; this.#retryAt = Date.now() + 60000 }
@@ -439,37 +460,29 @@ export class SemanticRecallIndex {
         }),
         timeout,
       ])
-      if (!vectors || signal?.aborted || this.#disposed) return queries.map(() => [])
-      const rank = () => {
-        const results = queries.map(() => [])
-        positions.forEach((queryIndex, index) => {
-          results[queryIndex] = this.#rank(scope, vectors[index], projectKey,
-            eligibleForQuery && ((record, datedOnly) => eligibleForQuery(record, queryIndex, datedOnly)), keys,
-            recordForQuery && (record => recordForQuery(record, queryIndex)), requestedRecord)
-        })
-        return results
-      }
-      const hits = rank()
+      if (!vectors || signal?.aborted || this.#disposed) return
+      const rank = () => positions.forEach((queryIndex, index) => {
+        hits[queryIndex] = this.#rank(scope, vectors[index], projectKey,
+          eligibleForQuery && ((record, datedOnly) => eligibleForQuery(record, queryIndex, datedOnly)), keys,
+          recordForQuery && (record => recordForQuery(record, queryIndex)), requestedRecord)
+      })
+      rank()
       const missing = positions.filter(index => !hits[index].some(hit => hit.score >= STRONG_SEMANTIC_SCORE))
       const indexing = this.#running
-      if (indexing && missing.length) {
-        for (const key of keys ?? scope.entries.keys()) {
-          const entry = scope.entries.get(key)
-          const requested = requestedRecord(entry?.record)
-          if (!requested || scope.vectors.has(key) ||
-              (eligibleForQuery && !missing.some(index => eligibleForQuery(requested, index, entry.datedOnly)))) continue
-          // The query can finish before its first passages are indexed.
-          // Spend only what remains of the same search budget on those passages.
-          await Promise.race([indexing, timeout])
-          if (signal?.aborted || this.#disposed) return queries.map(() => [])
-          return rank()
-        }
+      if (!indexing || !missing.length) return
+      for (const key of keys ?? scope.entries.keys()) {
+        const entry = scope.entries.get(key)
+        const requested = requestedRecord(entry?.record)
+        if (!requested || scope.vectors.has(key) ||
+            (eligibleForQuery && !missing.some(index => eligibleForQuery(requested, index, entry.datedOnly)))) continue
+        // Reuse any time left in this batch while its first passages finish.
+        await Promise.race([indexing, timeout])
+        if (!signal?.aborted && !this.#disposed) rank()
+        break
       }
-      return hits
     } finally {
-      if (hasDatedNotes) scope.datedSearches.delete(notes)
       clearTimeout(timer)
-      if (stopWaiting) signal?.removeEventListener?.('abort', stopWaiting)
+      signal?.removeEventListener?.('abort', stopWaiting)
     }
   }
 

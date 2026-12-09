@@ -33,13 +33,17 @@ function isWordCode(code) {
     (code >= 0x30 && code <= 0x39) || code === 0x5f
 }
 
+export function normalizeTokenText(text) {
+  return String(text ?? '').normalize('NFKC').toLowerCase()
+}
+
 /**
  * Tokenize one text into the term list the in-memory index stores.
  * @param {unknown} text
  * @returns {string[]} tokens in source order, including duplicates (term frequency)
  */
 export function tokenize(text) {
-  const input = String(text ?? '').normalize('NFKC').toLowerCase()
+  const input = normalizeTokenText(text)
   const tokens = []
   let word = ''
   let cjkRun = []

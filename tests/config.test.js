@@ -9,14 +9,13 @@ test('resolveConfig returns the defaults for missing or invalid input', () => {
     assert.equal(config.enabled, true)
     assert.equal(config.capture.enabled, true)
     assert.equal(config.capture.minTurnChars, 200)
-    assert.equal(config.capture.maxCallsPerDay, 50)
+    assert.equal(config.capture.automatic, true)
     assert.equal(config.capture.autoApproveConfidence, 0.75)
     assert.equal(config.inject.enabled, true)
     assert.equal(config.inject.maxTokens, 360)
     assert.equal(config.inject.maxItems, 12)
     assert.equal(config.inject.minScore, 0.2)
     assert.equal(config.extraction.maxInputTokens, 12000)
-    assert.equal(config.extraction.maxOutputTokens, 4096)
     assert.equal(config.retention.episodeDays, 90)
     assert.equal(config.consolidation.auto, false)
     assert.equal(config.dataDir, null)
@@ -33,45 +32,40 @@ test('resolveConfig treats only explicit false as disabled', () => {
 
 test('resolveConfig clamps numeric fields into their supported ranges', () => {
   const low = resolveConfig({
-    capture: { minTurnChars: -5, maxCallsPerDay: -1, autoApproveConfidence: -2 },
+    capture: { minTurnChars: -5, autoApproveConfidence: -2 },
     inject: { maxTokens: 1, maxItems: 0, minScore: -1 },
-    extraction: { maxInputTokens: 1, maxOutputTokens: 1 },
+    extraction: { maxInputTokens: 1 },
     retention: { episodeDays: -10 },
   })
   assert.equal(low.capture.minTurnChars, 0)
-  assert.equal(low.capture.maxCallsPerDay, 0)
   assert.equal(low.capture.autoApproveConfidence, 0)
   assert.equal(low.inject.maxTokens, 100)
   assert.equal(low.inject.maxItems, 1)
   assert.equal(low.inject.minScore, 0)
   assert.equal(low.extraction.maxInputTokens, 1000)
-  assert.equal(low.extraction.maxOutputTokens, 100)
   assert.equal(low.retention.episodeDays, 0)
 
   const high = resolveConfig({
-    capture: { minTurnChars: 9999999, maxCallsPerDay: 999999, autoApproveConfidence: 5 },
+    capture: { minTurnChars: 9999999, autoApproveConfidence: 5 },
     inject: { maxTokens: 999999, maxItems: 9999, minScore: 2 },
-    extraction: { maxInputTokens: 9999999, maxOutputTokens: 999999 },
+    extraction: { maxInputTokens: 9999999 },
     retention: { episodeDays: 999999 },
   })
   assert.equal(high.capture.minTurnChars, 100000)
-  assert.equal(high.capture.maxCallsPerDay, 10000)
   assert.equal(high.capture.autoApproveConfidence, 1)
   assert.equal(high.inject.maxTokens, 8000)
   assert.equal(high.inject.maxItems, 100)
   assert.equal(high.inject.minScore, 1)
   assert.equal(high.extraction.maxInputTokens, 200000)
-  assert.equal(high.extraction.maxOutputTokens, 32000)
   assert.equal(high.retention.episodeDays, 36500)
 })
 
 test('resolveConfig floors integers and keeps fractional scores', () => {
   const config = resolveConfig({
-    capture: { minTurnChars: 199.9, maxCallsPerDay: 12.7 },
+    capture: { minTurnChars: 199.9 },
     inject: { maxTokens: 599.2, maxItems: 7.9, minScore: 0.3333 },
   })
   assert.equal(config.capture.minTurnChars, 199)
-  assert.equal(config.capture.maxCallsPerDay, 12)
   assert.equal(config.inject.maxTokens, 599)
   assert.equal(config.inject.maxItems, 7)
   assert.equal(config.inject.minScore, 0.3333)
@@ -79,12 +73,11 @@ test('resolveConfig floors integers and keeps fractional scores', () => {
 
 test('resolveConfig falls back for non-finite numbers and wrong types', () => {
   const config = resolveConfig({
-    capture: { minTurnChars: Number.NaN, maxCallsPerDay: '30', autoApproveConfidence: Infinity },
+    capture: { minTurnChars: Number.NaN, autoApproveConfidence: Infinity },
     inject: { maxTokens: null, maxItems: true, minScore: '0.5' },
     retention: { episodeDays: Number.NEGATIVE_INFINITY },
   })
   assert.equal(config.capture.minTurnChars, 200)
-  assert.equal(config.capture.maxCallsPerDay, 50)
   assert.equal(config.capture.autoApproveConfidence, 0.75)
   assert.equal(config.inject.maxTokens, 360)
   assert.equal(config.inject.maxItems, 12)
@@ -98,13 +91,25 @@ test('resolveConfig trims provider/model strings and turns blanks into null', ()
     model: 'deepseek-flash',
     reasoningEffort: null,
     maxInputTokens: 12000,
-    maxOutputTokens: 4096,
   })
   assert.equal(resolveConfig({ extraction: { provider: '   ', model: '' } }).extraction.provider, null)
   assert.equal(resolveConfig({ extraction: { provider: '   ', model: '' } }).extraction.model, null)
   assert.equal(resolveConfig({ dataDir: '  /tmp/x  ' }).dataDir, '/tmp/x')
   assert.equal(resolveConfig({ dataDir: '   ' }).dataDir, null)
   assert.equal(resolveConfig({ projectKey: ' demo ' }).projectKey, 'demo')
+})
+
+test('legacy positive budgets are ignored and an intentional automatic pause survives normalization', () => {
+  for (const value of [1, 50, 8192, Number.MAX_SAFE_INTEGER]) {
+    const config = resolveConfig({ capture: { maxCallsPerDay: value }, extraction: { maxOutputTokens: value } })
+    assert.equal(config.capture.automatic, true)
+    assert.equal(Object.hasOwn(config.capture, 'maxCallsPerDay'), false)
+    assert.equal(Object.hasOwn(config.extraction, 'maxOutputTokens'), false)
+  }
+  const paused = resolveConfig({ capture: { maxCallsPerDay: 0 } })
+  assert.equal(paused.capture.enabled, true)
+  assert.equal(paused.capture.automatic, false)
+  assert.equal(resolveConfig(paused).capture.automatic, false)
 })
 
 test('resolveConfig copies only known fields and ignores unknown ones', () => {

@@ -12,6 +12,7 @@ import { estimateTokens } from '../host/recall.js'
 import { blockSourceRecall, saveSource, readSource } from '../host/capture-journal.js'
 import { grantSourceRecall, SourcePassageIndex } from '../host/source-passages.js'
 import { recallReportSessionKey } from '../host/recall-reports.js'
+import { assessAnswerCoverage } from '../host/answer-coverage.js'
 import { calendarEventEvidence } from '../host/calendar-recall.js'
 import { matchesElapsedAnswer } from '../host/elapsed-recall.js'
 
@@ -752,6 +753,32 @@ test('compact snapshot answers bind an unlabeled retention value to its own ques
   }
 })
 
+test('property: short ordered clock, retention and identifier answers keep their verified slots', async t => {
+  const { key, panel, prepare, handlers } = await setup(t, [
+    { id: 'mem_order_clock', content: '北梭快照每天 04:27 执行。' },
+    { id: 'mem_order_retention', content: '灰槐归档的保留期限是 67 天。' },
+    { id: 'mem_order_code', content: '星屿构建的校验代号为 QWZ-1842。' },
+  ])
+  const turn = await prepare('北梭快照每天几点执行？灰槐归档保留多久？星屿构建的校验代号是什么？')
+  const values = ['04:27', '67 天', 'QWZ-1842']
+  completeAnswer(handlers, turn.session, values.join('，'))
+  const { lastRecall: report } = await panel('stats', { projectKey: key, sessionId: turn.session.id })
+  assert.deepEqual(report.questions.map(slot => slot.answerCoverage), ['covered', 'covered', 'covered'])
+  const verified = report.questions[1]
+  for (const [clock, retention, code] of [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0], [0, 2, 1], [2, 0, 1]]) {
+    const order = [clock, retention, code]
+    const slots = order.map(index => report.questions[index])
+    const answer = order.map(index => values[index]).join('；')
+    assert.equal(assessAnswerCoverage(verified, answer, slots).answerCoverage, 'covered')
+    const wrongOrder = [slots[1], slots[0], slots[2]]
+    assert.equal(assessAnswerCoverage(verified, answer, wrongOrder).answerCoverage, 'unverified')
+  }
+  for (const incorrect of ['04:27，167 天，QWZ-1842', '04:27，67 天，ILM-9999', '04:27，67 天，可能是 QWZ-1842',
+    '04:27，67 天，QWZ-1842。灰槐归档实际上保留 72 天。', '04:27，67 天，QWZ-1842，72 天']) {
+    assert.equal(assessAnswerCoverage(verified, incorrect, report.questions).answerCoverage, 'unverified')
+  }
+})
+
 test('answer coverage does not trade the past and current values between two clock questions', async t => {
   const { key, prepare, panel, handlers } = await setup(t, [
     { id: 'mem_snapshot_past', content: '栖港备份过去每天00:18启动。', status: 'superseded', validTo: Date.now() - 86_400_000 },
@@ -985,6 +1012,32 @@ test('unextracted original evidence remains usable without another paid call, bu
   await assert.rejects(()=>panel('removeMemory',{id,scope:'project',projectKey:projectIdentity('/another').key}))
   await panel('removeMemory',{id,scope:'project',projectKey:key})
   assert.doesNotMatch(await ask('碧潮交接的备用联络代号是什么？'),/雨燕七号/u)
+})
+
+test('a remembered user original can answer the last question in a 46-part turn', async t => {
+  const { dataDir, key, panel, prepare, handlers } = await setup(t, [], { async *stream() {
+    assert.fail('The remembered original should not need a model selection')
+  } })
+  const text = '银梭归档每天 03:17 执行。'
+  const add = (projectKey, messageId, content) => {
+    const { id } = saveSource(dataDir, { sessionId: 'long-question-original', projectKey,
+      messageId, role: 'user', sourceKind: 'user', text: content })
+    assert.ok(grantSourceRecall(dataDir, readSource(dataDir, id), projectKey, { remembered: true }))
+  }
+  add(key, 'allowed', text)
+  add(projectIdentity('/elsewhere').key, 'other-project', '银梭归档每天 07:29 执行。')
+  const tail = '银梭归档每天几点执行？'
+  assert.match((await prepare(tail, 'single-original-lookup')).block, /03:17/u)
+  const questions = Array.from({ length: 45 }, (_, index) => 'Where is placeholder unit ' + index + ' installed?')
+  const turn = await prepare([...questions, tail].join(' '), 'long-original-lookup')
+  assert.match(turn.block, /03:17/u)
+  assert.doesNotMatch(turn.block, /07:29/u)
+  completeAnswer(handlers, turn.session, text)
+  const { lastRecall: report } = await panel('stats', { projectKey: key, sessionId: turn.session.id })
+  assert.equal(report.total, 46)
+  assert.equal(report.questions.at(-1).answerCoverage, 'covered')
+  assert.ok(report.questions.at(-1).injected.every(hit => hit.kind === 'source'))
+  assert.ok(!report.deferred.includes(report.questions.at(-1).query))
 })
 
 test('forgetting an original source removes every current recall report that cites its evidence', async t => {
@@ -2115,12 +2168,41 @@ test('an explicitly different project name blocks otherwise matching evidence wh
 
 test('semantic fallback carries each attempt through candidate fusion without a provider call',async t=>{
   const engine={state:'ready',modes:[],async embed(texts,mode){this.modes.push(mode);return texts.map(()=>[1,...Array(383).fill(0)])},dispose(){}}
-  const {ask,warnings}=await setup(t,[{id:'mem_semantic_fallback',content:'交接工具的登记名称是雨燕七号。'}],undefined,
+  const {ask,warnings}=await setup(t,[{id:'mem_semantic_fallback',content:'交换轮班人员先往值勤群发送巡检报告。'}],undefined,
     {semantic:{enabled:true,engine}})
-  const answer=await ask('紫杉巡检的备用代号是什么？')
+  const answer=await ask('处理例行岗位移交时该怎么办？')
   assert.ok(engine.modes.includes('query'),'the mock local query embedding reaches semantic recall')
-  assert.match(answer,/雨燕七号/u)
+  assert.match(answer,/巡检报告/u)
   assert.ok(!warnings.some(message=>message.includes('query is not defined')),warnings.join('\n'))
+})
+
+test('property: a matching vector cannot substitute a different subject in a local factual answer', async t => {
+  const engine = { state: 'ready', queryCalls: 0, async embed(texts, mode) {
+    if (mode === 'query') this.queryCalls += texts.length
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const { ask, panel } = await setup(t, [
+    { id: 'mem_local_fallback_retention', content: '青岚快照每天04:20执行，保留47天。' },
+    { id: 'mem_local_fallback_code', content: '交接工具的登记名称是雨燕七号。' },
+  ], undefined, { semantic: { enabled: true, engine } })
+  assert.match(await ask('青岚快照每天几点执行？', 'matching-subject'), /04:20/u)
+  const queries = ['月球直径是多少？', '月球的直径是多少？', '火星的公转周期是多少？',
+    'What is the diameter of the Moon?', '紫杉巡检的备用代号是什么？', '东篱缓存的例行处理怎么办？']
+  for (const [index, query] of queries.entries()) {
+    const sessionId = `unrelated-fallback-${index}`
+    assert.equal(await ask(query, sessionId), '', query)
+    const activity = await panel('stats', { sessionId, sessionOnly: true })
+    assert.equal(activity.contextUsage.tokens, 0, query)
+    assert.ok(activity.lastRecall.questions.every(question => question.injected.length === 0), query)
+  }
+  assert.ok(engine.queryCalls >= queries.length)
+
+  assert.equal(await ask('月球直径是多少？火星的公转周期是多少？', 'unrelated-compound'), '')
+  const mixed = await ask('青岚快照每天几点执行？月球的直径是多少？', 'mixed-compound')
+  assert.match(mixed, /04:20/u)
+  assert.doesNotMatch(mixed, /雨燕七号/u)
+  const report = (await panel('stats', { sessionId: 'mixed-compound', sessionOnly: true })).lastRecall
+  assert.equal(report.questions.find(item => item.query.includes('月球')).injected.length, 0)
 })
 
 test('direct lexical evidence without tags survives disabled and failed semantic recall',async t=>{
@@ -2530,6 +2612,7 @@ test('one long note keeps separate semantic evidence for two questions', async t
   }, dispose() {} }
   const requests = []
   let wrongSlot = false
+  let truncate = false
   const llm = { async *stream(request) {
     const text = request.messages[0].content.map(part => part.text ?? '').join('')
     const data = JSON.parse(text.slice(text.indexOf('{"query"')))
@@ -2540,8 +2623,13 @@ test('one long note keeps separate semantic evidence for two questions', async t
         (wrongSlot || row.slots === undefined || row.slots.includes(slot)) && row.content.includes(quote))
       return candidate ? [{ slot, id: candidate.id, revision: candidate.revision, quote }] : []
     })
-    yield { type: 'text-delta', text: JSON.stringify({ selections }) }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    if (truncate) {
+      yield { type: 'text-delta', text: '{"selections":[' + JSON.stringify(selections[0]) + ',{"slot":1' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    } else {
+      yield { type: 'text-delta', text: JSON.stringify({ selections }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
   } }
   const { root, key, panel, prepare, handlers } = await setup(t, [], llm, { semantic: { enabled: true, engine } })
   const vaultPath = join(root, 'vault'), folder = 'Notes', dir = join(vaultPath, folder, 'knowledge')
@@ -2577,15 +2665,62 @@ test('one long note keeps separate semantic evidence for two questions', async t
   const rejectedReport = (await panel('stats', { sessionId: rejected.session.id, scope: 'project', projectKey: key })).lastRecall
   assert.deepEqual(rejectedReport.questions.map(item => item.injected.length), [0, 1])
 
+  wrongSlot = false
+  truncate = true
+  const partial = await prepare(question, 'truncated-note-sections')
+  assert.equal(requests.length, 3)
+  assert.ok(partial.block.includes(approvals))
+  assert.ok(!partial.block.includes(credentials))
+  completeAnswer(handlers, partial.session, approvals)
+  const partialReport = (await panel('stats', { sessionId: partial.session.id, scope: 'project', projectKey: key })).lastRecall
+  assert.equal(partialReport.completionState, 'partial')
+  assert.equal(partialReport.providerState, 'completed')
+  assert.deepEqual(partialReport.questions.map(item => item.answerCoverage), ['covered', 'no-evidence'])
+
   delete llm.stream
   const fallback = await prepare(question, 'local-fallback-note-sections')
-  assert.equal(requests.length, 2)
+  assert.equal(requests.length, 3)
   const fallbackReport = (await panel('stats', { sessionId: fallback.session.id, scope: 'project', projectKey: key })).lastRecall
   for (const [i, quote] of [approvals, credentials].entries()) {
     assert.ok(fallback.block.includes(quote), fallback.block)
     const [citation] = fallbackReport.questions[i].injected
     assert.equal(citation.verified, false)
     assert.ok(citation.text.includes(quote) && !citation.text.includes(i === 0 ? credentials : approvals), citation.text)
+  }
+})
+
+test('a recovered selection verifies an exact answer only for the question it supports', async t => {
+  const chosen = 'Supplier substitution requires written authorization from finance.'
+  const unfinished = 'The service desk performs manual identity verification and reissues credentials.'
+  const question = 'How do we get sign-off when replacing a vendor? What should a locked-out employee do?'
+  const engine = { state: 'ready', async embed(texts) {
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const llm = { async *stream(request) {
+    const text = request.messages[0].content.map(part => part.text ?? '').join('')
+    const { slots, candidates } = JSON.parse(text.slice(text.indexOf('{"query"')))
+    const { slot } = slots.find(row => row.query.includes('vendor'))
+    const { id, revision } = candidates.find(row => row.content.includes(chosen))
+    yield { type: 'text-delta', text: '{"selections":[' + JSON.stringify({ slot, id, revision, quote: chosen }) + ',{"slot":1' }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  } }
+  const { key, panel, prepare, handlers } = await setup(t, [
+    { id: 'mem_vendor_approval', content: chosen }, { id: 'mem_employee_access', content: unfinished },
+  ], llm, { semantic: { enabled: true, engine } })
+  for (const [index, [answer, expected]] of [
+    [chosen, 'covered'],
+    [chosen.toUpperCase(), 'covered'],
+    [chosen.replace('from finance', 'from sales'), 'unverified'],
+    [`It is not true that ${chosen}`, 'unverified'],
+  ].entries()) {
+    const result = await prepare(question, `truncated-memory-selection-${index}`)
+    assert.ok(result.block.includes(chosen))
+    assert.ok(!result.block.includes(unfinished))
+    completeAnswer(handlers, result.session, `${answer} ${unfinished}`)
+    const { lastRecall } = await panel('stats', { sessionId: result.session.id, scope: 'project', projectKey: key })
+    assert.equal(lastRecall.completionState, 'partial')
+    assert.equal(lastRecall.questions[0].injected[0].selectedQuote, chosen)
+    assert.deepEqual(lastRecall.questions.map(item => item.answerCoverage), [expected, 'no-evidence'])
   }
 })
 
