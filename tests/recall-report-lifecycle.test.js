@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -12,7 +13,12 @@ import { MemoryStore } from '../host/store.js'
 
 function createHost(t) {
   const root = mkdtempSync(join(tmpdir(), 'memory-recall-report-lifecycle-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const instances = []
+  t.after(async () => {
+    // Stop writers before removing the fixture. Windows may still be closing handles.
+    for (const active of instances.reverse()) active.dispose()
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
   const home = join(root, 'home')
   const profileContext = { name: 'desktop', home, dir: join(home, 'profiles', 'desktop') }
   mkdirSync(profileContext.dir, { recursive: true })
@@ -34,8 +40,6 @@ function createHost(t) {
   ])
   const liveSessions = new Map()
   let sessionStatCalls = 0
-  let instance
-  const instances = []
   const start = async (profile = profileContext) => {
     const handlers = {}, effects = []
     let routeReady
@@ -65,13 +69,12 @@ function createHost(t) {
         async () => ({ kind: 'enter', messages }))
       return { handlers, panel, messages, session, result }
     }
-    const dispose = () => { for (const effect of effects.reverse()) effect() }
-    instance = { handlers, panel, prepare, dispose }
+    const dispose = () => { while (effects.length) effects.pop()() }
+    const instance = { handlers, panel, prepare, dispose }
     instances.push(instance)
     return instance
   }
 
-  t.after(() => { for (const active of instances.reverse()) active.dispose() })
   return { root, home, dataRoot, profileIdentity: preparedStorage.identity, cwdA, cwdB, keyA, keyB,
     sessions, liveSessions, get sessionStatCalls() { return sessionStatCalls }, start }
 }
