@@ -983,7 +983,13 @@ test('moving reading directories repairs the canonical pages and rebinds subsequ
  const home = join(reading, '首页.md'), homeBefore = readFileSync(home, 'utf8')
  renameSync(reading, savedReading)
  callbacks.get(dir)('rename', '阅读')
- await waitFor(() => !sync.status().running && existsSync(home))
+ // The post-publication check can see missing pages during the move and
+ // enqueue a second audit. Drain it before isolating the detached callback.
+ await waitFor(() => {
+  const { running, pendingFiles } = sync.status()
+  return !running && pendingFiles === 0 && existsSync(home)
+ })
+ assert.deepEqual(sync.status().errors, [])
  assert.ok(callbacks.has(reading))
  assert.notEqual(callbacks.get(reading), oldReadingWatcher)
  assert.equal(readFileSync(join(savedReading, '首页.md'), 'utf8'), homeBefore)
