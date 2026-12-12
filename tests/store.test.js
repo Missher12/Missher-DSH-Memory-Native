@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,8 +15,7 @@ function makeStore(root, clock = () => NOW) {
 }
 
 function tempRoot(t) {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-test-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-test-')
   return root
 }
 
@@ -165,8 +165,7 @@ test('records and the global scope stay separated', (t) => {
 })
 
 test('two store instances on the same root keep both writes', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-store-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-store-')
   const first = new MemoryStore({ root }).open()
   const second = new MemoryStore({ root }).open()
   const a = first.write({ kind: 'fact', scope: 'project', projectKey: KEY, content: '第一个写入实例的记录' })
@@ -178,8 +177,7 @@ test('two store instances on the same root keep both writes', (t) => {
 })
 
 test('compaction re-reads before rewriting and keeps concurrent appends', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-store-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-store-')
   const first = new MemoryStore({ root }).open()
   const second = new MemoryStore({ root }).open()
   first.write({ kind: 'fact', scope: 'project', projectKey: KEY, content: '压缩之前的记录内容' })
@@ -192,8 +190,7 @@ test('compaction re-reads before rewriting and keeps concurrent appends', (t) =>
 })
 
 test('opening a newer schema version is refused while older versions migrate', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-store-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-store-')
   writeFileSync(join(root, 'meta.json'), JSON.stringify({ schemaVersion: 99 }))
   assert.throws(() => new MemoryStore({ root }).open(), /newer than supported/u)
   writeFileSync(join(root, 'meta.json'), JSON.stringify({ schemaVersion: 1 }))
@@ -204,8 +201,7 @@ test('opening a newer schema version is refused while older versions migrate', (
 })
 
 test('corrupt lines are quarantined to a diagnostic file', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-store-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-store-')
   const store = new MemoryStore({ root }).open()
   const file = join(root, 'projects', KEY, 'memories.jsonl')
   store.write({ kind: 'fact', scope: 'project', projectKey: KEY, content: '正常记录用于隔离测试' })

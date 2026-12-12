@@ -1,7 +1,7 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import fs, { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
@@ -16,8 +16,7 @@ function context() {
 }
 
 test('normal activation creates a reusable derived cache beside the authority', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-cache-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-cache-')
   const store = new MemoryStore({ root }).open()
   assert.ok(store.write({ scope: 'global', kind: 'fact', content: '持久测试选择中文输出', confidence: 0.9 }).ok)
   const { ctx, handlers } = context()
@@ -35,7 +34,9 @@ import { computeActivity, computeProfile, computeStats, knowledgeGraph } from '.
 import { createPanelBackend } from '../host/remote.js'
 import { deriveProfile } from '../host/profile.js'
 import { packRecords } from '../host/cache-records.js'
-import { packCache, unpackCache } from '../host/cache-binary.js'
+import { packCacheParts, unpackCache } from '../host/cache-binary.js'
+
+const packCache = data => Buffer.concat(packCacheParts(data))
 
 const fixedNow = 1_750_000_000_000
 const scopeA = [{ scope: 'project', projectKey: 'project-a' }]
@@ -43,8 +44,7 @@ const scopeB = [{ scope: 'project', projectKey: 'project-b' }]
 const globalScope = [{ scope: 'global', projectKey: null }]
 
 function createFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-cache-behavior-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-cache-behavior-')
   const store = new MemoryStore({ root, clock: () => fixedNow }).open()
   for (const input of [
     { id: 'a', scope: 'project', projectKey: 'project-a', content: 'ALPHA old 项目使用中文检索', kind: 'fact' },
@@ -215,8 +215,7 @@ test('write callbacks keep the index current without enumerating the whole libra
 })
 
 test('cached search honors validFrom for present and missing timestamps', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-cache-valid-from-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-cache-valid-from-')
   const store = new MemoryStore({ root, clock: () => fixedNow }).open()
   assert.ok(store.write({ id: 'future', scope: 'project', projectKey: 'project-a', kind: 'fact',
     content: 'FUTURE-CACHE-VALUE', validFrom: fixedNow + 1000, confidence: 0.9 }, { id: 'future' }).ok)
@@ -417,8 +416,7 @@ test('corrupt or missing cache and same-size external rewrites recover from the 
 })
 
 test('cached search preserves large term frequencies accepted by the authority', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-cache-long-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-cache-long-')
   const dir = join(root, 'global')
   mkdirSync(dir, { recursive: true })
   const record = { id: 'large', kind: 'fact', status: 'active', revision: 1, scope: 'global', projectKey: null,

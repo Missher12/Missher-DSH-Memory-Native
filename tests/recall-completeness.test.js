@@ -103,6 +103,12 @@ const versions = [['pnpm','9.12.3'],['Node','22.13.1'],['Redis','7.2.4'],['Postg
   ['Vite','8.5.1'],['React','19.2.1'],['TypeScript','5.8.2'],['Vitest','3.1.4']]
 const question = `琥珀项目的 ${versions.map(([name])=>name).join('、')} 版本分别是多少？`
 
+function freezeNov25(t, hour) {
+  const now = Date.UTC(2026, 10, 25, hour)
+  t.mock.method(Date, 'now', () => now)
+  return now
+}
+
 async function setup(t, inject = {}, fixtureContents = null, prepare, sessionQuery) {
   const root=mkdtempSync(join(tmpdir(),'memory-completeness-')),cwd=join(root,'project'),dataDir=join(root,'data')
   const key=projectIdentity(cwd).key, loc=scopePaths(dataDir,'project',key), handlers={},disposers=[]
@@ -177,8 +183,7 @@ test('ordinary English questions retain named subjects and recover factual claus
 })
 
 test('the previous value can be verified directly from a recorded change in ordinary chat', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   const original = "I just changed my last name and I'm still getting used to it, my old name was Harbor, but now it's Lumen."
   let root, chosen
   const ask = await setup(t, {}, [], (data, key) => {
@@ -208,8 +213,7 @@ test('the previous value can be verified directly from a recorded change in ordi
 })
 
 test('a past work role inside a mixed message remains usable and conflicting prior values stay unresolved', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let chosen
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (name, text) => durationSource(root, key, name, text, now - 86400_000)
@@ -241,8 +245,7 @@ test('a past work role inside a mixed message remains usable and conflicting pri
 })
 
 test('an explicitly recorded before and after value can answer two Chinese slots without swapping their coverage', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   const original = '我把构建通道从青桥稳定改成云桥预览。'
   let chosen
   const ask = await setup(t, {}, [], (root, key) => {
@@ -295,8 +298,7 @@ test('verified previous state does not mark a conflicting answer covered', async
 })
 
 test('typed fields can cite an adjacent sentence that refers to the same snapshot in one original message', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let root, originalId
   const original = '灰桦快照已完成调整。它每天凌晨3点执行，保留37天，因为旧窗口只覆盖到上月末。'
   const ask = await setup(t, {}, [], (data, key) => {
@@ -323,8 +325,7 @@ test('typed fields can cite an adjacent sentence that refers to the same snapsho
 })
 
 test('personal education recall requires completed study, matching level and field, and a stated institution', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let selected
   const teaching = 'I completed my undergrad in CS at Pine Creek University.'
   const ask = await setup(t, {}, [], (root, key) => {
@@ -354,8 +355,7 @@ test('personal education recall requires completed study, matching level and fie
 })
 
 test('personal gift recall keeps the actual gift tied to the requested recipient and occasion', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let selected, root
   const actual = "For my sister's birthday, I got her a red wool scarf."
   const ask = await setup(t, {}, [], (data, key) => {
@@ -379,8 +379,7 @@ test('personal gift recall keeps the actual gift tied to the requested recipient
 })
 
 test('received birthday gifts cannot borrow the giver from another family member', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [
     "I got a stand mixer as a birthday gift from my sister.",
   ], (root,key) => {
@@ -400,8 +399,7 @@ test('received birthday gifts cannot borrow the giver from another family member
 })
 
 test('a received gift answer requires the item, giver and occasion to agree', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let expected
   const asked = 'What did my dad give me as a birthday gift?'
   const ask = await setup(t, {}, [], (root,key) => {
@@ -437,8 +435,7 @@ test('coverage cannot back a gift from the wrong giver by matching item words', 
 })
 
 test('an earlier mistaken description is matched to the thing that was actually recorded', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let selected
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (name, text) => durationSource(root, key, name, text, now - 86400_000)
@@ -454,8 +451,7 @@ test('an earlier mistaken description is matched to the thing that was actually 
 })
 
 test('an adjacent reference preserves an English device attribute without joining different messages', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let display
   const original = 'I finished setting up my Alder TV. Its screen measures 42 inches.'
   const ask = await setup(t, {}, [], (data, key) => {
@@ -624,8 +620,7 @@ test('dinner attendance binds a renamed gathering to a dated user statement at t
 })
 
 test('undated and ambiguous events and a tight injection budget cannot become an exact total', async t => {
-  const now = Date.UTC(2026, 10, 25, 12)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 12)
   const ask = await setup(t, { maxItems: 2 }, [], (root, projectKey) => {
     const occurred = [
       ['one', 'I attended the Alder emergency drill #preparedness on 2026-11-10.'],
@@ -649,8 +644,7 @@ test('undated and ambiguous events and a tight injection budget cannot become an
 })
 
 test('same-day events with separate identifiers count separately and a later correction removes its attendance', async t => {
-  const now = Date.UTC(2026, 10, 25, 12)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 12)
   const desk = (root, projectKey) => {
     const sourceRows = [
       ['first', 'I attended the emergency drill #DR-101 on 2026-11-10.'],
@@ -824,8 +818,7 @@ function measureSources(root, projectKey, now, records) {
 }
 
 test('explicit remaining amounts use the right object and never substitute its total or pace', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let root, projectKey, sources
   const ask = await setup(t, {}, [], (directory, key) => {
     root = directory
@@ -865,8 +858,7 @@ test('explicit remaining amounts use the right object and never substitute its t
 })
 
 test('an age at an event requires the right person, event and explicitly recorded age', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -894,8 +886,7 @@ test('an age at an event requires the right person, event and explicitly recorde
 })
 
 test('a total for an explicit span requires a completed span carrying the total', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources, dataDir, projectKey
   const ask = await setup(t, {}, [], (root, key) => {
     dataDir = root
@@ -921,8 +912,7 @@ test('a total for an explicit span requires a completed span carrying the total'
 })
 
 test('remaining pages are calculated only from the same book and the latest authorized position', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let root, key, sources
   const ask = await setup(t, {}, [], (directory, projectKey) => {
     root = directory
@@ -957,8 +947,7 @@ test('remaining pages are calculated only from the same book and the latest auth
 })
 
 test('a sum of study years needs a supported beginning, graduation and continuous recorded periods', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let root, key, sources
   const ask = await setup(t, {}, [], (directory, projectKey) => {
     root = directory
@@ -1004,8 +993,7 @@ test('a sum of study years needs a supported beginning, graduation and continuou
 })
 
 test('recall ties an allocated duration to its activity and cadence, using the latest statement', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -1037,8 +1025,7 @@ test('recall ties an allocated duration to its activity and cadence, using the l
 })
 
 test('cumulative time uses the latest authorized range for the same work', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let root, sources
   const ask = await setup(t, {}, [], (directory, key) => {
     root = directory
@@ -1082,8 +1069,7 @@ test('cumulative time uses the latest authorized range for the same work', async
 })
 
 test('a race personal best uses the latest supported record for the same race', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, oldId, latestId
   const latest = "I'm training for another charity 5K run coming up and I was wondering if you could give me some tips on how to improve my endurance. By the way, I'm hoping to beat my personal best time of 25:50 this time around."
   const ask = await setup(t, {}, [], (data, key) => {
@@ -1135,8 +1121,7 @@ test('a race personal best uses the latest supported record for the same race', 
 })
 
 test('conflicting race bests at the same timestamp stay disputed', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, {}, [], (root, key) => {
     measureSources(root, key, now, [
       ['first-best', 'I set a personal best time in the charity 5K run with a time of 25:50.', 1],
@@ -1151,8 +1136,7 @@ test('conflicting race bests at the same timestamp stay disputed', async t => {
 })
 
 test('same-time cumulative durations stay disputed', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, {}, [], (root, key) => {
     measureSources(root, key, now, [
       ['first', 'I have spent ten hours on my coastal mural.', 1],
@@ -1168,8 +1152,7 @@ test('same-time cumulative durations stay disputed', async t => {
 })
 
 test('中文组合问题只核对各项投入时长，撤回原话后原值无法召回', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources, dataDir, projectKey
   const ask = await setup(t, {}, [], (root, key) => {
     dataDir = root
@@ -1201,8 +1184,7 @@ test('中文组合问题只核对各项投入时长，撤回原话后原值无�
 })
 
 test('a completed stay links the duration only to its own narrated destination', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -1229,8 +1211,7 @@ test('a completed stay links the duration only to its own narrated destination',
 })
 
 test('the commute keeps its each-way meaning and a completed task uses its own elapsed time', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, {}, [], (root, key) => {
     measureSources(root, key, now, [
       ['commute', "I've been listening to audiobooks during my daily commute, which takes 45 minutes each way."],
@@ -1256,8 +1237,7 @@ test('the commute keeps its each-way meaning and a completed task uses its own e
 })
 
 test('a routine change keeps both periods from one original and rejects a different activity', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -1284,8 +1264,7 @@ test('a routine change keeps both periods from one original and rejects a differ
 })
 
 test('a routine can cite an earlier cadence when the old venue is unconfirmed', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, {}, [], (root, key) => {
     measureSources(root, key, now, [
       ['older', 'I saw some people playing tennis at the riverside park. That reminds me of my own weekly tennis sessions with friends.', 80],
@@ -1303,8 +1282,7 @@ test('a routine can cite an earlier cadence when the old venue is unconfirmed', 
 })
 
 test('the item limit preserves a disputed duration when only one quote fits', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, { maxItems: 1 }, [], (root, key) => {
     measureSources(root, key, now, [
       ['one-stay', 'I stayed in Japan for two weeks.', 100],
@@ -1320,8 +1298,7 @@ test('the item limit preserves a disputed duration when only one quote fits', as
 })
 
 test('中文停留和通勤的两个时长各读各的原话', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -1352,8 +1329,7 @@ test('中文停留和通勤的两个时长各读各的原话', async t => {
 })
 
 test('中文前后频率在同一条原话中识别明确变化', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   let sources
   const ask = await setup(t, {}, [], (root, key) => {
     sources = measureSources(root, key, now, [
@@ -1381,8 +1357,7 @@ test('中文前后频率在同一条原话中识别明确变化', async t => {
 })
 
 test('中文任务耗时只取已完成的原话，并核对中文数字', async t => {
-  const now = Date.UTC(2026, 10, 25)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 0)
   const ask = await setup(t, {}, [], (root, key) => {
     measureSources(root, key, now, [
       ['task', '我花了半个小时组装好白桦书架。'],
@@ -1413,8 +1388,7 @@ function durationSource(root, projectKey, messageId, text, eventTime, timeZone =
 }
 
 test('a place question joins an asserted action and location across authorized conversations', async t => {
-  const now = Date.UTC(2026, 10, 25, 10)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 10)
   let root, actionId, placeId
   const action = 'I displayed my cobalt sensor at my first optics conference.'
   const place = 'I attended my first optics conference at Juniper University.'
@@ -1462,8 +1436,7 @@ test('a place question joins an asserted action and location across authorized c
 })
 
 test('a place association needs a unique event and enough budget for both original statements', async t => {
-  const now = Date.UTC(2026, 10, 25, 10)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 10)
   const seed = ({ conflict, action = 'I tested the amber monitor at workshop AX-112.',
     place = 'Workshop AX-112 took place at Marrow Campus.' } = {}) => (root, projectKey) => {
     const add = (name, text) => durationSource(root, projectKey, name, text, now - 1000)
@@ -1717,8 +1690,7 @@ test('中文询问事件发生时已使用多久按各自原消息日期核对',
 })
 
 test('a personal count requires an explicit assertion about the requested unit and uses the newest original event', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, recent
   const query = 'How many stars do I need to reach Gold in the Cedar Rewards program?'
   const ask = await setup(t, {}, [], (dataDir, projectKey) => {
@@ -1772,8 +1744,7 @@ test('count coverage treats a numeral as a whole and rejects approximations', ()
 })
 
 test('a redeemable count preserves the program scope and accepts explicitly counted entitlements', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let expected
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'old-redemption', "I've accumulated enough points for a single free night's stay at any Ash Hotel.", now - 432_000_000)
@@ -1801,8 +1772,7 @@ test('a redeemable count preserves the program scope and accepts explicitly coun
 })
 
 test('a tried collection count selects the latest actual update for the named collection', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, current, older
   const ask = await setup(t, {}, [], (directory, key) => {
     root = directory
@@ -1836,8 +1806,7 @@ test('a tried collection count selects the latest actual update for the named co
 })
 
 test('only an adjacent context in the same original can scope a tried count', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let expected
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (id, text, at) => durationSource(root, key, id, text, at)
@@ -1858,8 +1827,7 @@ test('only an adjacent context in the same original can scope a tried count', as
 })
 
 test('same-time count conflicts and another unit cannot establish a current count', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'stock-a', '我现在在北门仓有五块树莓派。', now)
     durationSource(root, key, 'stock-b', '我现在在北门仓有八块树莓派。', now)
@@ -1880,8 +1848,7 @@ test('same-time count conflicts and another unit cannot establish a current coun
 })
 
 test('completed series totals use the latest same-author original and the activity scope', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let dataDir, earlier, current, short
   const named = "I've been brushing up on my Python skills by watching Ava Reed's Python programming series on YouTube, and I've completed 20 videos so far."
   const latest = "I've completed 30 videos of Ava Reed's Python series, and I'm excited to apply my Python skills to parsing documents."
@@ -1943,8 +1910,7 @@ test('compound number words cannot bypass unit and series validation', () => {
 })
 
 test('a shortened series title requires evidence for the same topic and full creator', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'full', "I've completed 11 episodes of Su Lin's Rust programming series.", now - 2000)
     durationSource(root, key, 'abbreviated', "I've completed 12 episodes of Su Lin's Rust series.", now - 1000)
@@ -1957,8 +1923,7 @@ test('a shortened series title requires evidence for the same topic and full cre
 })
 
 test('an explicit counted reference keeps its same-statement noun and separates plans that follow it', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let expected
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'unrelated-reference', "Speaking of my relay boards, I've got eleven of them.", now)
@@ -1974,8 +1939,7 @@ test('an explicit counted reference keeps its same-statement noun and separates 
 })
 
 test('an underspecified correction does not replace a scoped amount or present the older amount as current', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'older-definition', 'I need 80 credits to unlock Amber in the Juniper program.', now - 86_400_000)
     durationSource(root, key, 'unknown-program-correction', 'Actually, I need 60 credits to unlock Amber, not 80.', now)
@@ -1989,8 +1953,7 @@ test('an underspecified correction does not replace a scoped amount or present t
 })
 
 test('a same-park species update keeps the authorized bird list separate from other totals', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, earlierId, newestId
   const earlier = "By the way, speaking of bird identification, I've been keeping track of the species I've seen in my local park, and I've managed to spot 27 different species so far."
   const newest = "By the way, speaking of woodpeckers, I just saw a Northern Flicker in my local park last weekend, which brings my total species count to 32."
@@ -2041,8 +2004,7 @@ test('a same-park species update keeps the authorized bird list separate from ot
 })
 
 test('an explicitly observed bird total survives a competing wildlife list, while a loose update does not', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, project, latest
   const ask = await setup(t, {}, [], (data, key) => {
     root = data
@@ -2069,8 +2031,7 @@ test('an explicitly observed bird total survives a competing wildlife list, whil
 })
 
 test('an explicit competing observation total blocks an unqualified species update', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'birds-list',
       "I've been tracking the species of birds I've seen in my local park, and I've spotted 27 different species.", now - 5000)
@@ -2085,8 +2046,7 @@ test('an explicit competing observation total blocks an unqualified species upda
 })
 
 test('a bird subgroup tracker does not establish the number of all bird species', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'woodpecker-list',
       "Speaking of woodpeckers, I've been keeping track of the species I've seen in my local park, and I've observed five different species.", now - 5000)
@@ -2099,8 +2059,7 @@ test('a bird subgroup tracker does not establish the number of all bird species'
 })
 
 test('a cumulative completion count uses the latest milestone in the same activity', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let latest, older, dataDir
   const ask = await setup(t, {}, [], (root, key) => {
     dataDir = root
@@ -2138,8 +2097,7 @@ test('a cumulative completion count uses the latest milestone in the same activi
 })
 
 test('regular writing progress uses the latest count from the same writing activity', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, latestId, olderId
   const latest = "By the way, I've been writing regularly for three months now, and it's been amazing - I've even managed to complete 7 short stories since I started."
   const older = "Speaking of which, I was wondering, do you think it's a good idea to set a goal for a certain number of short stories per month? I've written four so far since I started writing regularly, and I'm hoping to keep the momentum going."
@@ -2213,8 +2171,7 @@ test('answer coverage binds leadership counts to the initial role and current pe
 })
 
 test('collection progress uses the latest explicit total from the same collecting period', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let dataDir, older, latest, newYork
   const quote = "I just realized I've added 25 new postcards to my collection since I started collecting again."
   const ask = await setup(t, {}, [], (root, key) => {
@@ -2257,8 +2214,7 @@ test('collection progress uses the latest explicit total from the same collectin
 })
 
 test('conflicting cumulative counts stay unresolved when the observations share a timestamp', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'direct-total', 'We completed three inspection rounds since joining the audit team.', now - 1000)
     durationSource(root, key, 'conflicting-total', 'We finished our fourth inspection round since we joined the audit team.', now - 1000)
@@ -2269,8 +2225,7 @@ test('conflicting cumulative counts stay unresolved when the observations share 
 })
 
 test('a completed ordinal does not count earlier unfinished work', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'asserted-before-gap', 'I completed four projects since starting painting classes.', now - 3000)
     durationSource(root, key, 'skipped', 'I finished my fifth project since starting painting classes, but I skipped the first four.', now - 1000)
@@ -2288,8 +2243,7 @@ test('a completed ordinal does not count earlier unfinished work', async t => {
 })
 
 test('a literal total is usable even when completion skipped earlier work', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'skipped-and-counted',
       "I've completed two reports since starting writing classes, but I skipped the first three.", now - 1000)
@@ -2303,8 +2257,7 @@ test('a literal total is usable even when completion skipped earlier work', asyn
 })
 
 test('an updated requirement quotes both authorized adjacent user messages', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const anchor = "I'm trying to unlock Amber in my Juniper program, which I know requires a certain number of credits."
   const correction = 'Actually, I need 60 credits to unlock Amber, not 80.'
   let dataDir, scope, previous, changed
@@ -2340,8 +2293,7 @@ test('an updated requirement quotes both authorized adjacent user messages', asy
 })
 
 test('stocked inventory uses the newest original for the same container and unit', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let dataDir, oldId, latestId
   const early = 'I need to use some of our eggs, we have a lot stocked up in the fridge - 30 dozen at the moment!'
   const latest = "I was thinking of using some of our fresh eggs from the coop - we've got 20 dozen stocked up in the fridge right now."
@@ -2390,8 +2342,7 @@ test('stocked inventory uses the newest original for the same container and unit
 })
 
 test('answering a stock question keeps the literal object and storage owner', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'true-stock', 'I keep four boxes of amber bulbs stored in my back cabinet.', now - 1000)
     durationSource(root, key, 'mixed-stock', 'I have seven boxes of amber bulbs stocked in our back cabinet.', now)
@@ -2408,8 +2359,7 @@ test('answering a stock question keeps the literal object and storage owner', as
 })
 
 test('legacy requirements use the native predecessor and never skip a hidden user message', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const sessions = new Map()
   let shifted = false, historicalRead = 0, previous, changed
   const ask = await setup(t, {}, [], (root, key, cwd) => {
@@ -2451,8 +2401,7 @@ test('legacy requirements use the native predecessor and never skip a hidden use
 })
 
 test('a current audience count uses the named account in the same original and excludes unrelated scopes', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const own = "I just checked my AshVid account. I just checked and I'm now at 46 followers, which is a nice milestone!"
   let chosen, dataDir
   const ask = await setup(t, {}, [], (root, key) => {
@@ -2490,8 +2439,7 @@ test('a current audience count uses the named account in the same original and e
 })
 
 test('a measured audience update can continue a single personal topic across an intervening request', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const own = "I'm trying to increase my social media presence. Can you help me generate engaging promotional content on CoastCast? By the way, I just checked and I'm now at 91 subscribers."
   let chosen
   const ask = await setup(t, {}, [], (root, key) => {
@@ -2511,8 +2459,7 @@ test('a measured audience update can continue a single personal topic across an 
 })
 
 test('a scoped correction keeps its positive count and an adjacent warehouse value keeps its location', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let correction, warehouse
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'older-definition', 'I need 80 credits to unlock Amber in the Juniper program.', now - 172_800_000)
@@ -2541,8 +2488,7 @@ test('a scoped correction keeps its positive count and an adjacent warehouse val
 })
 
 test('an active compact count and a disagreeing original both remain visible for verification', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, original
   const ask = await setup(t, {}, ['I currently have 6 relay boards in the East Station cabinet.'], (dataDir, key) => {
     root = dataDir
@@ -2645,8 +2591,7 @@ test('a price difference keeps the budget and actual cost as separate evidence',
 })
 
 test('fundraising differences require the original goal and the amount raised at the same event', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let root, goal, raised
   const ask = await setup(t, {}, [], (data, key) => {
     root = data
@@ -2709,8 +2654,7 @@ test('meal totals keep unclassified meals separate and verify an exact partial a
 })
 
 test('a fare comparison grounds the two modes independently and forgets a missing operand', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let root, taxi, train
   const ask = await setup(t, {}, [], (data, key) => {
     root = data
@@ -2748,8 +2692,7 @@ test('a fare comparison grounds the two modes independently and forgets a missin
 })
 
 test('savings from documented estimates retain the route, currency and uncertainty', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let rail, taxi
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (id, text) => durationSource(root, key, id, text, now - 3600_000)
@@ -2786,8 +2729,7 @@ test('savings from documented estimates retain the route, currency and uncertain
 })
 
 test('a corrected payment quote and an earlier quote must be for the same named supplier', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let initial, final, root
   const ask = await setup(t, {}, [], (data, key) => {
     root = data
@@ -2815,8 +2757,7 @@ test('a corrected payment quote and an earlier quote must be for the same named 
 })
 
 test('a named travel agency and ticket quote can supply both amounts while the booking identity is unresolved', async t => {
-  const now = Date.UTC(2026, 10, 25, 14)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 14)
   let revised, initial
   const ask = await setup(t, {}, [], (root, key) => {
     revised = durationSource(root, key, 'revised', 'I booked the trip with Fern Travel Agency. The revised price was $4,200 for the trip.', now - 86400_000)
@@ -2846,8 +2787,7 @@ test('the Chinese amount comparison keeps both currencies verbatim and avoids a 
 })
 
 test('a purchase total needs the actual amount and authorized original for each named item', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, clamp, mount
   const ask = await setup(t, {}, [], (data, key) => {
     root = data
@@ -2889,8 +2829,7 @@ test('a purchase total needs the actual amount and authorized original for each 
 })
 
 test('a named purchase can be priced by an explicit same-statement reference to that item', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   const ask = await setup(t, {}, [], (root, key) => {
     durationSource(root, key, 'named-stand', 'I purchased the quilted stand for $27.', now - 86400_000)
     durationSource(root, key, 'reference',
@@ -2905,8 +2844,7 @@ test('a named purchase can be priced by an explicit same-statement reference to 
 })
 
 test('actual spending questions require individually attributed receipts and keep the paid scope after forgetting', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let dataDir, clamp, mount
   const ask = await setup(t, {}, [], (root, key) => {
     dataDir = root
@@ -2953,8 +2891,7 @@ test('actual spending questions require individually attributed receipts and kee
 })
 
 test('an individually described purchase can recover an exact remembered receipt amount', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let chosen
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (id, text) => durationSource(root, key, id, text, now - 86400_000)
@@ -2973,8 +2910,7 @@ test('an individually described purchase can recover an exact remembered receipt
 })
 
 test('a Chinese spending question retains two purchase subjects and confirms only the user’s own amounts', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let clamp, bracket
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (id, text) => durationSource(root, key, id, text, now - 86400_000)
@@ -2993,8 +2929,7 @@ test('a Chinese spending question retains two purchase subjects and confirms onl
 })
 
 test('a charge stated at the end of an expense list belongs to its named item', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let washer, pass
   const ask = await setup(t, {}, [], (root, key) => {
     const add = (id, text) => durationSource(root, key, id, text, now - 86400_000)
@@ -3050,8 +2985,7 @@ test('a named price difference is absolute and avoids adding unlike currencies',
 })
 
 test('an item list keeps names with and intact and never allocates a bundle price to each item', async t => {
-  const now = Date.UTC(2026, 10, 25, 13)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 13)
   let root, key, filters
   const ask = await setup(t, {}, [], (data, project) => {
     root = data; key = project
@@ -3261,8 +3195,7 @@ test('an English name question requires the requested object and evidence of its
 })
 
 test('an original message after the current question cannot provide its answer', async t => {
-  const now = Date.UTC(2026, 10, 25, 12)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 12)
   const question = 'What is the name of my office rabbit?'
   const ask = await setup(t, {}, [], (root, projectKey) => {
     const source = saveSource(root, { sessionId: 'later-chat', messageId: 'naming', projectKey,
@@ -3406,8 +3339,7 @@ test('dated attendance uses the requested calendar month and the client year to 
 })
 
 test('total driving time uses completed one-way times for distinct destinations', async t => {
-  const now = Date.UTC(2026, 10, 25, 15)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 15)
   const setupRoads = ({ blockTrip = false, conflict = false, denied = false } = {}) => async (root, projectKey) => {
     const add = (messageId, text, scope = projectKey) => {
       const at = now - 86_400_000
@@ -3688,8 +3620,7 @@ The verified answer states that the total amount of money you earned from sellin
 })
 
 test('personal charity totals keep collective proceeds out and report any missing total', async t => {
-  const now = Date.UTC(2026, 10, 25, 15)
-  t.mock.method(Date, 'now', () => now)
+  const now = freezeNov25(t, 15)
   const seed = includeTotal => (root, projectKey) => {
     const add = (id, text, key = projectKey) => {
       const at = now - 1000

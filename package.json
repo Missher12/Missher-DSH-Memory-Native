@@ -1,6 +1,6 @@
 {
   "name": "@missher/dsh-memory",
-  "version": "1.13.6",
+  "version": "2.0.0",
   "private": true,
   "description": "Local-first long-term memory for DeepSeek Harness: automatic capture, context injection and a native management panel.",
   "type": "module",
@@ -65,7 +65,8 @@
     "eval": "node scripts/eval-recall.mjs",
     "lexical:build": "python3 scripts/build-lexical-wasm.py",
     "pack": "python3 scripts/pack-plugin.py",
-    "client:build": "python3 scripts/build-client.py",
-    "client:check": "python3 scripts/build-client.py --check"
+    "prepare": "node scripts/build-client.mjs",
+    "client:build": "node scripts/build-client.mjs",
+    "client:check": "node scripts/build-client.mjs --check"
   }
 }

@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { CapturePipeline, segmentSources } from '../host/capture.js'
-import { automaticBudget, dayKey, MIN_CONTINUATION_CHARS, nextDayStart, requestOutputCapacity, splitRanges } from '../host/capture-budget.js'
+import { automaticBudget, dayKey, MIN_CONTINUATION_CHARS, requestOutputCapacity, splitRanges } from '../host/capture-budget.js'
 import { CAPTURE_DIR, captureResultUnconfirmed, readCaptureTasks, recoverCaptureTasks, saveSource, TASKS_FILE, TURNS_FILE } from '../host/capture-journal.js'
 import { resolveConfig } from '../host/config.js'
 
+const nextDayStart = ms => new Date(ms).setHours(24, 0, 0, 0)
 const taskId = n => `cap_${n.toString(16).padStart(24, '0')}`
 const turnId = n => `turn_${n.toString(16).padStart(24, '0')}`
 const encode = rows => rows.map(row => JSON.stringify(row)).join('\n') + '\n'

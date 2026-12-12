@@ -11,32 +11,12 @@
 
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
 const PROJECT_KEY_PATTERN = /^[\p{L}\p{N}._-]{1,80}$/u
 
 export const SOURCE_PASSAGE_CACHE_DIR = '.derived-source-passages'
 export const SOURCE_PASSAGE_CACHE_KEY = 'terms.key'
-
-/** Resolve the DSH home directory the same way the rest of the Harness does. */
-export function resolveDshHome(configured) {
-  const explicit = typeof configured === 'string' ? configured.trim() : ''
-  if (explicit) return resolve(explicit)
-  const env = process.env.DSH_HOME?.trim()
-  if (env) return resolve(env)
-  return join(homedir(), '.dsh')
-}
-
-/**
- * Resolve the plugin's data root.
- * @param {{ dataDir?: string | null, dshHome?: string | null }} [options]
- */
-export function resolveMemoryRoot(options = {}) {
-  const dataDir = typeof options.dataDir === 'string' ? options.dataDir.trim() : ''
-  if (dataDir) return resolve(dataDir)
-  return join(resolveDshHome(options.dshHome ?? undefined), 'dsh-memory')
-}
 
 /**
  * Derive the stable project key for an absolute working directory.

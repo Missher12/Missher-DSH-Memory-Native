@@ -141,6 +141,9 @@ export class ObsidianSync {
     this.watchedTarget = null
   }
   #closeWatchers() {
+    clearTimeout(this.readingCheck)
+    this.readingCheck = null
+    this.publishedPages.clear()
     for (const path of this.watchedPaths.keys()) this.#closeWatcher(path)
     this.watchTarget = null
   }
@@ -271,10 +274,30 @@ export class ObsidianSync {
     }
     if (complete && includeReading) { this.watchedTarget = dir; this.watcherErrors = 0 }
   }
+  publishedPages = new Map()
+  // Native events can be coalesced with our own rename, or lost before the
+  // watcher attaches. Check only newly published pages, once per burst.
+  #verifyPublishedPages(dir) {
+    if (!this.publishedPages.size || this.readingCheck || this.disposed) return
+    const pending = this.publishedPages
+    this.readingCheck = setTimeout(async () => {
+      this.readingCheck = null
+      this.publishedPages = new Map()
+      const current = () => !this.disposed && this.watchTarget === dir && this.getConfig()?.autoSync
+      for (const [file, stamp] of pending) {
+        if (!current()) return
+        if (await matchesFile(join(dir, file), stamp)) continue
+        if (!current() || this.state?.readingStamps?.[file] !== stamp) continue
+        this.changedFiles.add(file)
+        this.#scheduleWatcherRun()
+      }
+    }, 420)
+    this.readingCheck.unref?.()
+  }
   #scheduleWatcherRun() {
-    if (this.disposed) return
-    clearTimeout(this.changeTimer)
+    if (this.disposed || this.changeTimer) return
     this.changeTimer = setTimeout(() => {
+      this.changeTimer = null
       if (this.disposed || this.stopped || this.getConfig()?.autoSync !== true) return
       const fullScan = this.fullScanRequested
       void this.run({ fullScan, automatic: true, files: [...this.changedFiles], recordIds: [...this.changedRecordIds],
@@ -314,6 +337,7 @@ export class ObsidianSync {
     this.#closeWatchers()
     this.fullScanRequested = true
     clearTimeout(this.changeTimer)
+    this.changeTimer = null
     if (this.getConfig()?.autoSync !== true || !this.getConfig()?.vaultPath) return Promise.resolve(this.status())
     return this.run({ fullScan: true, automatic: true })
   }
@@ -901,6 +925,7 @@ export class ObsidianSync {
       atomicWritePrivate(stateFile, serialized)
     }
     this.#ensureWatchers(dir)
+    this.#verifyPublishedPages(dir)
     if (fullScan) this.lastFullScanAt = result.at
     for (const error of result.errors) if (error.file) this.changedFiles.add(error.file)
     result.conflicts = this.#visibleConflicts(result.conflicts)

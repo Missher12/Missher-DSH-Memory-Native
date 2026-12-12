@@ -5,7 +5,7 @@
  * No Typert code generator runs for this plugin, so the protocol used here is
  * the documented source-reflection mode: one public instance method per
  * endpoint, one `input` argument carrying the request object. The Client half
- * hand-authors the matching descriptors (strict codecs are required for
+ * generates matching descriptors from the same table (strict codecs are required for
  * `$mount`; they are not used for boundary parsing in source mode).
  *
  * Everything in this module is pure with respect to Cordis: it receives the
@@ -15,6 +15,7 @@
  * @module dsh-memory/host/remote-contract
  */
 
+import { PANEL_RESULT_TYPES } from './panel-methods.js'
 import { statSync } from 'node:fs'
 
 import { isBackupFormat } from './backup.js'
@@ -26,7 +27,7 @@ import { buildKnowledgeGraph, listKnowledgeNotes, promoteMemoryToKnowledge, read
 import { knowledgeAuthority, withKnowledgeWriter } from './knowledge-authority.js'
 import { deriveProjectBrief } from './project-brief.js'
 import { readMaintenance } from './maintenance.js'
-import { mergeConfigObjects, settingsToConfig } from './settings.js'
+import { mergeConfigObjects, settingsToConfig, SETTING_FIELDS } from './settings.js'
 import {
   exportKnowledgeToVault,
   exportToObsidian,
@@ -49,9 +50,7 @@ export const PANEL_PACKAGE = '@missher/dsh-memory'
 export const PANEL_SERVICE = 'dshMemory'
 export const PANEL_NAMESPACE = 'dshMemory'
 /** Every endpoint the panel mounts, in declaration order. */
-export const PANEL_METHODS = Object.freeze(['list', 'stats', 'projectBrief', 'activity', 'profile', 'update', 'removeMemory', 'rebuildIndex', 'updateSettings', 'exportData', 'importData', 'backup', 'restoreMemory', 'purgeMemory', 'history', 'restoreRevision', 'bulkAction', 'topicSuggestions', 'mergeTopics', 'obsidianExport', 'obsidianImport', 'obsidianStatus', 'obsidianSync', 'obsidianResolve', 'knowledgeGraph', 'knowledgePromote', 'knowledgeList', 'knowledgeNote', 'knowledgeSave', 'knowledgeSync', 'captureStatus', 'captureRetry', 'semanticModel', 'localSharing'])
-/** The single JSON argument wire field of every endpoint. */
-export const PANEL_INPUT_WIRE = 'input'
+export const PANEL_METHODS = Object.freeze(Object.keys(PANEL_RESULT_TYPES))
 /** Maximum records returned by one `list` call. */
 export const PANEL_LIMIT = Object.freeze({ default: 100, max: 200 })
 /** Statuses the panel can filter on (tombstones stay hidden). */
@@ -184,100 +183,44 @@ export function listMemories(backend, raw) {
   const offset = optionalInteger(input.offset, 'offset', 0, 0, 100000)
   const resolvedProjectKey = scope === 'project' ? (projectKey ?? currentProjectKey(backend.store)) : null
 
-  if (scope === 'project' && resolvedProjectKey === null) {
-    return {
-      scope,
-      projectKey: null,
-      currentProjectKey: null,
-      items: [],
-      shown: 0,
-      total: 0,
-      offset,
-      kindCounts: { preference: 0, fact: 0, decision: 0, episode: 0 },
-      topicCounts: { __none__: 0 },
-    }
-  }
-
-  const statuses = status === undefined ? PANEL_FILTER_STATUSES.filter((value) => value !== 'deleted') : [status]
-  let records
-  let queryPage = null
-  if (status === 'deleted') {
-    records = backend.store.list(scope, scope === 'project' ? resolvedProjectKey : null, { includeDeleted: true })
-      .filter((record) => hotRecord(record).status === 'deleted')
-    if (query !== undefined) {
-      const needle = query.toLowerCase()
-      records = records.filter((record) => String(record.content ?? '').toLowerCase().includes(needle))
-    }
-  } else if (query !== undefined) {
-    // The page limit applies to the RETURNED page. The index counts/facets all
-    // matches without materialising 50k hits or their term explanations.
-    queryPage = backend.index.searchPage(query, {
-      statuses,
-      scopes: [scope],
-      projectKey: scope === 'project' ? resolvedProjectKey : null,
-      kinds: kind === undefined ? null : [kind],
-      ...(topic === undefined ? {} : { topic }),
-      now: Date.now(),
-      limit,
-      offset,
-    })
-    records = []
+  const empty = scope === 'project' && resolvedProjectKey === null
+  const statuses = status === undefined ? PANEL_FILTER_STATUSES.filter(value => value !== 'deleted') : [status]
+  let page
+  if (!empty && query !== undefined && status !== 'deleted') {
+    const ranked = backend.index.searchPage(query, { statuses, scopes:[scope], projectKey:resolvedProjectKey,
+      kinds:kind ? [kind] : null, topic, now:Date.now(), limit, offset })
+    page = { ...ranked, rows:ranked.hits.map(hit => hit.record) }
   } else {
-    records = backend.store.list(scope, scope === 'project' ? resolvedProjectKey : null).filter((record) => {
-      return statuses.includes(hotRecord(record).status)
-    })
-  }
-
-  if (queryPage !== null) {
-    const kindCounts = { preference: 0, fact: 0, decision: 0, episode: 0 }
-    for (const [key, count] of Object.entries(queryPage.kindCounts)) {
-      if (Object.hasOwn(kindCounts, key)) kindCounts[key] = count
+    const store = backend.store
+    const view = empty ? {rows:[]} : store.orderedView?.(scope, resolvedProjectKey) ??
+      { rows:store.list(scope, resolvedProjectKey, { includeDeleted:true }) }
+    const needle = query?.toLowerCase()
+    let group = view.browse
+    if (!group || group.status !== status || group.kind !== kind || needle !== undefined) {
+      const kindCounts = {}, topics = new Map(), rows = []
+      for (const record of view.rows) {
+        const meta = hotRecord(record)
+        if (!statuses.includes(meta.status) || (needle && !String(record.content ?? '').toLowerCase().includes(needle))) continue
+        if (MEMORY_KINDS.includes(meta.kind)) kindCounts[meta.kind] = (kindCounts[meta.kind] ?? 0) + 1
+        if (kind && kind !== meta.kind) continue
+        const name = typeof meta.topic === 'string' && meta.topic ? meta.topic : null
+        if (!topics.has(name)) topics.set(name, [])
+        topics.get(name).push(record)
+        rows.push(record)
+      }
+      const topicCounts = Object.fromEntries(Array.from(topics, ([name, items]) => [name ?? '__none__', items.length]))
+      topicCounts.__none__ = (topics.get(null)?.length ?? 0) + (topics.get('__none__')?.length ?? 0)
+      group = { status, kind, rows, topics, kindCounts, topicCounts }
+      if (needle === undefined) view.browse = group
     }
-    return {
-      scope,
-      projectKey: resolvedProjectKey,
-      currentProjectKey: currentProjectKey(backend.store),
-      items: queryPage.hits.map((hit) => projectRecord(hit.record)),
-      shown: queryPage.hits.length,
-      total: queryPage.total,
-      offset,
-      kindCounts,
-      topicCounts: { __none__: 0, ...queryPage.topicCounts },
-    }
+    const rows = topic === undefined ? group.rows : group.topics.get(topic === '__none__' ? null : topic) ?? []
+    page = { ...group, total:rows.length, rows:rows.slice(offset,offset+limit) }
   }
-
-  const kindCounts = { preference: 0, fact: 0, decision: 0, episode: 0 }
-  const topicCounts = { __none__: 0 }
-  const byKind = records.filter((record) => {
-    const entry = hotRecord(record)
-    if (Object.hasOwn(kindCounts, entry.kind)) kindCounts[entry.kind] += 1
-    return kind === undefined || entry.kind === kind
-  })
-  for (const record of byKind) {
-    const entry = hotRecord(record)
-    const value = typeof entry.topic === 'string' && entry.topic !== '' ? entry.topic : null
-    if (value === null) topicCounts.__none__ += 1
-    else topicCounts[value] = (topicCounts[value] ?? 0) + 1
-  }
-  const filtered = topic === undefined
-    ? byKind
-    : byKind.filter((record) => {
-      const entry = hotRecord(record)
-      const value = typeof entry.topic === 'string' && entry.topic !== '' ? entry.topic : null
-      return topic === '__none__' ? value === null : value === topic
-    })
-  const total = filtered.length
-  const start = Math.min(offset, total)
   return {
-    scope,
-    projectKey: resolvedProjectKey,
-    currentProjectKey: currentProjectKey(backend.store),
-    items: filtered.slice(start, start + limit).map(projectRecord),
-    shown: Math.min(limit, total - start),
-    total,
-    offset,
-    kindCounts,
-    topicCounts,
+    scope, projectKey:resolvedProjectKey, currentProjectKey:empty ? null : currentProjectKey(backend.store),
+    items:page.rows.map(projectRecord), shown:page.rows.length, total:page.total, offset,
+    kindCounts:{ preference:0, fact:0, decision:0, episode:0, ...page.kindCounts },
+    topicCounts:{ __none__:0, ...page.topicCounts },
   }
 }
 
@@ -367,6 +310,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
   const captureState = backend.getCaptureStatus?.({ includeTasks: false })
   const healthChecks = backend.getHealthChecks?.(captureState) ?? {}
   return {
+    acceleration: { query: backend.index?.queryMetrics, order: backend.store.orderMetrics },
     health: memoryHealth({ isolation: backend.isolation, settingsIssue, maintenance, capture: captureState?.counts, store: backend.store, total, deleted, checks: healthChecks }),
     active: counts.active,
     candidate: counts.candidate,
@@ -393,6 +337,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
     semantic: backend.getSemanticStatus?.() ?? null,
     usage: computeUsageSummary(backend.root),
     capture: captureState?.counts ?? null,
+    captureTimings: captureState?.timings ?? null,
     captureStoppedPartial: captureState?.stoppedPartial ?? 0,
     captureBudget: captureState?.budget ?? null,
     captureStorage: captureState?.storage ?? null,
@@ -419,8 +364,14 @@ export function projectBrief(backend, raw) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new PanelInputError('offset must be a nonnegative safe integer')
   try {
     if (input.relatedTo != null && !isValidMemoryId(input.relatedTo)) throw new PanelInputError('invalid memory id')
-    return deriveProjectBrief(backend.store, { projectKey: input.projectKey, limit, offset, now: Date.now(),
+    const page = deriveProjectBrief(backend.store, { projectKey: input.projectKey, limit, offset, now: Date.now(),
+      directory: input.directory === true, topic: typeof input.topic === 'string' ? input.topic : null,
       topics: backend.projectTopics, relatedTo: input.relatedTo })
+    if (input.directory === true && !input.relatedTo && !offset && backend.continuity) {
+      const summary = backend.continuity.summary(input.projectKey, typeof input.topic === 'string' ? input.topic : '')
+      if (summary) page.handoff = summary
+    }
+    return page
   } catch (error) {
     throw new PanelInputError(error instanceof Error ? error.message : String(error))
   }
@@ -484,18 +435,6 @@ export function computeProfile(backend, raw) {
     : deriveProfile(backend.store.listAll(), { limit, now: Date.now() })
 }
 
-const PANEL_SETTINGS_FIELDS = Object.freeze([
-  'captureEnabled',
-  'injectEnabled',
-  'injectMaxTokens',
-  'injectOpeningProjectKey',
-  'retentionEpisodeDays',
-  'maintenanceEnabled',
-  'obsidianAutoSync',
-  'obsidianVaultPath',
-  'obsidianFolder',
-])
-
 /**
  * Persist user-editable settings; the activation callback re-resolves config
  * and swaps it into the live capture/recall pipeline.
@@ -511,61 +450,33 @@ export function updateSettings(backend, raw) {
     }
   }
   const source = structured ? asObject(input.changes) : input
-  const expectedInput = structured ? asObject(input.expected ?? {}) : null
-  const patch = {}
-  const validateField = (field, value) => {
-    if (!PANEL_SETTINGS_FIELDS.includes(field)) {
-      throw new PanelInputError(`settings has unsupported field: ${field}`)
-    }
-    if (field === 'injectMaxTokens' || field === 'retentionEpisodeDays') {
-      if (typeof value !== 'number' || !Number.isFinite(value)) {
-        throw new PanelInputError(`${field} must be a number`)
-      }
-      if (!Number.isInteger(value) || value < (field === 'injectMaxTokens' ? 100 : 0) || value > (field === 'injectMaxTokens' ? 8000 : 36_500)) {
-        throw new PanelInputError(`${field} must be a whole number in range`)
-      }
-    } else if (field === 'injectOpeningProjectKey') {
-      if (value !== null && !isValidProjectKey(value)) throw new PanelInputError('injectOpeningProjectKey must identify one project or be null')
-    } else if (field === 'obsidianVaultPath' || field === 'obsidianFolder') {
-      if (typeof value !== 'string') throw new PanelInputError(`${field} must be a string`)
-      if (field === 'obsidianVaultPath' && value.length > 1024) throw new PanelInputError('obsidianVaultPath is too long')
-      if (field === 'obsidianFolder' && value.length > 64) throw new PanelInputError('obsidianFolder is too long')
-    } else if (typeof value !== 'boolean') {
-      throw new PanelInputError(`${field} must be a boolean`)
-    }
-  }
-  for (const field of Object.keys(source)) {
-    const value = source[field]
-    validateField(field, value)
-    patch[field] = value
-  }
-  if (Object.keys(patch).length === 0) throw new PanelInputError('settings patch must change at least one field')
-  const expected = {}
-  if (expectedInput !== null) {
-    for (const [field, value] of Object.entries(expectedInput)) {
-      if (field === 'obsidianVaultPath' && value === null) {
-        expected[field] = value
+  function validate(values, expected = false) {
+    for (const [field, value] of Object.entries(values)) {
+      if (!Object.hasOwn(SETTING_FIELDS, field)) throw new PanelInputError(`settings has unsupported field: ${field}`)
+      const [, , type, limits] = SETTING_FIELDS[field]
+      if (type === 'project') {
+        if (value !== null && !isValidProjectKey(value)) throw new PanelInputError('injectOpeningProjectKey must identify one project or be null')
         continue
       }
-      validateField(field, value)
-      expected[field] = value
+      if (expected && field === 'obsidianVaultPath' && value === null) continue
+      if (typeof value !== type || type === 'number' && !Number.isFinite(value)) throw new PanelInputError(`${field} must be a ${type}`)
+      if (type === 'number' && (!Number.isInteger(value) || value < limits.min || value > limits.max)) {
+        throw new PanelInputError(`${field} must be a whole number in range`)
+      }
+      if (type === 'string' && value.length > limits.max) throw new PanelInputError(`${field} is too long`)
     }
+    return { ...values }
   }
+  const patch = validate(source)
+  if (!Object.keys(patch).length) throw new PanelInputError('settings patch must change at least one field')
+  const expected = structured ? validate(asObject(input.expected), true) : undefined
   if (typeof backend.applySettings !== 'function') throw new PanelInputError('settings are read-only')
-  const saved = backend.applySettings(patch, expectedInput === null ? undefined : expected)
+  const saved = backend.applySettings(patch, expected)
   if (saved?.settingsConflict) {
     const config = mergeConfigObjects(backend.config ?? {}, settingsToConfig(saved.current))
-    const values = {
-      captureEnabled: config.capture?.enabled,
-      injectEnabled: config.inject?.enabled,
-      injectMaxTokens: config.inject?.maxTokens,
-      injectOpeningProjectKey: config.inject?.openingProjectKey ?? null,
-      retentionEpisodeDays: config.retention?.episodeDays,
-      maintenanceEnabled: config.maintenance?.enabled,
-      obsidianAutoSync: config.obsidian?.autoSync,
-      obsidianVaultPath: config.obsidian?.vaultPath ?? '',
-      obsidianFolder: config.obsidian?.folder,
-    }
+    const values = Object.fromEntries(Object.entries(SETTING_FIELDS).map(([field,[group, key]]) => [field, config[group]?.[key]]))
+    values.obsidianVaultPath ??= ''
+    values.injectOpeningProjectKey ??= null
     return {
       conflict: true,
       conflicts: saved.conflicts,
@@ -1078,6 +989,9 @@ export function applyUpdate(backend, raw) {
   let updated
   try {
     updated = backend.store.update(target.id, current => {
+      if (input.expectedRevision != null && input.expectedRevision !== current.revision) {
+        throw new PanelInputError('这条记忆已修改，请刷新后再确认。')
+      }
       const next = { ...patch }
       let importance = current.importance ?? 0.5
       if (patch.status === 'active' && current.status === 'candidate') {

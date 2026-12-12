@@ -15,8 +15,9 @@
 
 import { queryTerms, tokenize } from './tokenize.js'
 import { hotRecord } from './cache-records.js'
-import { tryLexicalRebuild } from './lexical-rebuild.js'
+import { tryLexicalRebuild, scorePacked } from './lexical-rebuild.js'
 
+const topicOf = record => typeof record.topic === 'string' && record.topic.trim() !== '' ? record.topic : '__none__'
 const K1 = 1.2
 const B = 0.75
 const MIN_WASM_RECORDS = 512
@@ -41,6 +42,7 @@ export class MemoryIndex {
   #termNames = []
   #df = []
   #postings = new Map()
+  #rankings = new Map()
   #packedDocs = null
   #packedPostings = null
   #encodeTerm = null
@@ -63,6 +65,7 @@ export class MemoryIndex {
 
   /** Replace the whole index with the given records. */
   rebuild(records) {
+    this.#invalidateRanks()
     this.#rebuildBackend = 'javascript'
     if (this.#accelerateRebuild && this.#encodeTerm === null && Array.isArray(records) && records.length >= MIN_WASM_RECORDS) {
       const packed = tryLexicalRebuild(records, indexText)
@@ -142,6 +145,7 @@ export class MemoryIndex {
 
   /** Restore only data produced by snapshot(); callers validate its authority. */
   restore(data) {
+    this.#invalidateRanks()
     if (!data || !Array.isArray(data.slots) || !Array.isArray(data.lengths) ||
       !(data.slotById instanceof Map) || !(data.termIds instanceof Map) ||
       !Array.isArray(data.termNames) || !Array.isArray(data.df) ||
@@ -193,6 +197,7 @@ export class MemoryIndex {
 
   /** Add or replace one record. */
   upsert(record) {
+    this.#invalidateRanks()
     if (record === null || typeof record !== 'object' || typeof record.id !== 'string') return
     this.remove(record.id)
     this.#add(record)
@@ -267,6 +272,7 @@ export class MemoryIndex {
   remove(id) {
     const slot = this.#slotById.get(id)
     if (slot === undefined) return false
+    this.#invalidateRanks()
     this.#slotById.delete(id)
     const record = this.#record(this.#slots[slot])
     const termIds = this.#termsFor(slot)
@@ -387,7 +393,7 @@ export class MemoryIndex {
    * @returns {Array<{ record: object, score: number, matched: string[], termScores: Array<{term:string,idf:number,value:number}> }>}
    */
   search(query, options = {}) {
-    return this.#searchPage(query, options, options.acceptRanked ?? null).hits
+    return this.#searchPage(query, options, options.acceptRanked ?? null, false).hits
   }
 
   /**
@@ -400,10 +406,49 @@ export class MemoryIndex {
    * @returns {{ total: number, hits: object[], kindCounts: Record<string, number>, topicCounts: Record<string, number> }}
    */
   searchPage(query, options = {}) {
-    return this.#searchPage(query, options, null)
+    return this.#searchPage(query, options, null, true)
   }
 
-  #searchPage(query, options, acceptRanked) {
+  #queryMetrics = { rustScores:0, rustRanks:0, fallbacks:0 }
+  #rankDates = null
+  get queryMetrics() { return { ...this.#queryMetrics } }
+
+  #invalidateRanks() {
+    this.#rankings.clear()
+    this.#rankDates = null
+  }
+
+  #metadata(slot) {
+    const row = this.#hotSlots[slot]
+    return typeof row === 'number' ? (this.#hotSlots[slot] = this.#hotAt(row)) : row
+  }
+
+  #scoreJS(termData, averageLength) {
+    const scores = new Float64Array(this.#slots.length)
+    const touched = []
+    for (const item of termData) {
+      const scorePosting = (slots, freqs, start, end) => {
+        for (let index = start; index < end; index += 1) {
+          const slot = slots[index]
+          if (this.#slots[slot] === null) continue
+          const frequency = freqs[index]
+          const length = this.#lengths[slot] ?? 0
+          const denominator = frequency + K1 * (1 - B + (B * length) / averageLength)
+          const value = item.idf * ((frequency * (K1 + 1)) / denominator)
+          if (scores[slot] === 0) touched.push(slot)
+          scores[slot] += value
+        }
+      }
+      const packed = this.#packedPostings
+      if (packed !== null && item.termId + 1 < packed.offsets.length) {
+        scorePosting(packed.slots, packed.freqs, packed.offsets[item.termId], packed.offsets[item.termId + 1])
+      }
+      if (item.posting !== undefined) scorePosting(item.posting.slots, item.posting.freqs, 0, item.posting.slots.length)
+    }
+    return {scores, touched}
+  }
+
+  #searchPage(query, options, acceptRanked, facets) {
     if (typeof query === 'string' && query.trim() === '') {
       return { total: 0, hits: [], kindCounts: {}, topicCounts: {} }
     }
@@ -423,29 +468,78 @@ export class MemoryIndex {
     const termData = this.#termData(terms)
     if (termData.length === 0) return { total: 0, hits: [], kindCounts: {}, topicCounts: {} }
 
-    const scores = new Float64Array(this.#slots.length)
-    const touched = []
-    const averageLength = this.#averageLength() || 1
-    for (const item of termData) {
-      const scorePosting = (slots, freqs, start, end) => {
-      for (let index = start; index < end; index += 1) {
-        const slot = slots[index]
-        if (this.#slots[slot] === null) continue
-        const frequency = freqs[index]
-        const length = this.#lengths[slot] ?? 0
-        const denominator = frequency + K1 * (1 - B + (B * length) / averageLength)
-        const value = item.idf * ((frequency * (K1 + 1)) / denominator)
-        if (scores[slot] === 0) touched.push(slot)
-        scores[slot] += value
-      }
-      }
-      const packed = this.#packedPostings
-      if (packed !== null && item.termId + 1 < packed.offsets.length) {
-        scorePosting(packed.slots, packed.freqs, packed.offsets[item.termId], packed.offsets[item.termId + 1])
-      }
-      if (item.posting !== undefined) scorePosting(item.posting.slots, item.posting.freqs, 0, item.posting.slots.length)
+    // Remember only slot rankings, never input text, permissions or rendered
+    // messages. Dynamic predicates must run even if their function is unchanged.
+    const cacheable = !eligible && !acceptRanked && !this.#encodeTerm && Number.isFinite(now) &&
+      termData.length <= 64 && offset + limit <= 256
+    const key = cacheable ? JSON.stringify([termData.map(t => t.termId), [...statuses], [...scopes],
+      options.projectKey, kinds && [...kinds], topic, options.includeExpired === true, offset, limit, facets]) : null
+    const prior = key && this.#rankings.get(key)
+    if (prior && now >= prior.at && now < prior.until) {
+      return { total:prior.total, kindCounts:{...prior.kindCounts}, topicCounts:{...prior.topicCounts},
+        hits:this.#hitsFromHeap(prior.heap,termData,offset,limit) }
     }
 
+    let until = Infinity
+    const visible = record => {
+      if (record === null) return false
+      if (singleStatus !== undefined ? record.status !== singleStatus : !statuses.has(record.status)) return false
+      if (!scopes.has(record.scope)) return false
+      if (record.scope === 'project' && options.projectKey != null && record.projectKey !== options.projectKey) return false
+      if (record.validFrom != null && record.validFrom > now) {
+        until = Math.min(until,record.validFrom)
+        return false
+      }
+      if (options.includeExpired !== true && record.validTo != null) {
+        if (record.validTo <= now) return false
+        until = Math.min(until,record.validTo)
+      }
+      return true
+    }
+    // Cache one numeric eligibility vector, never a callback or the text.
+    // Counts are computed for all matching slots before Rust selects a page.
+    const rank = key ? (times, matches) => {
+      const scopeKey = JSON.stringify([[...statuses], [...scopes], options.projectKey, options.includeExpired === true,
+        kinds && [...kinds], topic, facets])
+      let rows = this.#rankDates
+      if (rows?.key === scopeKey && now >= rows.at && now < rows.until) {
+        times.set(rows.values)
+        until = rows.until
+      } else {
+        rows = { key:scopeKey, at:now, kinds:facets ? new Array(times.length) : null, topics:facets ? new Array(times.length) : null }
+        times.fill(NaN)
+        for (let i = 0; i < times.length; i++) {
+          const record = this.#metadata(i)
+          if (!visible(record)) continue
+          if (facets && Object.hasOwn(MEMORY_KINDS, record.kind)) rows.kinds[i] = record.kind
+          if (kinds && !kinds.has(record.kind)) continue
+          if (facets || topic !== null) {
+            const name = topicOf(record)
+            if (facets) rows.topics[i] = name
+            if (topic !== null && name !== topic) continue
+          }
+          const date = record.updatedAt ?? 0
+          if (!Number.isFinite(date)) return null
+          times[i] = date
+        }
+        this.#rankDates = Object.assign(rows, { values:times.slice(), until })
+      }
+      const result = { limit:offset + limit, kindCounts:{}, topicCounts:Object.create(null), total:0 }
+      if (facets) {
+        for (let i = 0; i < matches.length; i++) {
+          const slot = matches[i]
+          const kind = rows.kinds[slot], name = rows.topics[slot]
+          if (kind !== undefined) result.kindCounts[kind] = (result.kindCounts[kind] ?? 0) + 1
+          if (name !== undefined) result.topicCounts[name] = (result.topicCounts[name] ?? 0) + 1
+          if (!Number.isNaN(times[slot])) result.total++
+        }
+      }
+      return result
+    } : null
+    const averageLength = this.#averageLength() || 1
+    const native = this.#accelerateRebuild && this.#packedPostings && !this.#encodeTerm
+      ? scorePacked(termData, this.#packedPostings, this.#lengths, averageLength, this.#queryMetrics, rank) : null
+    const {scores, touched} = native ?? this.#scoreJS(termData, averageLength)
     const heap = []
     const heapSize = offset + limit
     const worse = (left, right) => this.#compare(left, right) < 0
@@ -470,25 +564,22 @@ export class MemoryIndex {
       }
     }
 
-    const kindCounts = {}
-    const topicCounts = {}
-    let total = 0
+    const ranked = native?.ranked
+    const kindCounts = ranked?.kindCounts ?? {}
+    const topicCounts = ranked?.topicCounts ?? Object.create(null)
+    let total = ranked?.total ?? 0
     for (const slot of touched) {
-      const cached = this.#hotSlots[slot]
-      const record = typeof cached === 'number' ? (this.#hotSlots[slot] = this.#hotAt(cached)) : cached
-      if (record === null) continue
-      if (singleStatus !== undefined ? record.status !== singleStatus : !statuses.has(record.status)) continue
-      if (!scopes.has(record.scope)) continue
-      if (record.scope === 'project' && options.projectKey != null && record.projectKey !== options.projectKey) continue
-      if (record.validFrom != null && record.validFrom > now) continue
-      if (options.includeExpired !== true && record.validTo != null && record.validTo <= now) continue
+      const record = this.#metadata(slot)
+      if (!visible(record)) continue
       if (eligible && !eligible(record)) continue
-      if (Object.hasOwn(MEMORY_KINDS, record.kind)) kindCounts[record.kind] = (kindCounts[record.kind] ?? 0) + 1
+      if (!ranked && facets && Object.hasOwn(MEMORY_KINDS, record.kind)) kindCounts[record.kind] = (kindCounts[record.kind] ?? 0) + 1
       if (kinds !== null && !kinds.has(record.kind)) continue
-      const recordTopic = typeof record.topic === 'string' && record.topic.trim() !== '' ? record.topic : '__none__'
-      topicCounts[recordTopic] = (topicCounts[recordTopic] ?? 0) + 1
-      if (topic !== null && recordTopic !== topic) continue
-      total += 1
+      if (facets || topic !== null) {
+        const recordTopic = topicOf(record)
+        if (!ranked && facets) topicCounts[recordTopic] = (topicCounts[recordTopic] ?? 0) + 1
+        if (topic !== null && recordTopic !== topic) continue
+      }
+      if (!ranked || !facets) total += 1
       const score = scores[slot]
       if (score <= 0) continue
       if (heap.length >= heapSize) {
@@ -512,8 +603,11 @@ export class MemoryIndex {
 
     const pageOffset = Math.min(offset, total)
     const hits = this.#hitsFromHeap(heap, termData, pageOffset, limit)
-    // The heap contains at most offset+limit entries; trim to the stable page.
-    return { total, hits, kindCounts, topicCounts }
+    if (key && (!facets || Object.keys(topicCounts).length <= 256)) {
+      if (this.#rankings.size >= 16) this.#rankings.delete(this.#rankings.keys().next().value)
+      this.#rankings.set(key, {at:now,until,heap,total,kindCounts,topicCounts})
+    }
+    return { total, hits, kindCounts:{...kindCounts}, topicCounts:{...topicCounts} }
   }
 }
 

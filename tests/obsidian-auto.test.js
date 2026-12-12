@@ -1038,3 +1038,19 @@ test('a failed filesystem watcher is recreated on the next reconciliation',async
  await waitFor(()=>opened.length>before&&sync.status().watchersReady)
  assert.equal(sync.status().watcherErrors,0)
 })
+
+test('a lost notification after publishing a reading page cannot hide the user edit or duplicate its backup', async t => {
+  const c = setup(t), { sync } = observeWatchers(t, c)
+  await sync.run()
+  const dir = join(c.vault, c.config.folder, '阅读')
+  const home = join(dir, '首页.md')
+  const edited = readFileSync(home, 'utf8').replace('|按类型查看]]', '|静默手改标题]]')
+  writeFileSync(home, edited)
+  // No callback. An edit can fall between publication and fs.watch attachment.
+  await waitFor(() => !sync.status().running && readFileSync(home, 'utf8').includes('|按类型查看]]'))
+  await sync.run({fullScan:true})
+  const copies = readdirSync(join(dir, '手动修改'))
+  assert.equal(copies.length, 1)
+  assert.equal(readFileSync(join(dir, '手动修改', copies[0]), 'utf8'), edited)
+  assert.equal(sync.status().watchersReady, true)
+})

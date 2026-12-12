@@ -32,7 +32,7 @@ function fakeLlm(reply, finishKind = 'stop') {
   return llm
 }
 
-function setup(t, { reply, config: overrides = {}, cwd = '/tmp/project-a', onExtraction, finishKind, sessionQuery } = {}) {
+function setup(t, { reply, config: overrides = {}, cwd = '/tmp/project-a', onExtraction, finishKind, sessionQuery, canWrite, allowsHistory } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capture-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const store = new MemoryStore({ root, clock: () => NOW }).open()
@@ -44,6 +44,7 @@ function setup(t, { reply, config: overrides = {}, cwd = '/tmp/project-a', onExt
   })
   const writes = []
   const capture = new CapturePipeline({
+    canWrite, allowsHistory,
     store,
     index,
     config,
@@ -222,13 +223,13 @@ test('an ordinary queued message keeps its submission clock through extraction',
   assert.equal(source.text.slice(ref.from, ref.to), ref.excerpt)
 })
 
-function previousMessageFixture(t, config) {
+function previousMessageFixture(t, config, policy) {
   const logs = new Map()
   const sessionQuery = { async observeSession(id) {
     const log = logs.get(id)
     return { events: [...log.events], inheritedEventCount: log.inherited, [Symbol.dispose]() {} }
   } }
-  const env = setup(t, { reply: REPLY, config, sessionQuery })
+  const env = setup(t, { reply: REPLY, config, sessionQuery, ...policy })
   t.after(() => env.capture.dispose())
   const session = (id, cwd = env.session.header.cwd, inherited = []) => {
     const log = { events: [...inherited], inherited: inherited.length }
@@ -742,4 +743,28 @@ test('extraction reports prompt token telemetry', async (t) => {
   assert.ok(seen[0].transcriptChars > 0)
   assert.equal(seen[0].items, 1)
   assert.equal(seen[0].applied, 1)
+})
+
+test('a bare remember after resuming cannot recover an unsaved private turn from native history', async t => {
+  let writing = false
+  const { root, capture, session, user, submit, llm, append, end } = previousMessageFixture(t,
+    { capture: { minTurnChars: 1000 } }, { canWrite: () => writing, allowsHistory: (_, time) => time >= NOW + 3 })
+  const chat = session('paused-history')
+  const prompt = user('not-retained', '星桥快照每天 04:37 执行。')
+  submit(chat, prompt)
+  append(chat, 'user/message', prompt)
+  end(chat)
+  writing = true
+  const command = user('after-resume', '记住')
+  submit(chat, command)
+  await capture.waitForRemembering(chat, [command])
+  const key = projectIdentity(chat.header.cwd).key
+  assert.deepEqual(new SourcePassageIndex(root).search('星桥快照', { projectKey: key }), [])
+  const next = user('normal', '河湾备份每天 04:55 执行。')
+  submit(chat, next)
+  const again = user('save-normal', '记住')
+  submit(chat, again)
+  await capture.waitForRemembering(chat, [again])
+  assert.equal(new SourcePassageIndex(root).search('河湾备份', { projectKey: key })[0]?.record.remembered,true)
+  assert.equal(llm.calls(),0)
 })

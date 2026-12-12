@@ -43,7 +43,7 @@
 
     const CONTRIBUTION = {
       package: PACKAGE,
-      descriptors: METHODS.map(descriptorFor),
+      descriptors: Object.keys(RESULT_TYPES).map(descriptorFor),
     }
 
     async function remoteCall(service, method, input) {

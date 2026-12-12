@@ -482,6 +482,7 @@ export async function refreshReadingPages(sync, dir, config, result, { force = f
       previous[file] = generatedHash
       const stamp = await sync.verifiedTextStamp(target, after, file)
       if (stamp) stamps[file] = stamp
+      if (stamp && before !== after && config.autoSync) sync.publishedPages.set(file, stamp)
     } catch (error) { clean = false; result.errors.push({ file, message: error.message }) }
   }
   sync.state.readingPages = previous

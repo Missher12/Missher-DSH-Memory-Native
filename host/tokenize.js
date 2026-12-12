@@ -11,7 +11,6 @@
  */
 
 const CJK_PATTERN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u
-const WORD_CHAR = /[a-z0-9_]/i
 
 /** Whether one code point belongs to a CJK block that needs bigram expansion. */
 export function isCjk(ch) {
@@ -19,7 +18,7 @@ export function isCjk(ch) {
 }
 
 // Code-point fast path avoids two regular-expression calls per input character
-// on the extraction/index hot path. Ranges mirror CJK_PATTERN/WORD_CHAR.
+// on the extraction/index hot path. Ranges mirror CJK_PATTERN and ASCII word characters.
 function isCjkCode(code) {
   return (code >= 0x3400 && code <= 0x4dbf) ||
     (code >= 0x4e00 && code <= 0x9fff) ||

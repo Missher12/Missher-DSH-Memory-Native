@@ -45,7 +45,6 @@ export const TASKS_FILE = 'capture-tasks.jsonl'
 export const TURNS_FILE = 'capture-turns.jsonl'
 export const NO_SAVE_REASON = '明确要求不保存当前问答，已跳过提炼'
 export const REPLACEMENTS_FILE = 'capture-replacements.jsonl'
-export const TASK_STATUSES = Object.freeze(['pending', 'running', 'done', 'partial', 'failed', 'unknown', 'skipped'])
 export const CALL_STATES = Object.freeze(['not-sent', 'requested', 'completed', 'failed', 'unknown'])
 const TASKS_COMPACT_BYTES = 512 * 1024
 const TASKS_COMPACT_REVISIONS = 128
@@ -401,28 +400,6 @@ export function readRecallSource(root, id, taskId, projectKey, lookup) {
     source.role === 'user' && source.sourceKind === 'user' ? { source, task } : null
 }
 
-/** Delete source files that are no longer referenced (explicit garbage collection). */
-export function pruneSources(root, keepIds) {
-  const dir = sourceDir(root)
-  if (!existsSync(dir)) return 0
-  const keep = new Set(Array.isArray(keepIds) ? keepIds : [])
-  let removed = 0
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue
-    const id = name.slice(0, -5)
-    if (keep.has(id)) continue
-    if (!SOURCE_ID_PATTERN.test(id)) continue
-    try {
-      unlinkSync(join(dir, name))
-      try { unlinkSync(join(dir, `${name}.gz`)) } catch { /* legacy inline source */ }
-      removed += 1
-    } catch {
-      // Best effort.
-    }
-  }
-  return removed
-}
-
 function tasksPath(root) {
   return join(captureDir(root), TASKS_FILE)
 }
@@ -677,11 +654,6 @@ export function noSaveSourceIds(intakes) {
 export function updateTurnIntake(root, id, patch) {
   if (typeof id !== 'string' || !TURN_ID_PATTERN.test(id)) throw new Error('invalid capture turn id')
   return writeTimedRevision(join(captureDir(root), TURNS_FILE), TURN_ID_PATTERN, { ...patch, id }, { merge: true })
-}
-
-/** Deterministic supersede intent id. */
-export function replacementIdOf(oldId, newId) {
-  return `rep_${hash(`${oldId}\u0000${newId}`).slice(0, 24)}`
 }
 
 /** Persist the intent to replace `oldId` with `newId` before appending either. */

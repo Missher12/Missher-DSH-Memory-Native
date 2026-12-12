@@ -1,4 +1,5 @@
 /** Store complete records in compressed blocks; parse individual records on use. */
+import { newestRows } from './lexical-rebuild.js'
 import { createHash } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 
@@ -25,6 +26,21 @@ const RECORD_KEYS = Object.keys(recordTarget())
 
 /** Metadata reads do not need to pass through the lazy-record proxy. */
 export function hotRecord(record) { return lazy.get(record)?.target ?? record }
+
+// Optional flags in the disposable cache: an older cache has no hints and
+// always falls through to the original fields. Never grant access from a hint.
+const KNOWN = 1, PINNED = 2, EXCERPT = 4
+export function hasExcerptOrigin(row) {
+  const info = lazy.get(row)
+  if (info && !info.loaded && info.flags && !(info.flags & EXCERPT)) return false
+  return row.evidenceRole === 'user' && !row.quoted && row.captureTaskId &&
+    typeof row.captureKey === 'string' && row.captureKey.startsWith(row.captureTaskId + ':')
+}
+
+export function isPinned(row) {
+  const info = lazy.get(row)
+  return info && !info.loaded && info.flags ? (info.flags & PINNED) !== 0 : Boolean(row.pinned)
+}
 
 /** Remember the exact committed JSON when a record is read or written. */
 export function rememberAuthority(record, json) {
@@ -119,6 +135,7 @@ export function packRecords(scopes, index, graph) {
     packedScopes.push([key, { ...scope, start, count: all.length - start }])
   }
   const columns = META_FIELDS.map(() => ({ values: [], refs: new Uint32Array(all.length), ids: new Map() }))
+  const flags = new Uint8Array(all.length)
   const blockIds = new Uint32Array(all.length), starts = new Uint32Array(all.length), lengths = new Uint32Array(all.length)
   const compressed = [], blockOffsets = [0]
   let chunks = [], bytesInBlock = 0
@@ -135,6 +152,8 @@ export function packRecords(scopes, index, graph) {
     // Direct object edits are not committed revisions. Never persist them in a
     // derived snapshot that would then disagree with the unchanged JSONL.
     if (info?.dirty) throw new Error('record changed without an authority revision')
+    flags[i] = info && !info.loaded ? info.flags
+      : KNOWN | (object.pinned ? PINNED : 0) | (hasExcerptOrigin(object) ? EXCERPT : 0)
     for (let j = 0; j < META_FIELDS.length; j += 1) {
       const field = META_FIELDS[j]
       if (info && !info.loaded && (info.present & (1 << j)) === 0) continue
@@ -179,7 +198,7 @@ export function packRecords(scopes, index, graph) {
     return ordinal
   })
   return { scopes: packedScopes,
-    records: { columns: columns.map(({ values, refs }) => ({ values, refs })), blockIds, starts, lengths,
+    records: { flags, columns: columns.map(({ values, refs }) => ({ values, refs })), blockIds, starts, lengths,
       blockOffsets: Uint32Array.from(blockOffsets), raw: Buffer.concat(compressed) },
     index: { ...index, slots: references(index.slots, 'index') }, graph: { ...graph, records: references(graph.records, 'graph') } }
 }
@@ -187,7 +206,29 @@ export function packRecords(scopes, index, graph) {
 // Keep the id lookup eager, but build a shared record view only when a reader
 // requests it. The store, index and graph must all return that same object.
 class CachedScopeMap extends Map {
-  constructor(resolve) { super(); this.resolve = resolve }
+  constructor(resolve, columns, flags) {
+    super()
+    this.resolve = resolve
+    this.flags = flags
+    this.status = columns[META_FIELDS.indexOf('status')]
+    this.updated = columns[META_FIELDS.indexOf('updatedAt')]
+  }
+
+  // New revisions are already full records; untouched entries are ordinals.
+  // Select from the numeric columns before constructing any proxies.
+  shortlist(excerpts, limit, metrics) {
+    const rows = []
+    const { status, updated, flags } = this
+    for (const value of super.values()) {
+      if (typeof value === 'number') {
+        if (excerpts && flags?.[value] && !(flags[value] & EXCERPT)) continue
+        if (status.values[status.refs[value]-1] === 'deleted') continue
+      } else if (hotRecord(value).status === 'deleted' || (excerpts && !hasExcerptOrigin(value))) continue
+      rows.push(value)
+    }
+    const time = v => (typeof v === 'number' ? updated.values[updated.refs[v]-1] : hotRecord(v).updatedAt) ?? 0
+    return newestRows(rows, time, metrics, limit).map(v => typeof v === 'number' ? this.resolve(v) : v)
+  }
   get(id) { const value = super.get(id); return typeof value === 'number' ? this.resolve(value) : value }
   *values() { for (const id of this.keys()) yield this.get(id) }
   *entries() { for (const id of this.keys()) yield [id, this.get(id)] }
@@ -199,8 +240,9 @@ class CachedScopeMap extends Map {
 
 /** Restore lightweight records; opening a search hit parses only that record. */
 export function unpackRecords(data) {
-  const { columns, blockIds, starts, lengths, blockOffsets, raw } = data.records ?? {}
+  const { columns, blockIds, starts, lengths, blockOffsets, raw, flags } = data.records ?? {}
   if (!Array.isArray(columns) || columns.length !== META_FIELDS.length || !(blockIds instanceof Uint32Array) ||
+      (flags !== undefined && (!(flags instanceof Uint8Array) || flags.length !== blockIds.length)) ||
       !(starts instanceof Uint32Array) || !(lengths instanceof Uint32Array) || !(blockOffsets instanceof Uint32Array) ||
       !Buffer.isBuffer(raw) || starts.length !== blockIds.length || lengths.length !== blockIds.length ||
       blockOffsets.length < 1 || blockOffsets[0] !== 0 || blockOffsets.at(-1) !== raw.length ||
@@ -234,7 +276,7 @@ export function unpackRecords(data) {
     const target = hotAt(i)
     let present = 0
     for (let j = 0; j < columns.length; j++) if (columns[j].refs[i]) present |= 1 << j
-    const state = { target, data: storage, block: blockIds[i], start: starts[i], end: starts[i] + lengths[i], present, loaded: false, dirty: false }
+    const state = { target, flags:flags?.[i] ?? 0, data: storage, block: blockIds[i], start: starts[i], end: starts[i] + lengths[i], present, loaded: false, dirty: false }
     const proxy = new Proxy(target, handler)
     lazy.set(target, state)
     lazy.set(proxy, state)
@@ -247,7 +289,7 @@ export function unpackRecords(data) {
       throw new Error('invalid packed memory scope')
     }
     const { start, count, ...state } = packed
-    state.records = new CachedScopeMap(recordAt)
+    state.records = new CachedScopeMap(recordAt, columns, flags)
     for (let i = start; i < start + count; i += 1) state.records.set(columns[0].values[columns[0].refs[i] - 1], i)
     scopes.set(key, state)
     cursor += count

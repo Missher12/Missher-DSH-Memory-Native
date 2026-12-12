@@ -1,3 +1,4 @@
+import { reviewDecisions } from './memory-insights.js'
 /**
  * Settings → Memory panel RPC.
  *
@@ -9,7 +10,7 @@
  *    factory directly. The gateway's source-reflection mode derives the wire
  *    descriptor from the method name and its single `input` parameter, so no
  *    Typert code generator and no strict schema artifact are required. The
- *    client half `$mount`s hand-authored descriptors with the matching
+ *    client half mounts generated descriptors with the matching
  *    `input` wire field.
  *
  * 2. **Web-server handler fallback.** Only used when the protocol package
@@ -27,48 +28,12 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { projectQuoteReader } from './project-topics.js'
 import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import {
-  PANEL_METHODS,
-  PANEL_PACKAGE,
-  PANEL_SERVICE,
-  PanelInputError,
-  applyRemove,
-  applyUpdate,
-  computeActivity,
-  computeProfile,
-  computeStats,
-  projectBrief,
-  bulkAction,
-  createBackup,
-  exportData,
-  importData,
-  knowledgeGraph,
-  knowledgeList,
-  knowledgeNote,
-  knowledgePromote,
-  knowledgeSave,
-  knowledgeSync,
-  captureRetry,
-  captureStatus,
-  semanticModel,
-  memoryHistory,
-  mergeTopics,
-  obsidianExport,
-  obsidianImport,
-  obsidianStatus,
-  syncObsidian,
-  resolveObsidianConflict,
-  purgeMemory,
-  restoreMemory,
-  restoreRevision,
-  topicSuggestions,
-  listMemories,
-  rebuildMemoryIndex,
-  updateSettings,
-} from './remote-contract.js'
+import * as contract from './remote-contract.js'
+import { PANEL_METHODS, PANEL_PACKAGE, PANEL_SERVICE, PanelInputError } from './remote-contract.js'
 
 /** Injection global the web-server fallback writes for the Client half. */
 export const PANEL_BOOT_GLOBAL = '__DSH_MEMORY__'
@@ -118,38 +83,84 @@ export function createPanelBackend(options) {
     isolation: options.isolation,
     store: options.store,
     index: options.index,
-    synchronize: typeof options.synchronize === 'function' ? options.synchronize : null,
-    getProfile: typeof options.getProfile === 'function' ? options.getProfile : null,
-    getGraphRecords: typeof options.getGraphRecords === 'function' ? options.getGraphRecords : null,
     root: options.root ?? null,
     syncService: options.obsidianSync ?? null,
-    projectTopics: options.projectTopics,
+    projectTopics: options.projectTopics, continuity: options.continuity,
     getIdleStatus: options.getIdleStatus,
-    getLastInjection: typeof options.getLastInjection === 'function' ? options.getLastInjection : null,
     getContextUsage: options.getContextUsage,
-    getLastExtraction: typeof options.getLastExtraction === 'function' ? options.getLastExtraction : null,
-    getLastRecall: typeof options.getLastRecall === 'function' ? options.getLastRecall : null,
-    getLastRecallAsync: typeof options.getLastRecallAsync === 'function' ? options.getLastRecallAsync : null,
-    getSessionProjectKey: typeof options.getSessionProjectKey === 'function' ? options.getSessionProjectKey : null,
-    getSemanticStatus: typeof options.getSemanticStatus === 'function' ? options.getSemanticStatus : null,
-    prepareSemantic: typeof options.prepareSemantic === 'function' ? options.prepareSemantic : null,
-    getSettingsIssue: typeof options.getSettingsIssue === 'function' ? options.getSettingsIssue : null,
-    getCaptureStatus: typeof options.getCaptureStatus === 'function' ? options.getCaptureStatus : null,
-    getHealthChecks: typeof options.getHealthChecks === 'function' ? options.getHealthChecks : null,
-    onPanelRequest: typeof options.onPanelRequest === 'function' ? options.onPanelRequest : null,
-    retryCapture: typeof options.retryCapture === 'function' ? options.retryCapture : null,
-    runLocalSharing: typeof options.runLocalSharing === 'function' ? options.runLocalSharing : null,
-    refreshKnowledge: typeof options.refreshKnowledge === 'function' ? options.refreshKnowledge : null,
     get config() {
       return typeof options.getConfig === 'function' ? options.getConfig() : (options.config ?? {})
     },
-    applySettings: typeof options.applySettings === 'function' ? options.applySettings : null,
   }
-  backend.list = (input) => listMemories(backend, input)
+  for (const key of [
+    'synchronize', 'getProfile', 'getGraphRecords', 'getLastInjection', 'getLastExtraction',
+    'getLastRecall', 'getLastRecallAsync', 'getSessionProjectKey', 'getSemanticStatus',
+    'prepareSemantic', 'getSettingsIssue', 'getCaptureStatus', 'getHealthChecks',
+    'onPanelRequest', 'retryCapture', 'runLocalSharing', 'refreshKnowledge', 'applySettings',
+  ]) {
+    backend[key] = typeof options[key] === 'function' ? options[key] : null
+  }
+  backend.list = (input) => {
+    const page = contract.listMemories(backend,input)
+    if (input?.withUsage && options.recallReportStore) {
+      const counters = options.recallReportStore.usageFor(page.items)
+      page.items.forEach((item,i)=>Object.assign(item,counters[i] ?? {recallCount:null,lastRecalledAt:null}))
+    }
+    return page
+  }
+  backend.reviewDecision = reviewDecisions(options)
+  backend.projectRules = async (input = {}) => {
+    const { sessionId, projectKey, action } = input
+    const cwd = await options.getSessionDirectory?.(sessionId)
+    if (!cwd || !options.rules || projectKey !== await backend.getSessionProjectKey?.(sessionId)) {
+      throw new PanelInputError('请切换到该项目的会话后操作')
+    }
+    if (action === 'once') return options.rules.once(sessionId, projectKey, input)
+    if (action === 'set') return options.rules.set(cwd, input)
+    throw new PanelInputError('未知的规则操作')
+  }
+  backend.sessionMemory = async (input={}) => {
+    const {sessionId,...patch}=input
+    if (!options.sessionPolicy || typeof sessionId!=='string' || !sessionId || sessionId.length>180 ||
+        !await backend.getSessionProjectKey?.(sessionId)) throw new PanelInputError('当前会话不可用')
+    if (!Object.keys(patch).length) return options.sessionPolicy.get(sessionId)
+    const policy=options.sessionPolicy.set(sessionId,patch)
+    options.onSessionPolicy?.(sessionId,policy)
+    return policy
+  }
+  backend.memoryReview = async (input={}) => {
+    if (!options.reviews) throw new PanelInputError('记忆整理服务不可用')
+    const {review,...summary}=await options.reviews.read()
+    const {reason='candidate',offset=0}=input
+    if (!['candidate','expired','conflict','duplicate'].includes(reason) ||
+        !Number.isSafeInteger(offset) || offset<0) throw new PanelInputError('无效的整理范围')
+    const matches=review.filter(item=>item.reasons.includes(reason) && (!input.kind || input.kind===item.kind) &&
+      (!input.origin || input.origin===item.origin))
+    if (reason==='conflict') matches.sort((a,b)=>a.conflictGroup-b.conflictGroup)
+    const items=[], quotes=new Map()
+    for (const row of matches.slice(offset,offset+12)) {
+      const record=backend.store.find(row.id,[{scope:row.scope,projectKey:row.projectKey}])
+      if (!record || record.revision!==row.revision || record.status==='deleted') continue
+      if (row.scope==='project' && !quotes.has(row.projectKey)) {
+        quotes.set(row.projectKey,projectQuoteReader(backend.store,row.projectKey))
+      }
+      const original=quotes.get(row.projectKey)?.(record)[0]
+      items.push({...contract.projectRecord(record),reasons:row.reasons,conflictGroup:row.conflictGroup,
+        original:original ? { excerpt:original.excerpt, sessionId:original.sessionId } : null,
+        origin:record.quoted?'quoted':['user','assistant'].includes(record.evidenceRole)?record.evidenceRole:'unknown'})
+    }
+    return {...summary,items,total:matches.length,offset}
+  }
   backend.stats = (input) => {
     const sessionId = typeof input?.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : undefined
     const withProject = trustedProjectKey => {
-      const stats = computeStats(backend, input, trustedProjectKey)
+      const stats = contract.computeStats(backend, input, trustedProjectKey)
+      if (sessionId && trustedProjectKey && options.sessionPolicy &&
+          (!input.projectKey || input.projectKey===trustedProjectKey)) {
+        const policy=options.sessionPolicy.get(sessionId)
+        if (input.sessionOnly===true) stats.sessionPolicy=policy
+        if (!policy.read) return {...stats,lastRecall:null,contextUsage:null}
+      }
       if (!backend.getLastRecallAsync) return stats
       return Promise.resolve(backend.getLastRecallAsync(input, trustedProjectKey))
         .then(lastRecall => ({ ...stats, lastRecall: lastRecall ?? null,
@@ -158,61 +169,23 @@ export function createPanelBackend(options) {
     if (sessionId === undefined || backend.getSessionProjectKey === null) return withProject(undefined)
     return Promise.resolve().then(() => backend.getSessionProjectKey(sessionId)).catch(() => null).then(withProject)
   }
-  backend.projectBrief = (input) => projectBrief(backend, input)
-  backend.activity = (input) => computeActivity(backend, input)
-  backend.profile = (input) => computeProfile(backend, input)
-  backend.update = (input) => {
-    const result = applyUpdate(backend, input)
-    options.invalidateRecall?.()
-    return result
+  // Use the contract name by default. Only wire names that differ need an alias.
+  const aliases = {
+    activity: 'computeActivity', profile: 'computeProfile', rebuildIndex: 'rebuildMemoryIndex',
+    backup: 'createBackup', history: 'memoryHistory', obsidianSync: 'syncObsidian',
+    obsidianResolve: 'resolveObsidianConflict', update: 'applyUpdate', removeMemory: 'applyRemove',
   }
-  backend.removeMemory = (input) => {
-    const result = applyRemove(backend, input)
-    options.invalidateRecall?.()
-    return result
+  const edits = new Set(['update', 'removeMemory', 'restoreMemory', 'purgeMemory', 'restoreRevision'])
+  if (options.rules) backend.projectBrief = async input => {
+    const page = contract.projectBrief(backend, input)
+    if (input.sessionId && input.directory && !input.relatedTo) {
+      try {
+        const cwd = await options.getSessionDirectory(input.sessionId)
+        if (cwd) page.rules = options.rules.describe(cwd, input.projectKey, page.sections.find(s => s.id === 'rules')?.items ?? [])
+      } catch { page.rulesUnavailable = true }
+    }
+    return page
   }
-  backend.rebuildIndex = () => rebuildMemoryIndex(backend)
-  backend.updateSettings = (input) => updateSettings(backend, input)
-  backend.exportData = () => exportData(backend)
-  backend.importData = (input) => importData(backend, input)
-  backend.backup = input => createBackup(backend, input)
-  backend.restoreMemory = (input) => {
-    const result = restoreMemory(backend, input)
-    options.invalidateRecall?.()
-    return result
-  }
-  backend.purgeMemory = (input) => {
-    const result = purgeMemory(backend, input)
-    options.invalidateRecall?.()
-    return result
-  }
-  backend.history = (input) => memoryHistory(backend, input)
-  backend.bulkAction = (input) => {
-    const result = bulkAction(backend, input)
-    if (result.updatedCount > 0) options.invalidateRecall?.()
-    return result
-  }
-  backend.restoreRevision = (input) => {
-    const result = restoreRevision(backend, input)
-    options.invalidateRecall?.()
-    return result
-  }
-  backend.topicSuggestions = (input) => topicSuggestions(backend, input)
-  backend.mergeTopics = (input) => mergeTopics(backend, input)
-  backend.obsidianExport = (input) => obsidianExport(backend, input)
-  backend.obsidianImport = (input) => obsidianImport(backend, input)
-  backend.obsidianStatus = () => obsidianStatus(backend)
-  backend.obsidianSync = (input) => syncObsidian(backend, input)
-  backend.obsidianResolve = input => resolveObsidianConflict(backend, input)
-  backend.knowledgeGraph = (input) => knowledgeGraph(backend, input)
-  backend.knowledgePromote = (input) => knowledgePromote(backend, input)
-  backend.knowledgeList = () => knowledgeList(backend)
-  backend.knowledgeNote = (input) => knowledgeNote(backend, input)
-  backend.knowledgeSave = (input) => knowledgeSave(backend, input)
-  backend.knowledgeSync = (input) => knowledgeSync(backend, input)
-  backend.captureStatus = () => captureStatus(backend)
-  backend.captureRetry = (input) => captureRetry(backend, input)
-  backend.semanticModel = (input) => semanticModel(backend, input)
   backend.localSharing = (input = {}) => {
     if (!backend.runLocalSharing) throw new PanelInputError('本机共享服务未配置')
     const action = input?.action ?? 'start'
@@ -221,41 +194,34 @@ export function createPanelBackend(options) {
   }
   const logCall = makePanelCallLogger(backend.root)
   for (const method of PANEL_METHODS) {
-    const operation = backend[method]
+    const handler = contract[aliases[method] ?? method]
+    const operation = backend[method] ?? (handler && (input => handler(backend, input)))
+    if (typeof operation !== 'function') throw new Error('Missing panel operation: ' + method)
     backend[method] = (input) => {
       const at = Date.now()
       backend.onPanelRequest?.(method)
       const sessionPoll = method === 'stats' && input?.sessionOnly === true
-      const refreshKnowledge = (resolved) => {
+      const success = (resolved) => {
+        if (edits.has(method) || (method === 'bulkAction' && resolved.updatedCount > 0)) options.invalidateRecall?.()
         const shouldRefresh = method === 'knowledgePromote' || method === 'knowledgeSave' && resolved?.saved !== false ||
           method === 'knowledgeSync' && backend.config?.obsidian?.autoSync !== true
         if (shouldRefresh) {
           try { backend.refreshKnowledge?.() } catch { /* Note edits stay successful if derived lookup refresh fails. */ }
         }
+        if (!sessionPoll) logCall({ at, method, ok: true, size: sizeOf(resolved) })
         return resolved
+      }
+      const failure = error => {
+        logCall({ at, method, ok: false, error: messageOf(error) })
+        throw error
       }
       try {
         if (!sessionPoll) backend.synchronize?.()
         const value = operation(input)
-        if (value !== null && typeof value === 'object' && typeof value.then === 'function') {
-          return value.then(
-            (resolved) => {
-              refreshKnowledge(resolved)
-              if (!sessionPoll) logCall({ at, method, ok: true, size: sizeOf(resolved) })
-              return resolved
-            },
-            (error) => {
-              logCall({ at, method, ok: false, error: messageOf(error) })
-              throw error
-            },
-          )
-        }
-        refreshKnowledge(value)
-        if (!sessionPoll) logCall({ at, method, ok: true, size: sizeOf(value) })
-        return value
+        return value !== null && typeof value === 'object' && typeof value.then === 'function'
+          ? value.then(success, failure) : success(value)
       } catch (error) {
-        logCall({ at, method, ok: false, error: messageOf(error) })
-        throw error
+        return failure(error)
       }
     }
   }
@@ -280,146 +246,17 @@ export async function bindTypertRemote(ctx, backend) {
       super(context, PANEL_SERVICE)
       this.delegate = delegate
     }
-
-    async list(input) {
-      return this.delegate.list(input)
-    }
-
-    async stats(input) {
-      return this.delegate.stats(input)
-    }
-
-    async projectBrief(input) {
-      return this.delegate.projectBrief(input)
-    }
-
-    async activity(input) {
-      return this.delegate.activity(input)
-    }
-
-    async profile(input) {
-      return this.delegate.profile(input)
-    }
-
-    async update(input) {
-      return this.delegate.update(input)
-    }
-
-    async removeMemory(input) {
-      return this.delegate.removeMemory(input)
-    }
-
-    async rebuildIndex(input) {
-      return this.delegate.rebuildIndex(input)
-    }
-
-    async updateSettings(input) {
-      return this.delegate.updateSettings(input)
-    }
-
-    async exportData(input) {
-      return this.delegate.exportData(input)
-    }
-
-    async importData(input) {
-      return this.delegate.importData(input)
-    }
-
-    async backup(input) {
-      return this.delegate.backup(input)
-    }
-
-    async restoreMemory(input) {
-      return this.delegate.restoreMemory(input)
-    }
-
-    async purgeMemory(input) {
-      return this.delegate.purgeMemory(input)
-    }
-
-    async history(input) {
-      return this.delegate.history(input)
-    }
-
-    async bulkAction(input) {
-      return this.delegate.bulkAction(input)
-    }
-
-    async restoreRevision(input) {
-      return this.delegate.restoreRevision(input)
-    }
-
-    async topicSuggestions(input) {
-      return this.delegate.topicSuggestions(input)
-    }
-
-    async mergeTopics(input) {
-      return this.delegate.mergeTopics(input)
-    }
-
-    async obsidianExport(input) {
-      return this.delegate.obsidianExport(input)
-    }
-
-    async obsidianImport(input) {
-      return this.delegate.obsidianImport(input)
-    }
-
-    async obsidianSync(input) { return this.delegate.obsidianSync(input) }
-
-    async obsidianResolve(input) { return this.delegate.obsidianResolve(input) }
-
-    async obsidianStatus(input) {
-      return this.delegate.obsidianStatus(input)
-    }
-
-    async knowledgeGraph(input) {
-      return this.delegate.knowledgeGraph(input)
-    }
-
-    async knowledgePromote(input) {
-      return this.delegate.knowledgePromote(input)
-    }
-
-    async knowledgeList(input) {
-      return this.delegate.knowledgeList(input)
-    }
-
-    async knowledgeNote(input) {
-      return this.delegate.knowledgeNote(input)
-    }
-
-    async knowledgeSave(input) {
-      return this.delegate.knowledgeSave(input)
-    }
-
-    async knowledgeSync(input) {
-      return this.delegate.knowledgeSync(input)
-    }
-
-    async captureStatus(input) {
-      return this.delegate.captureStatus(input)
-    }
-
-    async captureRetry(input) {
-      return this.delegate.captureRetry(input)
-    }
-
-    async semanticModel(input) {
-      return this.delegate.semanticModel(input)
-    }
-
-    async localSharing(input) {
-      return this.delegate.localSharing(input)
-    }
   }
 
   // A prototype-only receiver satisfies the decorator initializer's
   // `Object.getPrototypeOf(this)` without constructing the service first.
   const receiver = Object.create(PanelRemote.prototype)
   for (const method of PANEL_METHODS) {
-    const implementation = PanelRemote.prototype[method]
-    if (typeof implementation !== 'function') throw new Error(`missing Remote implementation ${method}`)
+    // Typert reflects the literal argument name and expects a class method.
+    const implementation = { async [method](input) { return this.delegate[method](input) } }[method]
+    Object.defineProperty(PanelRemote.prototype, method, {
+      value: implementation, writable: true, configurable: true,
+    })
     Remote(method)(implementation, {
       private: false,
       static: false,

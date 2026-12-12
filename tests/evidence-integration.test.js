@@ -27,7 +27,9 @@ async function waitForStart(started, label, timeoutMs = 5000) {
 
 async function setup(t, records = [], llm, testOptions) {
   const root = mkdtempSync(join(tmpdir(), 'memory-evidence-integration-'))
-  const dataDir = join(root, 'data'), cwd = join(root, 'project'), key = projectIdentity(cwd).key
+  const dataDir = join(root, 'data'), cwd = join(root, 'project')
+  if (testOptions?.createProject) mkdirSync(cwd)
+  const key = projectIdentity(cwd).key
   const store = new MemoryStore({ root: dataDir }).open(), handlers = {}, effects = [], warnings = [], liveSessions = new Map()
   for (const row of records) {
     assert.ok(store.write({ kind: 'fact', scope: 'project', projectKey: key, confidence: .95, ...row }).ok)
@@ -3403,4 +3405,102 @@ test('a per-turn no-save prefix preserves local evidence and keeps the missing q
   completeAnswer(handlers, session, '每天 04:27，保留期限不清楚。')
   assert.equal(calls, 0)
   assert.equal(existsSync(join(dataDir, 'recall-reports', recallReportSessionKey(session.id) + '.json')), false)
+})
+
+test('handoff property: length, message boundaries and explicit follow-up do not lose fields or mix projects', async t => {
+  const lines = ['备份停点：快照已写完。', '下一步：校验恢复。', '待确认：清理窗口。']
+  const short = lines.join('')
+  const parts = [[short], [short.padEnd(4000,'甲')], [short.padEnd(4001,'甲')],
+    ['背景。'.repeat(16000) + short + '其他背景。'.repeat(15000)], lines]
+  for (const texts of parts) {
+    const { key, dataDir, store, prepare, cwd } = await setup(t, [], undefined, { config: () => ({ inject: { maxTokens: 5000 } }) })
+    for (const [i,text] of texts.entries()) {
+      const user = {sessionId:'origin', messageId:'message-'+i, role:'user', sourceKind:'user'}
+      const saved = saveSource(dataDir, {...user, text, projectKey:key, at:Date.now()-100+i})
+      assert.ok(grantSourceRecall(dataDir,readSource(dataDir,saved.id),key))
+      for (const [n,excerpt] of lines.entries()) {
+        const from = text.indexOf(excerpt)
+        if (from < 0) continue
+        assert.ok(store.write({id:'mem_handoff_probe_'+n, kind:'fact', scope:'project', projectKey:key, topic:'备份',
+          content:excerpt, confidence:.95, evidenceRole:'user', sourceRefs:[
+            {...user, sourceId:saved.id, from, to:from+excerpt.length, excerpt},
+          ]}).ok)
+      }
+    }
+    const turn = {seq:1,snapshotEvents:()=>[{type:'user/message',data:{source:{kind:'user'}}}]}
+    for (const q of ['接着改备份','接着做','备份停在哪了，下一步做什么，还有什么待确认？']) {
+      const {block} = await prepare(q,'check-'+q,turn)
+      for (const part of lines) assert.ok(block.includes(part), texts.map(x=>x.length) + ' ' + q + ' ' + block)
+      assert.ok(!block.includes('背景') && estimateTokens(block) <= 5000)
+    }
+    const outside = await prepare('接着做','peer',{...turn,header:{cwd:join(cwd,'..','peer')}})
+    assert.equal(outside.block,'')
+  }
+})
+
+test('opt-in scoped rules and one-turn exceptions pass through pre-step, session controls and revocation', async t => {
+  const {store, key, dataDir, panel, prepare, cwd, handlers}=await setup(t, [], undefined, {createProject:true})
+  const child=join(cwd,'src')
+  mkdirSync(child,{recursive:true})
+  const user={sessionId:'initial',messageId:'quote',role:'user',sourceKind:'user'}
+  const content='本项目的主按钮文字始终居中。'
+  const saved=saveSource(dataDir,{...user,text:content,projectKey:key})
+  assert.ok(grantSourceRecall(dataDir,readSource(dataDir,saved.id),key))
+  const rule=store.write({kind:'decision',scope:'project',projectKey:key,content,pinned:true,evidenceRole:'user',confidence:.96,
+    sourceRefs:[{...user,sourceId:saved.id,from:0,to:content.length,excerpt:content}]}).record
+  const askChild = async () => (await prepare('调整这个页面','child',{header:{cwd:child}})).block
+  await prepare('继续','main')
+  const options={projectKey:key,sessionId:'main',directory:true}
+  assert.equal((await panel('projectBrief',options)).rules.choices[rule.id],'private')
+  assert.ok(!(await askChild()).includes(content))
+  const update=mode=>panel('projectRules',{...options,action:'set',mode,id:rule.id,revision:rule.revision})
+  await update('children')
+  assert.equal((await panel('projectBrief',options)).rules.choices[rule.id],'children')
+  assert.ok((await askChild()).includes(content))
+  await panel('sessionMemory',{sessionId:'child',read:false})
+  assert.ok(!(await askChild()).includes(content))
+  await panel('sessionMemory',{sessionId:'child',read:true,write:false})
+  assert.ok((await askChild()).includes(content))
+  await update('private')
+  assert.ok(!(await askChild()).includes(content))
+  const candidate=store.write({kind:'fact',scope:'project',projectKey:key,content:'控件换成琥珀色。',status:'candidate',evidenceRole:'user'}).record
+  await panel('projectRules',{...options,action:'once',id:candidate.id,scope:'project',revision:candidate.revision})
+  const current=await prepare('调整图标','main')
+  assert.ok(current.block.includes(candidate.content),current.block)
+  completeAnswer(handlers,current.session,'好的。')
+  assert.ok(!(await prepare('调整图标','main')).block.includes(candidate.content))
+  assert.equal(store.find(candidate.id,[{scope:'project',projectKey:key}]).status,'candidate')
+})
+
+test('choosing a conflict is an atomic decision and undo refuses a concurrent edit',async t=>{
+  const {key,panel}=await setup(t,[30,60].map(n=>({id:'mem_rule_'+n,content:'备份间隔为 '+n+' 分钟。',topic:'备份',kind:'decision'})))
+  const page=()=>panel('memoryReview',{reason:'conflict'})
+  const choices=(await page()).items
+  assert.equal(choices.length,2)
+  const choose=items=>panel('reviewDecision',{action:'adopt',id:items[0].id,scope:'project',projectKey:key,
+    members:items.map(({id,revision})=>({id,revision}))})
+  const receipt=await choose(choices)
+  assert.equal((await page()).total,0)
+  await panel('reviewDecision',{action:'undo',token:receipt.token})
+  const again=(await page()).items
+  assert.equal(again.length,2)
+  const next=await choose(again)
+  await panel('update',{scope:'project',projectKey:key,id:again[0].id,patch:{content:'手动改为每小时。'}})
+  await assert.rejects(panel('reviewDecision',{action:'undo',token:next.token}))
+  assert.equal((await page()).total,0)
+})
+
+test('a later withdrawn handoff never reactivates old steps in an explicit progress query', async t=>{
+  const {key,store,dataDir,prepare,panel}=await setup(t)
+  for(const [i,excerpt] of ['备份停点：原快照还未校验。','备份停点：第二版已复核。'].entries()){
+    const at=Date.now()-3000+i*500
+    const user={sessionId:'origin',messageId:'origin-'+i,role:'user',sourceKind:'user',at}
+    const saved=saveSource(dataDir,{...user,text:excerpt,projectKey:key})
+    assert.ok(grantSourceRecall(dataDir,readSource(dataDir,saved.id),key))
+    const row=store.write({scope:'project',projectKey:key,kind:'fact',topic:'备份',content:excerpt,
+      confidence:.99,evidenceRole:'user',sourceRefs:[{...user,sourceId:saved.id,excerpt,from:0,to:excerpt.length}]}).record
+    if(i)await panel('removeMemory',{scope:'project',projectKey:key,id:row.id})
+  }
+  const probe=await prepare('备份停在哪了，下一步做什么，还有什么待确认？','stale-new-session')
+  assert.doesNotMatch(probe.block,/原快照|第二版/u)
 })

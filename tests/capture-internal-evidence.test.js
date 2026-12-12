@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -52,8 +53,7 @@ async function apply(root, task, pipeline, holder, item, sourceIds) {
 }
 
 test('internal memory evidence cannot become a user fact even when cited with a user question', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-internal-evidence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-internal-evidence-')
   const { store, pipeline, task, holder, sources } = await pending(root, [
     { role: 'user', text: '我们之前聊了什么？结束标记是什么？' },
     { role: 'user', kind: 'memory', text: '内部旧记忆：结束标记是 INTERNAL-SECRET-77。' },
@@ -69,8 +69,7 @@ test('internal memory evidence cannot become a user fact even when cited with a 
 })
 
 test('mixed user question plus assistant suggestion is not confirmed user evidence', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-mixed-evidence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-mixed-evidence-')
   const { store, pipeline, task, holder, sources } = await pending(root, [
     { role: 'user', text: '当前项目结束标记是什么？' },
     { role: 'assistant', text: '建议结束标记为 ASSIST-VALUE-55。' },
@@ -85,8 +84,7 @@ test('mixed user question plus assistant suggestion is not confirmed user eviden
 })
 
 test('an internal Chinese preference is rejected even when the user question shares topic words', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-internal-chinese-evidence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-internal-chinese-evidence-')
   const { store, pipeline, task, holder, sources } = await pending(root, [
     { role: 'user', text: '我的回答长度偏好是什么？' },
     { role: 'user', kind: 'memory', text: '用户的回答长度偏好是简短。' },
@@ -98,8 +96,7 @@ test('an internal Chinese preference is rejected even when the user question sha
 })
 
 test('a genuine user fact still saves with an internal memory injection in the same turn', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-genuine-evidence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-genuine-evidence-')
   const { store, pipeline, task, holder, sources } = await pending(root, [
     { role: 'user', text: '当前项目结束标记是 USER-VALUE-99。' },
     { role: 'user', kind: 'memory', text: '内部旧记忆：结束标记是 INTERNAL-OLD-11。' },
@@ -115,8 +112,7 @@ test('a genuine user fact still saves with an internal memory injection in the s
 })
 
 test('a decision cites the complete original sentences, including negation and reason, past the segment header', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-decision-quote-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-decision-quote-')
   const decision = '我决定先别升级 Node 24。'
   const reason = '因为转换器还不兼容。'
   const text = '🗂 这一段只是旧日报。'.repeat(32) + decision + reason
@@ -133,8 +129,7 @@ test('a decision cites the complete original sentences, including negation and r
 })
 
 test('a matching source id does not authorize a different numeric value or unit', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-value-proof-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-value-proof-')
   const text = '归档保留 114 天。'
   const { store, pipeline, task, holder, sources } = await pending(root, [{ role: 'user', text }])
   const id = sources[0].id
@@ -162,8 +157,7 @@ test('project brief preserves an authorized message reference when capture finds
   const { createPanelBackend } = await import('../host/remote.js')
   const { ProjectTopics } = await import('../host/project-topics.js')
   const { blockSourceRecall } = await import('../host/capture-journal.js')
-  const root = mkdtempSync(join(tmpdir(), 'memory-ambiguous-quote-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'memory-ambiguous-quote-')
   const statement = '潮汐快照保留十八天。', other = '潮汐快照使用晨间窗口。'
   const text = statement + statement + other
   const { store, pipeline, task, holder, sources } = await pending(root, [{ role: 'user', text }])

@@ -14,6 +14,7 @@
  * @module dsh-memory/host/capture
  */
 
+import { captureTimings } from './memory-insights.js'
 import { join } from 'node:path'
 import { MAX_MEMORIES_PER_PASS, buildExtractionPrompt, parseExtraction } from './extract.js'
 import {
@@ -271,6 +272,8 @@ export class CapturePipeline {
   #sourceFootprint
   #panelSnapshot = null
   #buffers = new Map()
+  #canWrite
+  #allowsHistory
   #remembering = new WeakMap()
   #queuedUserTimes = new WeakMap()
   #queue = Promise.resolve()
@@ -284,6 +287,8 @@ export class CapturePipeline {
   #abort = new AbortController()
 
   constructor(options) {
+    this.#canWrite = options.canWrite ?? (()=>true)
+    this.#allowsHistory = options.allowsHistory ?? (()=>true)
     this.#store = options.store
     this.#index = options.index
     this.#config = options.config
@@ -422,7 +427,7 @@ export class CapturePipeline {
       return { state: 'not-sent', callState: 'not-sent', route, usage: null, resultText: '',
         promptTokens: built.promptTokens, reason: `选择回执无法保存，未发送请求：${error instanceof Error ? error.message : String(error)}` }
     }
-    if (!canContinue()) {
+    const cancelBeforeSend = () => {
       this.#releaseCall(reservation)
       const receipt = {
         ...requested, state: 'not-sent', callState: 'not-sent', completedAt: this.#clock(), usage: null,
@@ -432,21 +437,13 @@ export class CapturePipeline {
       writeRecallSelection(root, receipt)
       return receipt
     }
+    if (!canContinue()) return cancelBeforeSend()
     let result
     let failure
     try {
       result = await this.#collect(route, built.prompt, { signal })
     } catch (error) {
-      if (error?.notSent === true) {
-        this.#releaseCall(reservation)
-        const receipt = {
-          ...requested, state: 'not-sent', callState: 'not-sent', completedAt: this.#clock(), usage: null,
-          budgetReservation: { ...requested.budgetReservation, state: 'released', calls: 0 },
-          reason: '请求发送前，本轮已取消',
-        }
-        writeRecallSelection(root, receipt)
-        return receipt
-      }
+      if (error?.notSent === true) return cancelBeforeSend()
       failure = error
     }
     const confirmed = result !== undefined || failure?.completed === true
@@ -488,10 +485,15 @@ export class CapturePipeline {
   }
 
   /** Keep ordinary sources provisional until the turn's privacy intent is known. */
+  pauseSession(sessionId) {
+    this.#buffers.delete(sessionId)
+  }
+
   observe(session, event) {
     if (this.#disposed || session === undefined || event === undefined) return
     const sessionId = typeof session.id === 'string' ? session.id : undefined
     if (sessionId === undefined) return
+    if (!this.#canWrite(sessionId)) { this.pauseSession(sessionId); return }
     if (event.type === 'agent/inbox/spliced') {
       if (!this.#config.capture.enabled) return
       const messages = (event.data?.inserted ?? []).filter(isNativeUserInput)
@@ -583,12 +585,13 @@ export class CapturePipeline {
         message.id !== command.id && !isBareRemember(textOfContent(message.content)))
       if (data) previous = { data }
     }
-    if (!previous || this.#disposed || !this.#config.capture.enabled || this.#buffers.get(session.id)?.privacy) return
+    if (!previous || this.#disposed || !this.#config.capture.enabled || !this.#canWrite(session.id) || this.#buffers.get(session.id)?.privacy) return
     const text = textOfContent(previous.data.content)
     if (!text || looksSensitive(text) || memoryOptOut({ role: 'user', sourceKind: 'user', text })) return
     const id = sourceIdOf({ sessionId: session.id, role: 'user', messageId: previous.data.id, text })
     if (!canReadSource(root, id)) return
     const existing = readSource(root, id)
+    if (!existing && !this.#allowsHistory(session.id, previous.time)) return
     if (existing && (existing.sessionId !== session.id || existing.projectKey !== projectKey || existing.text !== text)) return
     if (readTurnIntakes(root).intakes.some(intake => intake.sessionId === session.id &&
         intake.reason === NO_SAVE_REASON && intake.sourceIds?.includes(id))) return
@@ -722,6 +725,7 @@ export class CapturePipeline {
       tasks,
       cacheable: readable && !allTasks.some(task => typeof task.replayUnavailableSourceId === 'string'),
       summary: {
+        timings: captureTimings(allTasks),
         counts: countCaptureTasks(allTasks), stoppedPartial,
         routeUnavailable: tasks.filter(task => task.status === 'pending' && task.reason === '模型路由暂不可用').length,
         health: { corruptTasks }, degraded: corruptTasks > 0 || intakes.corrupt > 0,
@@ -1535,6 +1539,7 @@ export class CapturePipeline {
     updateCaptureTask(root, task.id, {
       callState: 'completed',
       reason: null,
+      resultReceivedAt: this.#clock(),
       resultText: result.text,
       resultTruncated: result.truncated === true,
       resultUsage: result.usage ?? null,
@@ -1592,9 +1597,26 @@ export class CapturePipeline {
         result: { items: 0, applied: 0, rejected: 0, truncated: false } })
       return
     }
-    let parsed
+    const report = (partial, items, applied, rejected) => this.#onExtraction({
+      at: this.#clock(),
+      taskId: task.id,
+      promptTokens: info.promptTokens,
+      estimatedPromptTokens: info.promptTokens,
+      transcriptChars: info.transcriptChars,
+      chunks: 1,
+      calls: info.calls ?? 0,
+      truncated: partial ? 1 : 0,
+      items,
+      applied,
+      rejected,
+      usage: meta.usage ?? null,
+      replayed: info.replayed === true,
+      status: partial ? 'partial' : 'done',
+    })
+    let parsed, parsedAt
     try {
       parsed = parseExtraction(resultText, task.requestMaxItems)
+      parsedAt = this.#clock()
     } catch (error) {
       if (meta.truncated === true) {
         // A known truncated response may contain prose/reasoning but no complete
@@ -1620,22 +1642,7 @@ export class CapturePipeline {
           transcriptChars: info.transcriptChars,
           completedAt: this.#clock(),
         })
-        this.#onExtraction({
-          at: this.#clock(),
-          taskId: task.id,
-          promptTokens: info.promptTokens,
-          estimatedPromptTokens: info.promptTokens,
-          transcriptChars: info.transcriptChars,
-          chunks: 1,
-          calls: info.calls ?? 0,
-          truncated: 1,
-          items: 0,
-          applied: 0,
-          rejected: 0,
-          usage: meta.usage ?? null,
-          replayed: info.replayed === true,
-          status: 'partial',
-        })
+        report(true, 0, 0, 0)
         return
       }
       updateCaptureTask(root, task.id, {
@@ -1693,28 +1700,14 @@ export class CapturePipeline {
         : null,
       result: { items: parsed.items.length, applied, rejected, truncated: partial, complete: parsed.complete ?? null },
       sourceGrants: [...(task.sourceGrants ?? []), ...scopeInfo.grants],
+      ...(info.calls === 1 ? { parsedAt } : {}),
       appliedContents,
       continuationTaskIds,
       promptTokens: info.promptTokens,
       transcriptChars: info.transcriptChars,
       completedAt: this.#clock(),
     })
-    this.#onExtraction({
-      at: this.#clock(),
-      taskId: task.id,
-      promptTokens: info.promptTokens,
-      estimatedPromptTokens: info.promptTokens,
-      transcriptChars: info.transcriptChars,
-      chunks: 1,
-      calls: info.calls ?? 0,
-      truncated: partial ? 1 : 0,
-      items: parsed.items.length,
-      applied,
-      rejected,
-      usage: meta.usage ?? null,
-      replayed: info.replayed === true,
-      status: partial ? 'partial' : 'done',
-    })
+    report(partial, parsed.items.length, applied, rejected)
     if (applied > 0) {
       this.#logger?.info?.(`[dsh-memory] captured ${applied} memory item(s) for ${task.projectKey}`)
       this.#onWrite()

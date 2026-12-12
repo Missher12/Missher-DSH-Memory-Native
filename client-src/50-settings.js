@@ -1,3 +1,4 @@
+
     function ObsidianSyncStatus({call,t,disabled}) {
       const [status,setStatus]=React.useState(null), [statusError,setStatusError]=React.useState(''), [actionError,setActionError]=React.useState(''), [busy,setBusy]=React.useState(false)
       React.useEffect(()=>{
@@ -38,14 +39,11 @@
 
     function SettingsCard(props) {
       const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, focusRef, group = 'capture' } = props
-      const [capture, setCapture] = React.useState(true)
-      const [inject, setInject] = React.useState(true)
-      const [budget, setBudget] = React.useState('360')
-      const [retention, setRetention] = React.useState('90')
-      const [maintenance, setMaintenance] = React.useState(true)
-      const [obsidianVault, setObsidianVault] = React.useState('')
-      const [obsidianAuto, setObsidianAuto] = React.useState(false)
-      const [obsidianFolder, setObsidianFolder] = React.useState('DSH Memory')
+      const [currentDraft, setDraft] = React.useState({
+        capture: true, inject: true, budget: '360', retention: '90', maintenance: true,
+        obsidianVault: '', obsidianAuto: false, obsidianFolder: 'DSH Memory',
+      })
+      const { capture, inject, budget, retention, maintenance, obsidianVault, obsidianAuto, obsidianFolder } = currentDraft
       const [baseline, setBaseline] = React.useState(null)
       const baselineRef = React.useRef(null)
       const draftRef = React.useRef(null)
@@ -55,6 +53,13 @@
       const [fieldErrors, setFieldErrors] = React.useState({})
       const [sharingUrl, setSharingUrl] = React.useState('')
       const fileRef = React.useRef(null)
+
+      function applyDraft(nextBaseline, nextDraft) {
+        baselineRef.current = nextBaseline
+        draftRef.current = nextDraft
+        setBaseline(nextBaseline)
+        setDraft(nextDraft)
+      }
 
       React.useEffect(() => {
         if (stats === null || typeof stats !== 'object' ||
@@ -76,17 +81,7 @@
         const previous = baselineRef.current
         const currentDraft = draftRef.current
         if (previous === null || currentDraft === null) {
-          baselineRef.current = next
-          draftRef.current = next
-          setBaseline(next)
-          setCapture(next.capture)
-          setInject(next.inject)
-          setBudget(next.budget)
-          setRetention(next.retention)
-          setMaintenance(next.maintenance)
-          setObsidianAuto(next.obsidianAuto)
-          setObsidianVault(next.obsidianVault)
-          setObsidianFolder(next.obsidianFolder)
+          applyDraft(next, next)
           return
         }
         const nextBaseline = { ...previous }
@@ -97,17 +92,7 @@
             nextDraft[key] = next[key]
           }
         }
-        baselineRef.current = nextBaseline
-        draftRef.current = nextDraft
-        setBaseline(nextBaseline)
-        setCapture(nextDraft.capture)
-        setInject(nextDraft.inject)
-        setBudget(nextDraft.budget)
-        setRetention(nextDraft.retention)
-        setMaintenance(nextDraft.maintenance)
-        setObsidianAuto(nextDraft.obsidianAuto)
-        setObsidianVault(nextDraft.obsidianVault)
-        setObsidianFolder(nextDraft.obsidianFolder)
+        applyDraft(nextBaseline, nextDraft)
       }, [stats])
 
       const fieldEqual = (key, left, right) => {
@@ -117,14 +102,13 @@
         }
         return left === right
       }
-      const updateDraft = (key, value, setter) => {
-        const current = draftRef.current ?? baselineRef.current ?? {}
+      const updateDraft = (key, value) => {
+        const current = draftRef.current ?? currentDraft
         draftRef.current = { ...current, [key]: value }
-        setter(value)
+        setDraft(draftRef.current)
         const field = key === 'obsidianVault' ? 'obsidianVaultPath' : key === 'obsidianFolder' ? 'obsidianFolder' : null
         if (field) setFieldErrors(previous => ({ ...previous, [field]: '' }))
       }
-      const currentDraft = draftRef.current ?? { capture, inject, budget, retention, maintenance, obsidianAuto, obsidianVault, obsidianFolder }
       const repairing = stats?.settingsIssue?.code === 'settings-invalid'
       const pageKeys = group === 'obsidian'
         ? ['obsidianAuto', 'obsidianVault', 'obsidianFolder']
@@ -184,17 +168,7 @@
             nextBaseline[key] = value
             if (fieldEqual(key, nextDraft[key], submitted[key])) nextDraft[key] = value
           }
-          baselineRef.current = nextBaseline
-          draftRef.current = nextDraft
-          setBaseline(nextBaseline)
-          setCapture(nextDraft.capture)
-          setInject(nextDraft.inject)
-          setBudget(nextDraft.budget)
-          setRetention(nextDraft.retention)
-          setMaintenance(nextDraft.maintenance)
-          setObsidianAuto(nextDraft.obsidianAuto)
-          setObsidianVault(nextDraft.obsidianVault)
-          setObsidianFolder(nextDraft.obsidianFolder)
+          applyDraft(nextBaseline, nextDraft)
           setNotice(t('settings.saved'))
           onSaved()
         } catch (failure) {
@@ -209,36 +183,36 @@
           setBusy(false)
         }
       }
-      const exportAll = async () => {
-        if (call === null || busy) return
+      const runTransfer = async (area, task) => {
+        if (!call || busy) return
         setBusy(true)
-        setNoticeArea('records')
+        setNoticeArea(area)
         setNotice('')
         try {
-          const data = await call('exportData', {})
-          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
-          const url = URL.createObjectURL(blob)
-          const anchor = document.createElement('a')
-          anchor.href = url
-          anchor.download = 'dsh-memory-' + new Date().toISOString().slice(0, 10) + '.json'
-          document.body.appendChild(anchor)
-          anchor.click()
-          anchor.remove()
-          URL.revokeObjectURL(url)
-          setNotice(t('data.exported'))
+          await task()
         } catch (failure) {
-          setNotice(t('data.failed', { reason: messageOf(failure) }))
+          setNotice(t(area === 'sync' ? 'obsidian.failed' : 'data.failed', { reason: messageOf(failure) }))
         } finally {
           setBusy(false)
         }
       }
-      const importAll = async (event) => {
-        const file = event.target.files !== null && event.target.files.length > 0 ? event.target.files[0] : null
-        if (file === null) return
-        setBusy(true)
-        setNoticeArea('records')
-        setNotice('')
-        try {
+      const exportAll = () => runTransfer('records', async () => {
+        const data = await call('exportData', {})
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = 'dsh-memory-' + new Date().toISOString().slice(0, 10) + '.json'
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        URL.revokeObjectURL(url)
+        setNotice(t('data.exported'))
+      })
+      const importAll = event => {
+        const input = event.target, file = input.files?.[0]
+        if (!file) return
+        return runTransfer('records', async () => {
           const payload = JSON.parse(await file.text())
           const preview = await call('importData', { payload, dryRun: true })
           const counts = { imported: String(preview.imported ?? 0), skipped: String(preview.skipped ?? 0) }
@@ -250,35 +224,15 @@
           setNotice(t('data.imported', { imported: String(result.imported ?? 0), skipped: String(result.skipped ?? 0) }) +
             (result.protectedDeleted > 0 ? ' ' + t('data.protectedDeleted', { count: String(result.protectedDeleted) }) : ''))
           onSaved()
-        } catch (failure) {
-          setNotice(t('data.failed', { reason: messageOf(failure) }))
-        } finally {
-          setBusy(false)
-          if (event.target !== null) event.target.value = ''
-        }
+        }).finally(() => { input.value = '' })
       }
-      const backupNow = async format => {
-        if (call === null || busy) return
-        setBusy(true)
-        setNoticeArea('backup')
-        setNotice('')
-        try {
-          const result = await call('backup', { format })
-          setNotice(t('data.backupDone', { path: String(result.path ?? '') }))
-        } catch (failure) {
-          setNotice(t('data.failed', { reason: messageOf(failure) }))
-        } finally {
-          setBusy(false)
-        }
-      }
-
-      const openLocalSharing = async () => {
-        if (call === null || busy) return
+      const backupNow = format => runTransfer('backup', async () => {
+        const result = await call('backup', { format })
+        setNotice(t('data.backupDone', { path: String(result.path ?? '') }))
+      })
+      const openLocalSharing = () => runTransfer('sharing', async () => {
         let popup = null
         try { popup = window.open('about:blank', '_blank'); if (popup) popup.opener = null } catch {}
-        setBusy(true)
-        setNoticeArea('sharing')
-        setNotice('')
         try {
           const result = await call('localSharing', { action: 'start' })
           setSharingUrl(result.url)
@@ -286,29 +240,17 @@
           setNotice(t('data.sharingReady'))
         } catch (failure) {
           try { popup?.close() } catch {}
-          setNotice(t('data.failed', { reason: messageOf(failure) }))
-        } finally { setBusy(false) }
-      }
-
-      const stopLocalSharing = async () => {
-        if (call === null || busy) return
-        setBusy(true)
-        setNoticeArea('sharing')
-        setNotice('')
-        try {
-          await call('localSharing', { action: 'stop' })
-          setSharingUrl('')
-          setNotice(t('data.sharingStopped'))
-        } catch (failure) { setNotice(t('data.failed', { reason: messageOf(failure) })) }
-        finally { setBusy(false) }
-      }
-
+          throw failure
+        }
+      })
+      const stopLocalSharing = () => runTransfer('sharing', async () => {
+        await call('localSharing', { action: 'stop' })
+        setSharingUrl('')
+        setNotice(t('data.sharingStopped'))
+      })
       const transfer = async (kind, direction) => {
-        if (!call || busy || dirty) return
-        setBusy(true)
-        setNoticeArea('sync')
-        setNotice('')
-        try {
+        if (dirty) return
+        return runTransfer('sync', async () => {
           const result = kind === 'notes'
             ? await call('knowledgeSync', { direction })
             : await call(direction === 'export' ? 'obsidianExport' : 'obsidianImport', {
@@ -318,8 +260,7 @@
             ? t('library.exportResult', { written: String(result?.written ?? 0), skipped: String(result?.skipped ?? 0) })
             : t('library.importResult', { imported: String(result?.imported ?? 0), conflicts: String(result?.conflicts?.length ?? result?.conflicts ?? 0), skipped: String(result?.skipped ?? 0) }))
           onSaved()
-        } catch (failure) { setNotice(t('obsidian.failed', { reason: messageOf(failure) })) }
-        finally { setBusy(false) }
+        })
       }
 
       const switchRow = (label, checked, onChange, hint, focusTarget) => h(SettingRow, { label, hint },
@@ -367,14 +308,14 @@
       const retentionError = !retentionValid && (dirtyFields.includes('retention') || repairing) ? t('settings.invalid.retention') : ''
       const behavior = h(React.Fragment, null,
         groupSection('capture',
-          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value, setCapture), null, 'capture'),
-          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value, setInject), null, 'injection'),
+          switchRow(t('settings.capture'), capture, value => updateDraft('capture', value), null, 'capture'),
+          switchRow(t('settings.inject'), inject, value => updateDraft('inject', value), null, 'injection'),
           numberRow(t('settings.budget'), budget, 'Token', 100, 8000, t('settings.budgetHint'), budgetError,
-            event => updateDraft('budget', event.target.value, setBudget))),
+            event => updateDraft('budget', event.target.value))),
         groupSection('retention',
           numberRow(t('settings.retention'), retention, t('settings.days'), 0, 36500, t('settings.retentionHint'), retentionError,
-            event => updateDraft('retention', event.target.value, setRetention)),
-          switchRow(t('settings.maintenance'), maintenance, value => updateDraft('maintenance', value, setMaintenance)),
+            event => updateDraft('retention', event.target.value)),
+          switchRow(t('settings.maintenance'), maintenance, value => updateDraft('maintenance', value)),
           h(SettingRow, { label: t('settings.index') },
             h('button', { type: 'button', className: 'dsh-memory-button', ref: focusRef?.('index'), onClick: onRebuild, disabled: busy || actionBusy },
               t(rebuilding ? 'actions.rebuilding' : 'actions.rebuild')))))
@@ -397,10 +338,10 @@
       const obsidianSettings = h(React.Fragment, null,
         groupSection('obsidian',
           textRow(t('obsidian.vault'), obsidianVault, t('obsidian.vaultPlaceholder'), fieldErrors.obsidianVaultPath, 1024,
-            event => updateDraft('obsidianVault', event.target.value, setObsidianVault)),
+            event => updateDraft('obsidianVault', event.target.value)),
           textRow(t('obsidian.folder'), obsidianFolder, 'DSH Memory', fieldErrors.obsidianFolder, 64,
-            event => updateDraft('obsidianFolder', event.target.value, setObsidianFolder)),
-          switchRow(t('obsidian.auto'), obsidianAuto, value => updateDraft('obsidianAuto', value, setObsidianAuto), t('obsidian.autoHint'))),
+            event => updateDraft('obsidianFolder', event.target.value)),
+          switchRow(t('obsidian.auto'), obsidianAuto, value => updateDraft('obsidianAuto', value), t('obsidian.autoHint'))),
         groupSection('sync',
           h(ObsidianSyncStatus, { call, t, disabled: busy || dirty }),
           h('details', { className: 'dsh-memory-manual-sync dsh-memory-disclosure' },

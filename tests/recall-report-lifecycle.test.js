@@ -396,3 +396,44 @@ test('a recall report with more than 64 questions survives reopening', async t =
   assert.equal(after.lastRecall?.total, 67)
   assert.equal(after.lastRecall.questions.at(-1).answerCoverage, 'covered')
 })
+
+test('per-session reading and writing are independent, persist and never leak to another chat', async t=>{
+  const host=createHost(t), a=await host.start(), sessionId='session-a'
+  const policy=patch=>a.panel('sessionMemory',{sessionId,...patch})
+  assert.equal((await policy({read:false})).read,false)
+  const question='青岚快照每天几点执行？'
+  const attempt=async (instance,id)=> {
+    const step=await instance.prepare(sessionId,host.cwdA,id,question,1)
+    complete(step.handlers,step.session,'每天04:20执行',2)
+    return step.result.messages.some(m=>m.source?.plugin==='dsh-memory')
+  }
+  assert.equal(await attempt(a,'m1'),false)
+  assert.equal((await a.panel('sessionMemory',{sessionId:'session-b'})).read,true)
+  const b=await host.start()
+  assert.equal((await b.panel('sessionMemory',{sessionId})).read,false)
+  assert.equal((await b.panel('sessionMemory',{sessionId,read:true,write:false})).write,false)
+  assert.equal(await attempt(b,'m2'),true)
+  const c=await host.start()
+  assert.equal((await c.panel('stats',{sessionId,sessionOnly:true})).lastRecall,null)
+  assert.equal((await c.panel('sessionMemory',{sessionId,write:true})).write,true)
+  assert.equal(await attempt(c,'m3'),true)
+  const d=await host.start()
+  assert.equal((await d.panel('stats',{sessionId,sessionOnly:true})).lastRecall?.total,1)
+})
+
+test('temporarily disabling retrieval hides the old receipt and restoring retrieval brings it back',async t=>{
+  const host = createHost(t)
+  const app = await host.start()
+  const sessionId = 'session-a'
+  const step = await app.prepare(sessionId,host.cwdA,'before_pause','青岚快照每天几点执行？',1)
+  complete(step.handlers,step.session,'每天04:20执行',2)
+  const get=()=>app.panel('stats',{sessionId,sessionOnly:true})
+  const initial=await get()
+  assert.ok(initial.lastRecall && initial.contextUsage.tokens>0)
+  for(const read of [false,true,false,true]){
+    await app.panel('sessionMemory',{sessionId,read})
+    const current=await get()
+    assert.deepEqual(current.lastRecall,read?initial.lastRecall:null)
+    assert.deepEqual(current.contextUsage,read?initial.contextUsage:null)
+  }
+})

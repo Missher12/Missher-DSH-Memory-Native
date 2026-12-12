@@ -1,8 +1,11 @@
+import { exactPropertyHit } from './recall.js'
+import { focusRecall } from './recall-intent.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { setImmediate as yieldLookupBatch } from 'node:timers/promises'
 import { hasForgottenRecordSource, recordSourceId } from './capture-journal.js'
 import { memoryBudgetFor } from './context-budget.js'
 import { projectIdentity } from './paths.js'
+import { explicitHandoffSubject } from './project-continuity.js'
 import { selectOpeningBrief, selectProjectHandoff } from './project-brief.js'
 import { resolveLegacyOriginal, verifyOriginalRef } from './record-evidence.js'
 import { describeQuantities, quantityEvidence, quantityProofKey, quantityResultCovered, unsupportedQuantityResult } from './quantity-recall.js'
@@ -26,7 +29,7 @@ import { knowledgeAuthority } from './knowledge-authority.js'
 import { sourceSentences } from './sentences.js'
 import { stateFieldEvidence, stateFieldSearch, stateValueKey } from './state-recall.js'
 import { normalizeClientTimeZone, sourceEventTime } from './source-time.js'
-import { analyzeUserMessageControls, isBareRemember } from './user-controls.js'
+import { analyzeUserMessageControls, hasNoSaveDirective, isBareRemember } from './user-controls.js'
 import { adjacentAdviceEvidence, personalSourceQuestion, personalSourceEvidence, sourceQuoteStartsAtSentence, sourceResolver } from './source-recall.js'
 import { DEEP_RECALL_TOKEN_LIMIT, isRecallSourceStatement, sourceStatementExcerpt } from './source-passages.js'
 import { writeGateLog } from './gate-log.js'
@@ -39,6 +42,18 @@ import { assessAnswerCoverage } from './answer-coverage.js'
 import { elapsedQuery, retrieveElapsed } from './elapsed-recall.js'
 import { counterReportQuestions, reportedCounterQuery, retrieveReportedCounters } from './counter-recall.js'
 import { STRONG_SEMANTIC_SCORE } from './semantic-index.js'
+
+const ORIGINAL_ROUTES = [
+  [elapsedQuery, retrieveElapsed, true],
+  [marketSalesQuery, retrieveMarketSales, true],
+  [personalFundraisingQuery, retrievePersonalFundraising, true],
+  [reportedCounterQuery, retrieveReportedCounters, true],
+  [expenseQuery, retrieveExpenses, true],
+  [openTimelineQuery, retrieveTimeline],
+  [eventCountQuery, retrieveEventCount],
+  [durationAtEventQuery, retrieveDurationAtEvent],
+  [eventAgeQuery, retrieveEventAge],
+]
 
 const PLUGIN = 'dsh-memory'
 const CONTEXT_USAGE_SESSION_LIMIT = 128
@@ -123,31 +138,42 @@ function sessionOf(ctx, agent) {
   }
 }
 
-function sessionProjectKey(session, expectedId) {
+function sessionDirectory(session, expectedId) {
   if (session === null || typeof session !== 'object') return null
   const header = session.header
   const sessionId = session.id ?? header?.id ?? header?.sessionId
   if (typeof sessionId === 'string' && sessionId !== expectedId) return null
   const cwd = typeof header?.cwd === 'string' ? header.cwd : typeof session.cwd === 'string' ? session.cwd : null
-  return cwd ? projectIdentity(cwd).key : null
+  return cwd || null
 }
 
-export function liveSessionProjectKey(ctx, sessionId) {
+function liveSessionDirectory(ctx, sessionId) {
   try {
     const loadedSession = ctx.sessions?.get?.(sessionId) ?? ctx.get('sessions')?.get?.(sessionId)
-    return sessionProjectKey(loadedSession, sessionId)
+    return sessionDirectory(loadedSession, sessionId)
   } catch { return null }
 }
 
 export async function hostSessionProjectKey(ctx, sessionId) {
-  const loaded = liveSessionProjectKey(ctx, sessionId)
+  const cwd = await hostSessionDirectory(ctx, sessionId)
+  return cwd ? projectIdentity(cwd).key : null
+}
+
+export function liveSessionProjectKey(ctx, sessionId) {
+  const cwd = liveSessionDirectory(ctx,sessionId)
+  return cwd ? projectIdentity(cwd).key : null
+}
+
+export async function hostSessionDirectory(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 180) return null
+  const loaded = liveSessionDirectory(ctx, sessionId)
   if (loaded !== null) return loaded
   let persistence
   try { persistence = ctx.get('sessionPersistence') } catch {}
   if (typeof persistence?.stat !== 'function') return null
   try {
     const metadata = await persistence.stat(sessionId)
-    return metadata === undefined || metadata === null ? null : sessionProjectKey(metadata, sessionId)
+    return metadata === undefined || metadata === null ? null : sessionDirectory(metadata, sessionId)
   } catch { return null }
 }
 
@@ -182,7 +208,7 @@ function setRecallReport(reports, sessionId, report) {
   while (reports.size > RECALL_REPORT_SESSION_LIMIT) reports.delete(reports.keys().next().value)
 }
 
-const privateRecallQuery = query => looksSensitive(query) || analyzeUserMessageControls(query).noSaveDirective
+const privateRecallQuery = query => looksSensitive(query) || hasNoSaveDirective(query)
 
 function beginRecallTurn(reports, turns, generations, sessionId, { turnKey, projectKey, query, startSeq, turnId }) {
   if (typeof sessionId !== 'string' || sessionId === '') return null
@@ -387,7 +413,7 @@ async function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex,
   // Compatibility fallback while the local vector cache is still warming.
   if (byId.size < 48) {
     const timeIntents = plans.map(plan => plan.timeIntent)
-    for (const record of [...store.list('project', projectKey).slice(0,80), ...store.list('global',null).slice(0,80)]) {
+    for (const record of [...store.list('project', projectKey, { limit: 80 }), ...store.list('global', null, { limit: 80 })]) {
       if (byId.size >= 48) break
       const hit = { record, score: -1, matched: [], termScores: [] }
       if (!byId.has(record.id) && allowed(hit, timeIntents)) byId.set(record.id, hit)
@@ -817,7 +843,7 @@ function recallEvidenceReport(hit, filterSourceRefs, noteAuthority, readOriginal
     validFrom: record.validFrom ?? null,
     validTo: record.validTo ?? null,
     ...(memory && readOriginal ? { provenance: refs.includes(original) ? 'original' : 'record' } : {}),
-    sourceRefs: refs.slice(0, 3).map(ref => ({
+    sourceRefs: (hit.handoff ? refs : refs.slice(0, 3)).map(ref => ({
       sourceId: ref.sourceId, sessionId: ref.sessionId ?? null, messageId: ref.messageId ?? null,
       role: ref.role ?? null, sourceKind: ref.sourceKind ?? null, from: ref.from ?? null,
       to: ref.to ?? null, at: ref.at ?? null, excerpt: ref.excerpt ?? null,
@@ -894,9 +920,9 @@ function verifiedKnowledgeConflicts(conflicts, hitsById) {
 }
 
 
-export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, passageIndex,
+export function createRecallFlow({ ctx, continuity, rules, getConfig, root, store, index, runtime, passageIndex,
   recallReportStore, capture, knowledgeIndex, sourceIndex, semanticIndex, hookHealth,
-  onSessionActivity, recallObserver, resolveSessionProjectKey }) {
+  onSessionActivity, recallObserver, resolveSessionProjectKey, sessionPolicy }) {
   const config = new Proxy({}, { get: (_target, key) => getConfig()?.[key] })
   const permittedRecord = (record, projectKey, timeIntent, now) => isSafeRecallRecord(record, projectKey, timeIntent, now, root)
   let lastInjection = null
@@ -934,8 +960,13 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
   try {
     ctx.on('session/event', (session, event) => {
       hookHealth.events++
+      if (event?.type === 'turn/end') rules?.end(session?.id)
       if (['turn/start', 'turn/end', 'user/message', 'approval/asked', 'approval/decided'].includes(event?.type)) onSessionActivity?.()
       try {
+        if (event?.type === 'turn/end' && sessionPolicy?.get(session?.id).write === false) {
+          const turn = recallTurnBySession.get(session?.id)
+          if (turn) turn.private = true
+        }
         completeRecallTurn(lastRecallBySession, recallTurnBySession, recallGenerationBySession, session, event,
           recallReportStore, ctx.logger)
       } catch (error) {
@@ -964,9 +995,12 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       if (text !== '') userMessages.push({ message, text })
     }
     const [{ message: latestUserMessage, text: query = '' } = {}, { text: previousText } = {}] = userMessages
-    const previousQuery = privateRecallQuery(previousText) ? undefined : previousText
     const preStepSession = sessionOf(ctx, payload?.agent)
     const preStepSessionId = typeof preStepSession?.id === 'string' ? preStepSession.id : undefined
+    const policy = sessionPolicy?.get(preStepSessionId) ?? {read:true,write:true}
+    const previousQuery = privateRecallQuery(previousText) ||
+      (previousText && policy.write && sessionPolicy?.allowsHistory?.(preStepSessionId,userMessages[1].message.time) === false)
+      ? undefined : previousText
     const preStepProject = query !== '' && typeof preStepSession?.header?.cwd === 'string'
       ? projectIdentity(preStepSession.header.cwd).key : undefined
     const turnKey = query === '' ? undefined : turnKeyOf(latestUserMessage, payloadMessages, query, previousQuery)
@@ -977,7 +1011,10 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         turnId: payload?.turnId,
       }) : null
     const preStepGeneration = preStepTurn?.generation
-    if (preStepTurn !== null) preStepTurn.recallInProgress = true
+    if (preStepTurn !== null) {
+      preStepTurn.recallInProgress = true
+      preStepTurn.private ||= !policy.write
+    }
     hookHealth.preSteps++
     let decision
     let activeRecallGeneration = preStepGeneration ?? recallGenerationBySession.get(preStepSessionId)
@@ -998,14 +1035,21 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
 
     let sessionId
     let deliveredBlock = null
+    let supplement = null, appliedRules = null
+    const nativeInstructions = new Set()
+    for (const message of retained) {
+      if (message?.source?.kind !== 'agent-instructions') continue
+      for (const match of textOf(message).matchAll(/\b(?:AGENTS|CLAUDE)\.md\b/gu)) nativeInstructions.add(match[0])
+    }
     let contextBudget = config.inject.maxTokens
     const isCurrentStep = () => (preStepSessionId === undefined || preStepSessionId === sessionId) &&
       (activeRecallGeneration === undefined || recallGenerationBySession.get(sessionId) === activeRecallGeneration)
-    try {
+    const resolveRecall = async () => {
       if (payload?.signal?.aborted === true) return withoutPrevious
       const session = sessionOf(ctx, payload?.agent)
       sessionId = typeof session?.id === 'string' ? session.id : undefined
       if (!isCurrentStep()) return withoutPrevious
+      if (!policy.read || sessionPolicy?.get(sessionId).read === false) return withoutPrevious
       const remembering = capture.waitForRemembering(session, payloadMessages)
       if (remembering) await remembering
       if (!isCurrentStep() || !config.inject.enabled) return withoutPrevious
@@ -1030,7 +1074,14 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     const turnGeneration = activeTurn?.generation
     if (activeTurn !== null) activeTurn.recallInProgress = true
     activeRecallGeneration = turnGeneration
+    const intent = focusRecall(query)
+    if (!intent.text) return withoutPrevious
     const controls = analyzeUserMessageControls(query)
+    if (rules && sessionId && !controls.noSaveDirective) {
+      supplement = () => rules.context(cwd, sessionId,
+        () => retained.map(textOf).join('\n') + '\n' + (deliveredBlock?.text ?? ''),
+        contextBudget - (deliveredBlock?.estimatedTokens ?? 0) - 4)
+    }
     const followUp = previousQuery !== undefined && isFollowUpQuery(controls.retrievalQuery)
     const openingSubject = previousText === undefined
       ? openingContinuationSubject(controls.retrievalQuery, session, payload.step) : null
@@ -1045,11 +1096,11 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
 
     const now = Date.now()
     const deliver = (block, { beforeQuestion, gate }) => {
-      if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
+      if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated || sessionPolicy?.get(sessionId).read === false) return withoutPrevious
       if (recallObserver !== null) traceRecall(recallObserver, {
         phase: 'inject', status: 'injected', ids: block.ids, text: block.text, tokens: block.estimatedTokens, budget: contextBudget,
       })
-      appendUsage(root, { at: now, kind: 'inject', tokens: block.estimatedTokens, items: block.itemCount, budget: contextBudget })
+      if (policy.write && !activeTurn?.private) appendUsage(root, { at: now, kind: 'inject', tokens: block.estimatedTokens, items: block.itemCount, budget: contextBudget })
       lastInjection = { at: now, tokens: block.estimatedTokens, items: block.itemCount, budget: contextBudget, followUp, gate }
       injectionCount++
       const context = makeMemoryMessage(block.text)
@@ -1061,7 +1112,8 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     }
     const deliverOriginalReport = timeline => {
       if (payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
-      const proofs = new Map(timeline.hits.map(hit => [hit.record.id, {
+      const records = timeline.handoff ? timeline.injected.map(entry => entry.row.hit) : timeline.hits
+      const proofs = new Map(records.map(hit => [hit.record.id, {
         ...recallEvidenceReport(hit, refs => recallReportStore.filterSourceRefs(refs), noteAuthority,
           timeline.handoff ? (_record, refs) => refs.find(directQuoteRef) ?? null : undefined), verified: true,
       }]))
@@ -1083,83 +1135,43 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         estimatedTokens: estimateTokens(timeline.text), itemCount: injected.length,
       }, { beforeQuestion: true, gate: { auto: hits.length, gray: 0 } })
     }
-    if (openingSubject !== null && !controls.noSaveDirective && !payload.signal?.aborted && !activeTurn?.invalidated) {
+    const handoffSubject = explicitHandoffSubject(controls.retrievalQuery) ?? openingSubject
+    if (handoffSubject !== null && !controls.noSaveDirective && !payload.signal?.aborted && !activeTurn?.invalidated) {
       const base = '<memory-context source="dsh-memory" note="历史项目接续资料。">'
       const ending = '\n</memory-context>'
-      const limit = Math.min(96, contextBudget) - 4
+      const limit = contextBudget - 4
       runtime.synchronize(identity.key)
       const handoff = selectProjectHandoff(store, index, {
-        projectKey: identity.key, subject: openingSubject, now, maxTokens: limit - estimateTokens(base + ending),
+        continuity, projectKey: identity.key, subject: handoffSubject, now, maxTokens: limit - estimateTokens(base + ending),
         eligible: record => permittedRecord(record, identity.key, { kind: 'current', at: now }, now),
       })
       if (handoff) {
         const text = base + '\n' + handoff.text + ending
-        if (estimateTokens(text) <= limit) return deliverOriginalReport({ ...handoff, text, handoff: true, complete: true })
+        if (estimateTokens(text) <= limit) return deliverOriginalReport({ ...handoff, text, handoff: true, complete: !handoff.omitted, budgetOmitted: handoff.omitted })
       }
     }
     const originalOptions = { projectKey: identity.key, now, maxTokens: availableMemoryTokens,
       maxItems: config.inject.maxItems, scanLimit: DEEP_RECALL_TOKEN_LIMIT, skipCapture: controls.noSaveDirective }
-    const elapsed = !followUp ? elapsedQuery(controls.questionText) : null
-    if (elapsed) {
-      if (!await prepareOriginals()) return withoutPrevious
-      const projectTerms = recallNamedProjectTerms(query)
-      return deliverOriginalReport(retrieveElapsed(passageIndex, elapsed, {
-        ...originalOptions, queryTimeZone: normalizeClientTimeZone(latestUserMessage?.source?.clientTimeZone),
-        accepts: hit => !conflictsRecallProject(hit, projectTerms),
-      }))
-    }
-    const sales = !followUp ? marketSalesQuery(controls.questionText) : null
-    const fundraising = !followUp && !sales ? personalFundraisingQuery(controls.questionText) : null
-    if (sales || fundraising) {
-      if (!await prepareOriginals()) return withoutPrevious
-      const namedProjects = recallNamedProjectTerms(query)
-      const retrieve = sales ? retrieveMarketSales : retrievePersonalFundraising
-      return deliverOriginalReport(retrieve(passageIndex, sales ?? fundraising, {
-        ...originalOptions,
-        accepts: hit => !conflictsRecallProject(hit, namedProjects),
-      }))
-    }
-    const counterGroup = !followUp ? reportedCounterQuery(controls.questionText) : null
-    if (counterGroup) {
-      if (!await prepareOriginals()) return withoutPrevious
-      const namedProjects = recallNamedProjectTerms(query)
-      const counters = retrieveReportedCounters(passageIndex, counterGroup, {
-        ...originalOptions, standalone: { index, store },
-        accepts: hit => permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now) &&
-          !conflictsRecallProject(hit, namedProjects),
-      })
-      return deliverOriginalReport(counters)
-    }
-    const occurrenceClock = {
-      eventTime: now, timeZone: normalizeClientTimeZone(latestUserMessage?.source?.clientTimeZone),
-    }
-    const expenses = !followUp ? expenseQuery(controls.questionText, occurrenceClock) : null
-    if (expenses) {
-      if (!await prepareOriginals()) return withoutPrevious
-      const namedProjects = recallNamedProjectTerms(query)
-      return deliverOriginalReport(retrieveExpenses(passageIndex, expenses, {
-        ...originalOptions, accepts: hit => !conflictsRecallProject(hit, namedProjects),
-      }))
-    }
-    const timelinePlan = openTimelineQuery(controls.questionText, occurrenceClock)
-    const countPlan = timelinePlan ? null : eventCountQuery(controls.questionText, occurrenceClock)
-    const durationPlan = timelinePlan || countPlan ? null : durationAtEventQuery(controls.questionText)
-    if (timelinePlan || countPlan || durationPlan) {
-      if (!await prepareOriginals()) return withoutPrevious
-      const retrieve = timelinePlan ? retrieveTimeline : countPlan ? retrieveEventCount : retrieveDurationAtEvent
-      return deliverOriginalReport(retrieve(passageIndex, timelinePlan ?? countPlan ?? durationPlan, originalOptions))
-    }
+    // The first matching question owns the report. Follow-ups may use the
+    // event routes only. An inconclusive age lookup falls back to normal recall.
+    const occurrenceClock = { eventTime: now, timeZone: normalizeClientTimeZone(latestUserMessage?.source?.clientTimeZone) }
     let previousDeepRecall = null
-    const agePlan = eventAgeQuery(controls.questionText)
-    if (agePlan) {
+    for (const [parse, retrieve, standaloneOnly] of ORIGINAL_ROUTES) {
+      if (followUp && standaloneOnly) continue
+      const plan = parse(controls.questionText, occurrenceClock)
+      if (!plan) continue
       if (!await prepareOriginals()) return withoutPrevious
-      const namedProjects = recallNamedProjectTerms(query)
-      const age = retrieveEventAge(passageIndex, agePlan, { ...originalOptions,
+      const projects = recallNamedProjectTerms(query)
+      const counters = retrieve === retrieveReportedCounters
+      const report = retrieve(passageIndex, plan, {
+        ...originalOptions, queryTimeZone: occurrenceClock.timeZone,
         clock: { ...occurrenceClock, eventTime: Math.min(now, activeTurn?.questionAt ?? now) },
-        accepts: hit => !conflictsRecallProject(hit, namedProjects),
+        standalone: counters ? { index, store } : undefined,
+        accepts: hit => (!counters || permittedRecord(hit.record, identity.key, { kind: 'current', at: now }, now)) &&
+          !conflictsRecallProject(hit, projects),
       })
-      if (age.hits.length || age.budgetOmitted) return deliverOriginalReport(age)
-      previousDeepRecall = { queries: [query], tokens: age.scannedTokens, limit: DEEP_RECALL_TOKEN_LIMIT }
+      if (retrieve !== retrieveEventAge || report.hits.length || report.budgetOmitted) return deliverOriginalReport(report)
+      previousDeepRecall = { queries: [query], tokens: report.scannedTokens, limit: DEEP_RECALL_TOKEN_LIMIT }
     }
     if (!await knowledgeIndex.waitUntilReady(payload.signal) || activeTurn?.invalidated) return withoutPrevious
     const lexicalSearch = (...args) => {
@@ -1208,9 +1220,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     if (requestedDiscount && !discountEvidence) {
       queryPlan = recallQueryPlan(query, previousQuery, followUp, { purchase: false })
     }
-    const eventWindow = !comparison && !discount && !followUp && !queryPlan.some(plan => plan.quantity) ? calendarEventWindow(analyzeUserMessageControls(query).questionText, {
-      eventTime: now, timeZone: normalizeClientTimeZone(latestUserMessage?.source?.clientTimeZone),
-    }) : null
+    const eventWindow = !comparison && !discount && !followUp && !queryPlan.some(plan => plan.quantity) ? calendarEventWindow(controls.questionText, occurrenceClock) : null
     if (eventWindow && queryPlan[0]) queryPlan = [{ ...queryPlan[0], eventWindow }]
     const calendarHits = new Map()
     if (comparison) {
@@ -1300,12 +1310,11 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     let readSupportingSource
     const sourceHits = new Map()
     const timeMeasurePlans = slotPlans.filter(plan => plan.timeMeasure && plan.timeIntent.kind === 'current')
-    const timeMeasureSearchPlans = timeMeasurePlans
-    if ((timeMeasureSearchPlans.length || eventWindow?.bounds) && !await prepareOriginals()) return withoutPrevious
-    const latestTimeMeasure = timeMeasureSearchPlans.find(plan => usesLatestTimeEvidence(plan.timeMeasure))?.timeMeasure.mode
+    if ((timeMeasurePlans.length || eventWindow?.bounds) && !await prepareOriginals()) return withoutPrevious
+    const latestTimeMeasure = timeMeasurePlans.find(plan => usesLatestTimeEvidence(plan.timeMeasure))?.timeMeasure.mode
     const timeMeasureAt = latestTimeMeasure ? Math.min(now, activeTurn?.questionAt ?? now) : now
-    const timeMeasureScan = timeMeasureSearchPlans.length
-      ? findRecentTimeMeasures(passageIndex, timeMeasureSearchPlans, identity.key, timeMeasureAt) : null
+    const timeMeasureScan = timeMeasurePlans.length
+      ? findRecentTimeMeasures(passageIndex, timeMeasurePlans, identity.key, timeMeasureAt) : null
     const incompleteLatestTime = latestTimeMeasure && timeMeasureScan?.incomplete
     const measuredQueries = new Set()
     for (const { plan, hit, verified } of timeMeasureScan?.matches ?? []) {
@@ -1400,6 +1409,9 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         candidate = [...candidate, ...knowledgeIndex.search(attempt, options)]
       }
       candidate = candidate.filter(hit => attemptTimes.some(time => permittedRecord(hit.record, identity.key, time, now)))
+      if (planItem.actionOnly) candidate = candidate.filter(({record, matched}) =>
+        (record.kind === 'decision' || record.kind === 'preference' || record.pinned) &&
+        matched.some(term => term.length >= 2 && !/^(?:保留|留存|更新|调整|提交|修复|设置|删除|检查|不要)$/u.test(term)))
       if (recallObserver !== null) traceRecall(recallObserver, { phase: 'search', query: attempt, ids: candidate.map((hit) => hit.record.id) })
       let scoped = candidate
       const namedProjects = planItem.role === 'root' ? recallNamedProjectTerms(attempt) : []
@@ -1458,6 +1470,13 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       const classified = { ...memoryClassified,
         auto: [...memoryClassified.auto, ...noteClassified.auto, ...groundedKnowledge],
         gray: [...memoryClassified.gray, ...noteClassified.gray],
+      }
+      if (!classified.auto.length && !planItem.actionOnly && (planItem.role === 'subquestion' || !hasSubquestions)) {
+        const exact = classified.gray.filter(hit => exactPropertyHit(planItem, hit))
+        if (exact.length === 1) {
+          classified.auto.push(exact[0])
+          classified.gray = classified.gray.filter(hit => hit !== exact[0])
+        }
       }
       const autoIds = new Set(classified.auto.map((hit) => hit.record.id))
       const grayIds = new Set(classified.gray.map((hit) => hit.record.id))
@@ -1671,7 +1690,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
     const selectionAttempted = new Set()
     const localPassages = new Map()
     let localDeepRecall = timeMeasureScan
-      ? { queries: timeMeasureSearchPlans.map(plan => plan.query), tokens: timeMeasureScan.tokens, limit: DEEP_RECALL_TOKEN_LIMIT } : previousDeepRecall
+      ? { queries: timeMeasurePlans.map(plan => plan.query), tokens: timeMeasureScan.tokens, limit: DEEP_RECALL_TOKEN_LIMIT } : previousDeepRecall
     const noteInFlightEvidence = () => {
       if (activeTurn === null) return
       const records = [...hitsById.values(), ...relatedQuantities.values(), ...candidatePool].map(hit => hit.record)
@@ -1745,7 +1764,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
     }
-    if (!eventWindow && !discount && !comparison?.order && !scopedQuantity && !hasStateFields &&
+    if (!intent.actionOnly && !eventWindow && !discount && !comparison?.order && !scopedQuantity && !hasStateFields &&
         !timeMeasureScan?.matches.length && !incompleteLatestTime && latestTimeMeasure !== 'race-best' && missingSlots.length > 0) {
       const lookupPlans = missingSlots.map(entry => entry.plan)
       const keepGoing = () => isCurrentStep() && !payload.signal?.aborted && !activeTurn?.invalidated
@@ -2137,6 +2156,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         turnKey,
         outcome: 'pending',
         total: slotPlans.length,
+        actionCount: intent.actions, actionOnly: intent.actionOnly,
         questions,
         ...(quantityCheck ? { quantityCheck } : {}),
         retrieved: reportItems(coverage),
@@ -2226,7 +2246,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       for (const dependent of dependents) removeRecallHit(dependent)
     }
     if (hitsById.size === 0 && relatedQuantities.size === 0) {
-      if (grayById.size > 0) {
+      if (grayById.size > 0 && policy.write && !activeTurn?.private) {
         writeGateLog(root, { at: now, query: attempts.join(' | '), ids: [...grayById.keys()], thresholds: gateThresholds })
       }
       const result = deliverOpeningOnly()
@@ -2434,7 +2454,7 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       quantityFor,
       profileLimit: 2,
       profileLines,
-      skipCapture: analyzeUserMessageControls(query).noSaveDirective,
+      skipCapture: controls.noSaveDirective,
     })
     block = appendOpening(block, maxItems)
     updateLastRecall([...(block?.ids ?? []), ...(block?.profileIds ?? [])], block?.quantityCheck, block?.calendarCheck,
@@ -2444,6 +2464,32 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
       return withoutPrevious
     }
     return deliver(block, { beforeQuestion: occurrenceOrder, gate: { auto: hits.length, gray: grayById.size } })
+    }
+    try {
+      const result = await resolveRecall()
+      if (!supplement || !isCurrentStep() || preStepTurn?.invalidated || payload.signal?.aborted ||
+          sessionPolicy?.get(sessionId).read === false) return result
+      // Recheck the current revision and permissions after async retrieval. Never
+      // persist a copy of inherited text in another project's recall receipts.
+      let extra
+      try { extra = supplement() } catch { ctx.logger?.warn?.('[dsh-memory] project rules unavailable'); return result }
+      if (!extra) return result
+      const text = [deliveredBlock?.text, extra.text].filter(Boolean).join('\n')
+      const estimatedTokens = estimateTokens(text)
+      if (estimatedTokens + 4 > contextBudget) return result
+      appliedRules = extra.applied
+      const at = Date.now()
+      const added = estimatedTokens - (deliveredBlock?.estimatedTokens ?? 0)
+      if (policy.write && !preStepTurn?.private) appendUsage(root, {at,kind:'inject',tokens:added,items:appliedRules.length,budget:contextBudget})
+      if (!deliveredBlock) injectionCount++
+      lastInjection = {at,tokens:estimatedTokens,items:(deliveredBlock?.itemCount ?? 0)+appliedRules.length,
+        budget:contextBudget,followUp:previousQuery !== undefined,gate:{auto:appliedRules.length,gray:0}}
+      deliveredBlock = { ...deliveredBlock, text, estimatedTokens, profileIds: deliveredBlock?.profileIds ?? [],
+        itemCount: (deliveredBlock?.itemCount ?? 0) + appliedRules.length }
+      const context = makeMemoryMessage(text)
+      const messages = result.messages ?? retained
+      const index = messages.findIndex(isMemoryMessage)
+      return { ...result, messages: index < 0 ? [...messages, context] : messages.toSpliced(index, 1, context) }
     } catch (error) {
       recallFailures++
       ctx.logger?.warn?.(`[dsh-memory] recall skipped: ${error instanceof Error ? error.message : String(error)}`)
@@ -2454,7 +2500,9 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
         currentTurn.recallInProgress = false
         // An empty continuation cannot overwrite what an earlier step delivered for this user turn.
         if (!currentTurn.invalidated && !payload?.signal?.aborted && (deliveredBlock || !currentTurn.contextUsage?.tokens)) {
-          const usage = { at: Date.now(), tokens: deliveredBlock?.estimatedTokens ?? 0,
+          const usage = { at: Date.now(),
+            ...(nativeInstructions.size ? {nativeInstructions:[...nativeInstructions]} : {}),
+            ...(appliedRules ? { appliedRules } : {}), tokens: deliveredBlock?.estimatedTokens ?? 0,
             items: deliveredBlock ? deliveredBlock.itemCount + deliveredBlock.profileIds.length : 0, budget: contextBudget }
           currentTurn.contextUsage = usage
           contextUsageBySession.delete(sessionId)
@@ -2494,6 +2542,15 @@ export function createRecallFlow({ ctx, getConfig, root, store, index, runtime, 
 
   return {
     registerHooks,
+    updatePolicy(sessionId, policy) {
+      const turn = recallTurnBySession.get(sessionId)
+      if (turn && !policy.write) turn.private = true
+      if (!policy.read) {
+        if (turn) turn.invalidated = true
+        lastRecallBySession.delete(sessionId)
+        contextUsageBySession.delete(sessionId)
+      }
+    },
     invalidateReferences,
     getLastRecallAsync,
     getLastInjection: () => lastInjection,

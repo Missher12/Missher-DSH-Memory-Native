@@ -9,7 +9,7 @@
  * @module dsh-memory/host/maintenance
  */
 
-import { readdirSync, readFileSync, rmSync, lstatSync } from 'node:fs'
+import { readdirSync, readFileSync, lstatSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { checkMaintenance } from './idle-maintenance.js'
@@ -59,11 +59,6 @@ async function* verifiedBackupsByFormat(entries, shouldContinue) {
   }
 }
 
-export async function newestBackupTime(root) {
-  for await (const backup of verifiedBackupsByFormat(listBackups(root))) return backup.time
-  return null
-}
-
 /** Keep protected recovery points, then fill the remaining slots by recency. */
 function obsoleteBackups(root, keep, preserve) {
   const entries = listBackups(root)
@@ -73,19 +68,6 @@ function obsoleteBackups(root, keep, preserve) {
     retained.add(entry.path)
   }
   return entries.filter(entry => !retained.has(entry.path))
-}
-
-export function pruneBackups(root, keep, ...preserve) {
-  let removed = 0
-  for (const entry of obsoleteBackups(root, keep, preserve)) {
-    try {
-      rmSync(entry.path, { recursive: entry.directory })
-      removed += 1
-    } catch {
-      // Best effort.
-    }
-  }
-  return removed
 }
 
 /**

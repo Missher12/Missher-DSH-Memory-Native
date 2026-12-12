@@ -7,14 +7,13 @@ language id so `._en.json` can never be published.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
-import os
 import subprocess
 import sys
 import tarfile
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,39 +59,26 @@ def clean_name(name: str) -> bool:
 
 
 def main() -> int:
-    subprocess.run([sys.executable, str(ROOT / "scripts" / "build-client.py")], cwd=ROOT, check=True)
+    client = subprocess.check_output(["node", "scripts/build-client.mjs", "--stdout"], cwd=ROOT)
     version = json.loads((ROOT / "package.json").read_text())["version"]
     output = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / f"dsh-memory-{version}.tgz"
     names = collect()
-    with tempfile.TemporaryDirectory(prefix="dsh-memory-pack-") as stage:
-        stage_path = Path(stage) / "package"
-        for name in names:
-            source = ROOT / name
-            target = stage_path / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source.read_bytes())
-            os.chmod(target, 0o644)
-        # USTAR has no PAX/xattr headers. Add explicit TarInfo objects so no
-        # AppleDouble fork or `com.apple.provenance` can enter the archive.
-        with tarfile.open(output, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-            for name in ["package"] + sorted(names):
-                path = stage_path / name
-                if name == "package":
-                    info = tarfile.TarInfo("package")
-                    info.type = tarfile.DIRTYPE
-                    info.mode = 0o755
-                    info.size = 0
-                    archive.addfile(info)
-                    continue
-                data = path.read_bytes()
+    # Bare USTAR entries skip filesystem metadata, xattrs and resource forks.
+    # Omit the output filename and timestamp from the gzip header as well.
+    package = io.BytesIO()
+    with gzip.GzipFile(fileobj=package, mode="wb", mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            directory = tarfile.TarInfo("package")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
+            archive.addfile(directory)
+            for name in sorted(names):
+                data = client if name == "client.js" else (ROOT / name).read_bytes()
                 info = tarfile.TarInfo(f"package/{name}")
                 info.size = len(data)
-                info.mode = 0o644
-                info.mtime = 0
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
                 archive.addfile(info, io.BytesIO(data))
-    with tarfile.open(output, "r:gz") as archive:
+    package.seek(0)
+    with tarfile.open(fileobj=package, mode="r:gz") as archive:
         members = archive.getmembers()
         for member in members:
             if not clean_name(member.name):
@@ -114,7 +100,8 @@ def main() -> int:
             raise SystemExit("package is missing required files")
         if archive.extractfile(f"package/{LEXICAL_WASM}").read(8) != b"\x00asm\x01\x00\x00\x00":
             raise SystemExit("package is missing a valid lexical WASM header")
-    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    output.write_bytes(package.getbuffer())
+    digest = hashlib.sha256(package.getbuffer()).hexdigest()
     print(output)
     print(f"sha256 {digest}")
     print(f"members {len(names) + 1}")

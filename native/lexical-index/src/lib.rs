@@ -1,6 +1,8 @@
 //! Disposable BM25 index tables. The host supplies already normalized text.
 //! There are no host imports, filesystem paths, or storage operations.
 
+mod query;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 

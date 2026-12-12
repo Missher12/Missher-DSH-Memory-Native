@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -84,8 +85,7 @@ function feed(pipeline, session, user, assistant = '好的。', options = {}) {
 }
 
 test('a long message is journaled in full and every segment is extracted', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-reliable-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-reliable-')
   const long = 'A'.repeat(9000)
   const { pipeline, llm } = makePipeline(root, t, {
     config: { extraction: { maxInputTokens: 1000 } },
@@ -109,8 +109,7 @@ test('a long message is journaled in full and every segment is extracted', async
 })
 
 test('a paused automatic capture leaves tasks pending and resume finishes them', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-budget-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-budget-')
   const long = 'B'.repeat(9000)
   const { pipeline, llm } = makePipeline(root, t, {
     config: { extraction: { maxInputTokens: 1000 } },
@@ -132,8 +131,7 @@ test('a paused automatic capture leaves tasks pending and resume finishes them',
 })
 
 test('a request with an unknown result is not retried automatically', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-unknown-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-unknown-')
   const llm = fakeLlm(() => replyFor([]), { failAfterDeltaAt: 1 })
   const { pipeline } = makePipeline(root, t, { llm })
   feed(pipeline, sessionFor(), '记住：这个仓库要求 Node 22。')
@@ -154,8 +152,7 @@ test('a request with an unknown result is not retried automatically', async (t) 
 })
 
 test('restart recovery marks requested tasks unknown and drains not-sent tasks', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-restart-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-restart-')
   const source = saveSource(root, { sessionId: 'session-a', messageId: 'm1', role: 'user', at: NOW, text: '记住：重启恢复测试。' })
   const source2 = saveSource(root, { sessionId: 'session-a', messageId: 'm2', role: 'user', at: NOW, text: '另一条重启恢复测试。' })
   const base = {
@@ -198,8 +195,7 @@ test('restart recovery marks requested tasks unknown and drains not-sent tasks',
 })
 
 test('replaying the same turn does not duplicate records or calls', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-idempotent-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-idempotent-')
   const { store, pipeline, llm } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '该仓库使用 pnpm 并要求 Node 22 以上', confidence: 0.9 }]),
   })
@@ -214,8 +210,7 @@ test('replaying the same turn does not duplicate records or calls', async (t) =>
 })
 
 test('assistant-only statements stay candidate and carry assistant evidence', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-evidence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-evidence-')
   const { store, pipeline } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: 'Node 22 是项目的运行时要求', confidence: 0.95 }]),
   })
@@ -231,8 +226,7 @@ test('assistant-only statements stay candidate and carry assistant evidence', as
 })
 
 test('user statements keep a persistent source reference', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-source-ref-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-source-ref-')
   const { store, pipeline } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'preference', scope: 'global', content: '用户要求所有回复使用中文', confidence: 0.9 }]),
   })
@@ -248,8 +242,7 @@ test('user statements keep a persistent source reference', async (t) => {
 })
 
 test('a rejected supersede replacement leaves the old record active', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-supersede-fail-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-supersede-fail-')
   const { store, pipeline } = makePipeline(root, t, { reply: replyFor([]) })
   const key = projectIdentity(CWD).key
   const old = store.write({ kind: 'fact', scope: 'project', projectKey: key, content: '该仓库要求 Node 22 以上', topic: '依赖', confidence: 0.9 }).record
@@ -273,8 +266,7 @@ test('a rejected supersede replacement leaves the old record active', async (t) 
 })
 
 test('a forgotten statement is not resurrected by a pending task', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-forget-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-forget-')
   const { store, pipeline } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '该仓库使用 pnpm 管理依赖', confidence: 0.9 }]),
     capture: { maxCallsPerDay: 0 },
@@ -293,8 +285,7 @@ test('a forgotten statement is not resurrected by a pending task', async (t) => 
 })
 
 test('A to B to A keeps history and the latest A active', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-aba-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-aba-')
   const contents = ['该仓库要求 Node 22 以上', '该仓库要求 Node 24 以上', '该仓库要求 Node 22 以上']
   const llm = fakeLlm((call) => replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: contents[Math.min(call, 3) - 1], confidence: 0.9 }]))
   const { store, pipeline } = makePipeline(root, t, { llm })
@@ -310,8 +301,7 @@ test('A to B to A keeps history and the latest A active', async (t) => {
 })
 
 test('provider usage is reported separately from the prompt estimate', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-usage-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-usage-')
   const seen = []
   const llm = fakeLlm(replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '该仓库使用 pnpm 并要求 Node 22 以上', confidence: 0.9 }]), {
     usage: { inputTokens: 640, outputTokens: 88, totalTokens: 728 },
@@ -325,8 +315,7 @@ test('provider usage is reported separately from the prompt estimate', async (t)
 })
 
 test('quoted user material is stored as candidate, not confirmed fact', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-quoted-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-quoted-')
   const { store, pipeline } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: 'Node 22 是项目的运行时要求', confidence: 0.95, quoted: true }]),
   })
@@ -338,8 +327,7 @@ test('quoted user material is stored as candidate, not confirmed fact', async (t
 })
 
 test('different named objects are not superseded only because numbers differ', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-entities-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-entities-')
   const reply = (call) => replyFor([{
     op: 'ADD', kind: 'fact', scope: 'project', confidence: 0.9,
     content: call === 1 ? '服务 Alpha 端口 8080' : '服务 Beta 端口 9090',
@@ -356,8 +344,7 @@ test('different named objects are not superseded only because numbers differ', a
 
 
 test('capture disabled writes no source files', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-off-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-off-')
   const { pipeline, llm } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '关闭采集不应写入', confidence: 0.9 }]),
     capture: { enabled: false },
@@ -370,8 +357,7 @@ test('capture disabled writes no source files', async (t) => {
 })
 
 test('a missing source fails the task without sending a model request', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-missing-source-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-missing-source-')
   const { pipeline, llm } = makePipeline(root, t, {
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '不应生成', confidence: 0.9 }]),
     capture: { maxCallsPerDay: 0 },
@@ -392,8 +378,7 @@ test('a missing source fails the task without sending a model request', async (t
 })
 
 test('a write failure during supersede leaves the old record active', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-write-fail-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-write-fail-')
   const { store, index, pipeline } = makePipeline(root, t, {
     reply: replyFor([{ op: 'SUPERSEDE', kind: 'fact', scope: 'project', content: '该仓库要求 Node 24 以上', confidence: 0.9 }]),
   })
@@ -420,8 +405,7 @@ test('a write failure during supersede leaves the old record active', async (t) 
 })
 
 test('a negation replaces the earlier statement and keeps both revisions', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-negation-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-negation-')
   const reply = (call) => replyFor([{
     op: 'ADD', kind: 'preference', scope: 'global', confidence: 0.9,
     content: call === 1 ? '用户接受使用 npm 管理依赖' : '用户不接受使用 npm 管理依赖',
@@ -439,8 +423,7 @@ test('a negation replaces the earlier statement and keeps both revisions', async
 })
 
 test('a terminal but unusable model response is a known failure, not unknown', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-known-failure-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-known-failure-')
   const llm = fakeLlm(() => replyFor([]), { finishKind: 'tool-calls' })
   const { pipeline } = makePipeline(root, t, { llm })
   feed(pipeline, sessionFor(), '这个仓库用 pnpm 管理依赖。')
@@ -477,8 +460,7 @@ test('host transport and cancellation finishes require confirmation before sendi
 })
 
 test('a structured stream error keeps diagnostics and still needs confirmation after restart', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-refusal-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-refusal-')
   const llm = fakeLlm('', { finishReason: { kind: 'error', failure: {
     code: 'RATE_LIMIT', status: 429, requestId: 'req-capture-fixture-17', message: 'stream failure',
   } }, trailingError: Error('adapter cleanup failed') })
@@ -506,8 +488,7 @@ test('a structured stream error keeps diagnostics and still needs confirmation a
 })
 
 test('adapter exceptions persist only safe diagnostics without raw messages', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-private-error-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-private-error-')
   const raw = 'PRIVATE-CAPTURE-FIXTURE-451'
   let fields = { code: 'TRANSPORT', status: 502, requestId: 'req-451' }
   const llm = fakeLlm(() => {
@@ -539,8 +520,7 @@ test('adapter exceptions persist only safe diagnostics without raw messages', as
 })
 
 test('a disposed pipeline cannot overwrite a replacement instance\'s requested retry', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-disposed-result-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-disposed-result-')
   const oldStarted = Promise.withResolvers()
   const oldFinished = Promise.withResolvers()
   const newStarted = Promise.withResolvers()
@@ -588,8 +568,7 @@ test('a disposed pipeline cannot overwrite a replacement instance\'s requested r
 })
 
 test('a stored error code alone does not authorize resending a legacy host error', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-legacy-host-error-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-legacy-host-error-')
   const id = captureTaskIdOf({ sessionId: 'session-a', turnKey: 'old-error', segmentIndex: 0, sourceIds: [], total: 1 })
   writeCaptureTask(root, { id, sessionId: 'session-a', turnKey: 'old-error', sourceIds: [], status: 'failed',
     callState: 'completed', resultFinishKind: 'error', resultFailureCode: 'RATE_LIMIT', attempts: 1, automaticCallDay: '2023-11-14',
@@ -610,8 +589,7 @@ test('a stored error code alone does not authorize resending a legacy host error
 })
 
 test('a provider stop and usage survive an exception during stream cleanup', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-cleanup-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-cleanup-')
   const fact = '桦木构建使用 pnpm 管理依赖。'
   const llm = fakeLlm(JSON.stringify({ complete: true, memories: [{ op: 'ADD', content: fact, kind: 'fact',
     scope: 'project', confidence: .93 }] }), {
@@ -632,8 +610,7 @@ test('a provider stop and usage survive an exception during stream cleanup', asy
 })
 
 test('capture.minTurnChars is enforced and explicit short turns still pass', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-min-chars-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-min-chars-')
   const { pipeline, llm } = makePipeline(root, t, {
     capture: { minTurnChars: 100 },
     reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '短轮显式记忆', confidence: 0.9 }]),
@@ -653,8 +630,7 @@ test('capture.minTurnChars is enforced and explicit short turns still pass', asy
 })
 
 test('corrupt task journal lines are reported as degraded instead of silently complete', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-corrupt-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-corrupt-')
   const { pipeline } = makePipeline(root, t)
   mkdirSync(join(root, 'capture'), { recursive: true })
   appendFileSync(join(root, 'capture', 'capture-tasks.jsonl'), 'not json\n', { encoding: 'utf8' })
@@ -664,8 +640,7 @@ test('corrupt task journal lines are reported as degraded instead of silently co
 })
 
 test('a persisted completed result is replayed locally without another model call', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-replay-result-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-replay-result-')
   const source = saveSource(root, { sessionId: 'session-a', messageId: 'm1', role: 'user', at: NOW, text: '这个仓库使用 pnpm 管理依赖。' })
   const taskId = captureTaskIdOf({ sessionId: 'session-a', turnKey: 'replay', segmentIndex: 0, sourceIds: [source.id], total: 1 })
   writeCaptureTask(root, {
@@ -692,8 +667,7 @@ test('a persisted completed result is replayed locally without another model cal
 })
 
 test('explicit re-provide after deletion is allowed while background revival stays blocked', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-capture-reauthorize-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-capture-reauthorize-')
   let current = NOW
   const { store, pipeline } = makePipeline(root, t, {
     clock: () => current,

@@ -45,3 +45,19 @@ test('source candidates exclude other projects, quotations and untrusted provena
   assert.deepEqual(index.search('木棉快照',{projectKey}),[])
   assert.deepEqual(index.search('木棉快照',{projectKey:'../outside'}),[])
 })
+
+test('only a new scope revision can trigger a second excerpt scan',()=>{
+  let view, scans=0
+  const index=new SourceCandidateIndex({orderedView:()=>view})
+  const live=record('mem_source','木棉快照保留 35 天。')
+  for(const row of [live,{...live,status:'deleted'},live,{...live,evidenceRole:'assistant'},null]){
+    const rows=row?[row]:[]
+    view={revision:Symbol(),get rows(){scans++;return rows}}
+    const before=scans
+    for(const query of ['木棉','快照','木棉快照','无关项目']){
+      const expected=new SourceCandidateIndex({list:()=>rows}).search(query,{projectKey})
+      assert.deepEqual(index.search(query,{projectKey}),expected)
+    }
+    assert.equal(scans,before+1)
+  }
+})

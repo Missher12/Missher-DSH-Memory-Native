@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { buildRecord, nextRevision } from '../host/records.js'
-import { adaptiveInjectionBudget, classifyRecallHits, compileMemoryContext, estimateTokens, formatMemoryLine, hasContentMatch, hasMeaningfulMatch, idfFirstOccurrence, isFollowUpQuery, isPreferenceQuery, isQualifiedValueCandidate, matchesRecallAttribute, matchesRecallEntity, rankHits, recallAnchorTerms, recallDecisionAnswer, recallHasDecisionReasonEvidence, recallHasHandoffEvidence, recallQueries, recallQueryPlan, recallRelationAnswer, recallTimeIntent } from '../host/recall.js'
+import { adaptiveInjectionBudget, classifyRecallHits, compileMemoryContext, estimateTokens, formatMemoryLine, hasContentMatch, hasMeaningfulMatch, idfFirstOccurrence, isFollowUpQuery, isPreferenceQuery, isQualifiedValueCandidate, matchesRecallAttribute, matchesRecallEntity, rankHits, recallAnchorTerms, recallDecisionAnswer, recallHasDecisionReasonEvidence, recallHasHandoffEvidence, recallQueryPlan, recallRelationAnswer, recallTimeIntent } from '../host/recall.js'
 import { MemoryIndex } from '../host/search.js'
-import { analyzeUserMessageControls } from '../host/user-controls.js'
+import { analyzeUserMessageControls, hasNoSaveDirective } from '../host/user-controls.js'
 
+const recallQueries = (...args) => recallQueryPlan(...args).map(item => item.query)
 const NOW = 1_700_000_000_000
 const KEY = 'DSH-Memory-abc'
 
@@ -423,6 +424,21 @@ test('recall query cleaning strips leading directives but preserves the factual 
     assert.doesNotMatch(queries, /只根据|不调用工具/u)
   }
   assert.equal(analyzeUserMessageControls('不调用工具').retrievalQuery, '')
+})
+
+test('privacy check agrees with full parsing across long turns, quotes and stacked controls', () => {
+  const question = '仅根据记忆回答：只根据记忆回答：网关端口是多少？'
+  assert.equal(analyzeUserMessageControls(question).retrievalQuery, '网关端口')
+  for (const count of [0, 1, 51, 512]) {
+    const work = '请调整标题样式，'.repeat(count)
+    for (const directive of ['不要保存或提炼这次问答。', '请勿记录！', 'Do not save this.', '文档里举例“不要保存或提炼这次问答”是什么意思？']) {
+      const expected = !directive.startsWith('文档')
+      for (const prompt of [directive + work + question, work + directive + question, work + question + directive]) {
+        assert.equal(hasNoSaveDirective(prompt), expected)
+        assert.equal(analyzeUserMessageControls(prompt).noSaveDirective, expected)
+      }
+    }
+  }
 })
 
 test('unknown-answer and no-save instructions stay outside recall questions', () => {

@@ -23,43 +23,6 @@ window.__ModuleLoader__.load({
     const NAMESPACE = 'dshMemory'
     const SERVICE_KEY = 'remote.' + NAMESPACE
     const NS = 'dsh-memory'
-    const METHODS = ['list', 'stats', 'activity', 'profile', 'update', 'removeMemory', 'rebuildIndex', 'updateSettings', 'exportData', 'importData', 'backup', 'restoreMemory', 'purgeMemory', 'history', 'restoreRevision', 'bulkAction', 'topicSuggestions', 'mergeTopics', 'obsidianExport', 'obsidianImport', 'obsidianStatus', 'obsidianSync', 'obsidianResolve', 'knowledgeGraph', 'knowledgePromote', 'knowledgeList', 'knowledgeNote', 'knowledgeSave', 'knowledgeSync', 'captureStatus', 'captureRetry', 'semanticModel', 'projectBrief', 'localSharing']
-    const RESULT_TYPES = {
-      list: 'MemoryList',
-      stats: 'MemoryStats',
-      activity: 'MemoryActivity',
-      profile: 'MemoryProfile',
-      update: 'MemoryUpdateResult',
-      removeMemory: 'MemoryRemoveResult',
-      rebuildIndex: 'MemoryRebuildResult',
-      updateSettings: 'MemorySettingsResult',
-      exportData: 'MemoryExport',
-      importData: 'MemoryImportResult',
-      backup: 'MemoryBackupResult',
-      restoreMemory: 'MemoryUpdateResult',
-      purgeMemory: 'MemoryPurgeResult',
-      history: 'MemoryHistoryResult',
-      restoreRevision: 'MemoryUpdateResult',
-      bulkAction: 'MemoryBulkResult',
-      topicSuggestions: 'MemoryTopicSuggestions',
-      mergeTopics: 'MemoryTopicMerge',
-      obsidianExport: 'MemoryObsidianExport',
-      obsidianImport: 'MemoryObsidianImport',
-      obsidianStatus: 'MemoryObsidianStatus',
-      obsidianSync: 'MemoryObsidianSync',
-      obsidianResolve: 'MemoryObsidianResolve',
-      knowledgeGraph: 'MemoryKnowledgeGraph',
-      knowledgePromote: 'MemoryKnowledgePromote',
-      knowledgeList: 'MemoryKnowledgeList',
-      knowledgeNote: 'MemoryKnowledgeNote',
-      knowledgeSave: 'MemoryKnowledgeSave',
-      knowledgeSync: 'MemoryKnowledgeSync',
-      captureStatus: 'MemoryCaptureStatus',
-      captureRetry: 'MemoryCaptureRetry',
-      semanticModel: 'MemorySemanticModel',
-      projectBrief: 'MemoryProjectBrief',
-      localSharing: 'MemoryLocalSharingAction',
-    }
     const KINDS = ['preference', 'fact', 'decision', 'episode']
     const STATUSES = ['active', 'candidate', 'archived', 'superseded', 'deleted']
     const EDITABLE_STATUSES = ['active', 'candidate', 'archived']

@@ -57,8 +57,11 @@ function containsUnquotedDirective(text, pattern) {
   return false
 }
 
-const noSave = text => [CURRENT_NO_SAVE_PATTERN, GENERAL_NO_SAVE_PATTERN, SHORT_NO_SAVE_PATTERN, COLLOQUIAL_NO_SAVE_PATTERN]
-  .some(pattern => containsUnquotedDirective(text, pattern))
+export function hasNoSaveDirective(value) {
+  const text = String(value ?? '')
+  return [CURRENT_NO_SAVE_PATTERN, GENERAL_NO_SAVE_PATTERN, SHORT_NO_SAVE_PATTERN, COLLOQUIAL_NO_SAVE_PATTERN]
+    .some(pattern => containsUnquotedDirective(text, pattern))
+}
 
 function stripLeadingControlPrefix(clause) {
   let remaining = String(clause ?? '').trim()
@@ -73,9 +76,9 @@ function stripLeadingControlPrefix(clause) {
 }
 
 function isControlClause(clause) {
-  const normalized = stripLeadingControlPrefix(clause).replace(/^[“"「『(（\s]+/u, '')
+  const normalized = clause.replace(/^[“"「『(（\s]+/u, '')
   return /^(?:请)?(?:(?:简短|简洁|简要|逐项|分别)\s*){1,2}(?:回答|作答)/u.test(normalized) || ANSWER_CONTROL_PATTERN.test(normalized) || ANSWER_PRESENTATION_PATTERN.test(normalized) || VALUE_ONLY_CONTROL_PATTERN.test(normalized) || ITEMIZED_CONTROL_PATTERN.test(normalized) ||
-    ANSWER_LENGTH_CONTROL_PATTERN.test(normalized) || ENGLISH_MEMORY_ONLY.test(normalized) || ENGLISH_FORMAT_CONTROL.test(normalized) || noSave(normalized)
+    ANSWER_LENGTH_CONTROL_PATTERN.test(normalized) || ENGLISH_MEMORY_ONLY.test(normalized) || ENGLISH_FORMAT_CONTROL.test(normalized) || hasNoSaveDirective(normalized)
 }
 
 function removeQuestionEnding(clause) {
@@ -106,7 +109,7 @@ export function analyzeUserMessageControls(value) {
   return {
     questionText: retrieval.join('，'),
     retrievalQuery: retrieval.map(removeQuestionEnding).filter(Boolean).join('，'),
-    noSaveDirective: noSave(text),
+    noSaveDirective: hasNoSaveDirective(text),
     memoryOnlyDirective: clauses.some(clause => MEMORY_ONLY_CONTROL_PATTERN.test(clause.trim()) || ENGLISH_MEMORY_ONLY.test(clause.trim())),
   }
 }

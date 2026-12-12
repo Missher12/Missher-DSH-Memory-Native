@@ -1,4 +1,4 @@
-import { hotRecord } from './cache-records.js'
+import { hotRecord, hasExcerptOrigin } from './cache-records.js'
 import { isValidProjectKey } from './paths.js'
 import { directQuoteRef } from './records.js'
 import { MemoryIndex } from './search.js'
@@ -22,16 +22,25 @@ export class SourceCandidateIndex {
     // Bound derived memory without omitting any authority: evicted scopes are
     // rebuilt on their next missing-evidence lookup, never during startup.
     if (this.#projects.size > 4) this.#projects.delete(this.#projects.keys().next().value)
+    const view = this.#store.excerptView?.(projectKey) ?? this.#store.orderedView?.('project', projectKey)
+    if (!view || cached.revision !== view.revision) {
+      this.#refresh(cached, projectKey, view?.rows ?? this.#store.list('project', projectKey))
+      cached.revision = view?.revision
+    }
+    return cached.index.search(query, { projectKey, scopes:['project'], statuses:['active'], now, limit })
+      .map(hit => ({ ...hit, record:cached.parents.get(hit.record.id) }))
+  }
+
+  #refresh(cached, projectKey, records) {
     const live = new Set()
-    for (const record of this.#store.list('project', projectKey)) {
+    for (const record of records) {
       const meta = hotRecord(record)
       if (meta.scope !== 'project' || meta.projectKey !== projectKey || meta.status !== 'active') continue
+      if (!hasExcerptOrigin(record)) continue
       live.add(meta.id)
       if (cached.parents.get(meta.id) === record) continue
       cached.index.remove(meta.id)
       cached.parents.set(meta.id, record)
-      if (record.evidenceRole !== 'user' || record.quoted || !record.captureTaskId ||
-          !record.captureKey?.startsWith(record.captureTaskId + ':')) continue
       const refs = Array.isArray(record.sourceRefs) ? record.sourceRefs : []
       const excerpts = refs.filter(directQuoteRef).map(ref => ref.excerpt)
       if (!excerpts.length) continue
@@ -47,7 +56,5 @@ export class SourceCandidateIndex {
       cached.parents.delete(id)
       cached.index.remove(id)
     }
-    return cached.index.search(query, { projectKey, scopes:['project'], statuses:['active'], now, limit })
-      .map(hit => ({ ...hit, record:cached.parents.get(hit.record.id) }))
   }
 }

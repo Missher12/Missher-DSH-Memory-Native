@@ -6,6 +6,7 @@ import { deserialize, serialize } from 'node:v8'
 import { crc32 } from 'node:zlib'
 import { packCacheParts, unpackCache } from './cache-binary.js'
 import { capturePrefixes, planCacheAppends, replayCacheAppends } from './cache-replay.js'
+import { newestRows } from './lexical-rebuild.js'
 import { CACHE_FILE, hotRecord, packRecords, unpackRecords } from './cache-records.js'
 import { advanceProfileView, prepareProfileView, profileViewResult } from './profile.js'
 import { MemoryIndex } from './search.js'
@@ -34,8 +35,8 @@ function selectedAuthorityStamp(store, projectKey) {
 
 function same(left, right) { return JSON.stringify(left) === JSON.stringify(right) }
 
-function graphView(records) {
-  return { total: records.length, records: records.slice().sort((a, b) => (hotRecord(b).updatedAt ?? 0) - (hotRecord(a).updatedAt ?? 0)).slice(0, 1000) }
+function graphView(records, metrics) {
+  return { total: records.length, records: newestRows(records.slice(), row => hotRecord(row).updatedAt ?? 0, metrics, 1000) }
 }
 
 function writeCache(file, parts) {
@@ -59,7 +60,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
   const store = new MemoryStore({ root, clock, onRecallRevoke }).open()
   const index = new MemoryIndex({ accelerateRebuild: true })
   const cacheFile = join(root, CACHE_FILE)
-  const metrics = { cacheHit: false, loadMs: 0, indexMs: 0, indexBackend: null, profileMs: 0, cacheWriteMs: 0,
+  const metrics = { rustSorts:0, fallbacks:0, cacheHit: false, loadMs: 0, indexMs: 0, indexBackend: null, profileMs: 0, cacheWriteMs: 0,
     replayedRevisions: 0, replayedBytes: 0 }
   let stamp = authorityStamp(store), profile, graph, profileDirty = false, graphDirty = false, timer = null, profileTimer = null
   let checkpoint = null
@@ -121,7 +122,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
       metrics.indexBackend = index.rebuildBackend
       const startProfile = performance.now()
       profile = prepareProfileView(records, clock())
-      graph = graphView(records)
+      graph = graphView(records, metrics)
       profileDirty = false
       graphDirty = false
       metrics.profileMs = performance.now() - startProfile
@@ -193,7 +194,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
 
   function currentGraph(records) {
     if (graphDirty) {
-      graph = graphView(records ?? store.listAll())
+      graph = graphView(records ?? store.listAll(), metrics)
       graphDirty = false
     }
     return graph

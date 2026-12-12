@@ -16,9 +16,17 @@ import { atomicWritePrivate, withFileLock } from './persistence.js'
 
 export const SETTINGS_FILE = 'settings.json'
 
-const LIMITS = Object.freeze({
-  injectMaxTokens: { min: 100, max: 8000 },
-  retentionEpisodeDays: { min: 0, max: 36_500 },
+// One mapping for on-disk keys, panel validation and nested host settings.
+export const SETTING_FIELDS = Object.freeze({
+  captureEnabled: ['capture', 'enabled', 'boolean'],
+  injectEnabled: ['inject', 'enabled', 'boolean'],
+  injectMaxTokens: ['inject', 'maxTokens', 'number', { min: 100, max: 8000, fallback: 600 }],
+  injectOpeningProjectKey: ['inject', 'openingProjectKey', 'project'],
+  retentionEpisodeDays: ['retention', 'episodeDays', 'number', { min: 0, max: 36_500, fallback: 90 }],
+  maintenanceEnabled: ['maintenance', 'enabled', 'boolean'],
+  obsidianAutoSync: ['obsidian', 'autoSync', 'boolean'],
+  obsidianVaultPath: ['obsidian', 'vaultPath', 'string', { max: 1024 }],
+  obsidianFolder: ['obsidian', 'folder', 'string', { max: 64 }],
 })
 
 function clampInteger(value, fallback, { min, max }) {
@@ -30,17 +38,17 @@ function clampInteger(value, fallback, { min, max }) {
 export function sanitizeSettings(raw) {
   const input = raw !== null && typeof raw === 'object' ? raw : {}
   const out = {}
-  if (typeof input.captureEnabled === 'boolean') out.captureEnabled = input.captureEnabled
-  if (typeof input.injectEnabled === 'boolean') out.injectEnabled = input.injectEnabled
-  if (typeof input.injectMaxTokens === 'number') out.injectMaxTokens = clampInteger(input.injectMaxTokens, 600, LIMITS.injectMaxTokens)
-  if (input.injectOpeningProjectKey === null || isValidProjectKey(input.injectOpeningProjectKey)) {
-    out.injectOpeningProjectKey = input.injectOpeningProjectKey
+  for (const [field, [, , type, limits]] of Object.entries(SETTING_FIELDS)) {
+    const value = input[field]
+    if (type === 'project') {
+      if (value === null || isValidProjectKey(value)) out[field] = value
+    } else if (typeof value === type) {
+      if (type === 'number') out[field] = clampInteger(value, limits.fallback, limits)
+      else if (field === 'obsidianVaultPath') out[field] = value.trim()
+      else if (field !== 'obsidianFolder') out[field] = value
+      else if (value.trim()) out[field] = value.trim().slice(0, limits.max)
+    }
   }
-  if (typeof input.retentionEpisodeDays === 'number') out.retentionEpisodeDays = clampInteger(input.retentionEpisodeDays, 90, LIMITS.retentionEpisodeDays)
-  if (typeof input.maintenanceEnabled === 'boolean') out.maintenanceEnabled = input.maintenanceEnabled
-  if (typeof input.obsidianAutoSync === 'boolean') out.obsidianAutoSync = input.obsidianAutoSync
-  if (typeof input.obsidianVaultPath === 'string') out.obsidianVaultPath = input.obsidianVaultPath.trim()
-  if (typeof input.obsidianFolder === 'string' && input.obsidianFolder.trim() !== '') out.obsidianFolder = input.obsidianFolder.trim().slice(0, 64)
   return out
 }
 
@@ -57,8 +65,7 @@ export function readSettings(root) {
     const parsed = JSON.parse(text)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('settings must be an object')
     const sanitized = sanitizeSettings(parsed)
-    const known = ['captureEnabled', 'injectEnabled', 'injectMaxTokens', 'injectOpeningProjectKey', 'retentionEpisodeDays', 'maintenanceEnabled', 'obsidianAutoSync', 'obsidianVaultPath', 'obsidianFolder']
-    for (const key of known) {
+    for (const key of Object.keys(SETTING_FIELDS)) {
       if (Object.hasOwn(parsed, key) && !Object.hasOwn(sanitized, key)) throw new Error('invalid setting type')
     }
     return sanitized
@@ -115,23 +122,10 @@ export function repairSettings(root, patch, validate = null) {
 export function settingsToConfig(settings) {
   const value = settings !== null && typeof settings === 'object' ? settings : {}
   const out = {}
-  if (typeof value.captureEnabled === 'boolean') out.capture = { enabled: value.captureEnabled }
-  if (typeof value.injectEnabled === 'boolean' || typeof value.injectMaxTokens === 'number' ||
-      Object.hasOwn(value, 'injectOpeningProjectKey')) {
-    out.inject = {
-      ...(typeof value.injectEnabled === 'boolean' ? { enabled: value.injectEnabled } : {}),
-      ...(typeof value.injectMaxTokens === 'number' ? { maxTokens: value.injectMaxTokens } : {}),
-      ...(Object.hasOwn(value, 'injectOpeningProjectKey') ? { openingProjectKey: value.injectOpeningProjectKey } : {}),
-    }
-  }
-  if (typeof value.retentionEpisodeDays === 'number') out.retention = { episodeDays: value.retentionEpisodeDays }
-  if (typeof value.maintenanceEnabled === 'boolean') out.maintenance = { enabled: value.maintenanceEnabled }
-  if (typeof value.obsidianAutoSync === 'boolean' || typeof value.obsidianVaultPath === 'string' || typeof value.obsidianFolder === 'string') {
-    out.obsidian = {
-      ...(typeof value.obsidianAutoSync === 'boolean' ? { autoSync: value.obsidianAutoSync } : {}),
-      ...(typeof value.obsidianVaultPath === 'string' ? { vaultPath: value.obsidianVaultPath === '' ? null : value.obsidianVaultPath } : {}),
-      ...(typeof value.obsidianFolder === 'string' ? { folder: value.obsidianFolder } : {}),
-    }
+  for (const [field, [group, name, type]] of Object.entries(SETTING_FIELDS)) {
+    if (type === 'project' ? !Object.hasOwn(value, field) : typeof value[field] !== type) continue
+    const section = out[group] ??= {}
+    section[name] = field === 'obsidianVaultPath' && value[field] === '' ? null : value[field]
   }
   return out
 }

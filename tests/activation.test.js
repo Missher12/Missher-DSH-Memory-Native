@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -37,8 +38,7 @@ function fakeContext(root) {
 }
 
 test('apply wires capture and recall on a minimal context', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-activation-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-activation-')
   const { ctx, listeners, effects } = fakeContext(root)
 
   assert.doesNotThrow(() => apply(ctx, { dataDir: join(root, 'data') }))
@@ -61,8 +61,7 @@ test('apply is a no-op when disabled', () => {
 })
 
 test('apply disables itself instead of throwing when storage cannot open', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-activation-bad-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-activation-bad-')
   const blocked = join(root, 'data')
   writeFileSync(blocked, 'not a directory')
   const { ctx, listeners } = fakeContext(root)
@@ -73,8 +72,7 @@ test('apply disables itself instead of throwing when storage cannot open', async
 
 
 test('pre-step failures never break the turn', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-activation-hook-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-activation-hook-')
   const { ctx, handlers } = fakeContext(root)
   apply(ctx, { dataDir: join(root, 'data') })
   const decision = { kind: 'enter', messages: [] }
@@ -435,8 +433,7 @@ test('pre-step follows the selected model and does not inject after the host can
 
 test('plugin entry uses the idle timer, session activity and original maintenance switch without making a model request', async t => {
   const { Readable } = await import('node:stream')
-  const root = mkdtempSync(join(tmpdir(), 'memory-idle-activation-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'memory-idle-activation-')
   const { ctx, handlers, effects } = fakeContext(root)
   const period = 30_000, minute = 60_000
   let tick, route, modelCalls = 0, jump = 0

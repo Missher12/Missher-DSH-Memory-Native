@@ -223,8 +223,3 @@ export function parseRecallSelectionResponse(raw, slots, candidates) {
   }
   return { complete: complete && selected.length === items.length, selections: selected }
 }
-
-/** Parse only selections that cite an exact prompt candidate and verbatim quote. */
-export function parseRecallSelectionResult(text, slots, candidates) {
-  return parseRecallSelectionResponse(text, slots, candidates).selections
-}

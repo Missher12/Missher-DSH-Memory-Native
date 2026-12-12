@@ -214,3 +214,16 @@ test('a higher-ranked unrelated record from the same source does not hide a veri
   assert.doesNotMatch(result.text, /需要复核/)
   assert.equal(result.hits.length, 1)
 })
+
+test('topic directory stays available while paging and separates pinned decisions from unconfirmed notes',t=>{
+  const {store,write}=fixture(t)
+  write('mem_rule',{topic:'约定',pinned:true,kind:'decision'})
+  write('mem_draft',{topic:'约定',status:'candidate',kind:'decision'})
+  write('mem_misc',{topic:'进度'})
+  const snapshot=deriveProjectBrief(store,{projectKey,topic:'约定',directory:true,now})
+  assert.equal(snapshot.total,2)
+  assert.equal(snapshot.directory.length,2)
+  assert.equal(snapshot.directory.find(s=>s.name==='约定').count,2)
+  assert.deepEqual(snapshot.sections.map(s=>s.id),['rules','unresolved'])
+  assert.ok(items(snapshot).every(r=>r.updatedAt===now))
+})

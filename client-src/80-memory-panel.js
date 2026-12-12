@@ -79,14 +79,21 @@
         return () => clearTimeout(timer)
       }, [notice])
 
+      // Navigation can finish before an edit's refresh. The latest tab owns
+      // that refresh, even when the edit was started in the previous tab.
+      const dataset = ['memory', 'activity', 'profile'].includes(view) ? view : null
+      const activeDataset = React.useRef(dataset)
+      activeDataset.current = dataset
       const load = React.useCallback(async () => {
         if (call === null) return
+        const requestedDataset = activeDataset.current
         const requestedSelection = projectSelection
         if (projectSelectionRef.current !== requestedSelection) return
         const request = ++loadGeneration.current
         const requestedSessionId = activeSessionId.current
         const requestedProjectView = projectViewGeneration.current
-        const isCurrent = () => request === loadGeneration.current && requestedSessionId === activeSessionId.current &&
+        const isCurrent = () => request === loadGeneration.current && requestedDataset === activeDataset.current &&
+          requestedSessionId === activeSessionId.current &&
           requestedSelection === projectSelectionRef.current && requestedProjectView === projectViewGeneration.current
         setLoading(true)
         setError('')
@@ -101,28 +108,26 @@
             ? (requestedSelection.sessionId === requestedSessionId ? requestedSelection.key : null) ??
               stats?.currentProjectKey ?? stats?.browseableProjectKeys?.[0]
             : undefined
-          const activity = await call('activity', { scope, projectKey: selectedProjectKey, days: 371 })
-          if (!isCurrent()) return
-          const profile = await call('profile', { limit: 10 })
-          if (!isCurrent()) return
-          const listed = await call('list', {
-            scope,
-            projectKey: selectedProjectKey,
-            status: status === '' ? undefined : status,
-            kind: kind === '' ? undefined : kind,
-            topic: topic === '' ? undefined : topic,
-            query: query === '' ? undefined : query,
-            limit: pageSize,
-            offset: page * pageSize,
-          })
-          if (isCurrent()) setData({ scope, sessionId: requestedSessionId,
-            projectKey: listed?.projectKey ?? selectedProjectKey ?? null, stats, activity, profile, list: listed })
+          const result = { scope, projectKey: selectedProjectKey ?? null, sessionId: requestedSessionId, stats,
+            activity: null, profile: null, list: null }
+          if (requestedDataset === 'activity') {
+            result.activity = await call('activity', { scope, projectKey: selectedProjectKey, days: 371 })
+          } else if (requestedDataset === 'profile') {
+            result.profile = await call('profile', { limit: 10 })
+          } else if (requestedDataset === 'memory') {
+            result.list = await call('list', {
+              withUsage: true, scope, projectKey: selectedProjectKey, limit: pageSize, offset: page * pageSize,
+              status: status || undefined, kind: kind || undefined, topic: topic || undefined, query: query || undefined,
+            })
+            result.projectKey = result.list?.projectKey ?? result.projectKey
+          }
+          if (isCurrent()) setData(result)
         } catch (failure) {
           if (isCurrent()) setError(messageOf(failure))
         } finally {
           if (request === loadGeneration.current) setLoading(false)
         }
-      }, [call, scope, status, kind, topic, query, page, pageSize, sessionId, projectSelection])
+      }, [call, scope, status, kind, topic, query, page, pageSize, sessionId, projectSelection, dataset])
 
       React.useEffect(() => {
         void load()
@@ -136,7 +141,7 @@
           const stats = await call('stats', { sessionId: requestedSessionId, sessionOnly: true })
           if (request !== sessionRequestGeneration.current) return
           setSessionPanel({ sessionId: requestedSessionId, usage: stats?.contextUsage,
-            report: stats?.lastRecall ?? null, injectEnabled: stats?.injectEnabled })
+            policy: stats?.sessionPolicy, report: stats?.lastRecall ?? null, injectEnabled: stats?.injectEnabled })
         } catch {
           // The next sample retries. Keep the last valid reading visible.
         }
@@ -166,6 +171,7 @@
             const stats = await call('stats', { scope })
             if (!disposed) setData(current => current?.stats && current.scope === scope
               ? { ...current, stats: { ...current.stats,
+                capture: stats?.capture, captureTimings: stats?.captureTimings,
                 idleMaintenance: stats?.idleMaintenance, captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
               : current)
           } catch {
@@ -201,18 +207,19 @@
         }
       }, [data, page, pageSize])
 
-      const runAction = async (key, action, successKey) => {
+      const runAction = async (key, action, success, showError = setError) => {
         if (call === null || busy !== '') return
         const projectView = projectViewGeneration.current
         setBusy(key)
-        setError('')
+        showError('')
         try {
-          await action(call)
+          const result = await action(call)
           if (projectView !== projectViewGeneration.current) return
-          if (typeof successKey === 'string' && successKey !== '') setNotice(t(successKey))
+          if (typeof success === 'function') success(result)
+          else if (success) setNotice(t(success))
           await load()
         } catch (failure) {
-          if (projectView === projectViewGeneration.current) setError(messageOf(failure))
+          if (projectView === projectViewGeneration.current) showError(messageOf(failure))
         } finally {
           setBusy('')
         }
@@ -286,20 +293,8 @@
       }
 
       const bulk = async (action, extra) => {
-        if (call === null || selected.length === 0 || busy !== '') return
-        const projectView = projectViewGeneration.current
-        const projectKey = scope === 'project' && typeof currentProjectKey === 'string' ? currentProjectKey : undefined
-        setBusy('bulk:' + action)
-        setError('')
-        try {
-          const result = await call('bulkAction', {
-            action,
-            scope,
-            projectKey,
-            ids: selected,
-            ...(extra === undefined ? {} : extra),
-          })
-          if (projectView !== projectViewGeneration.current) return
+        if (!selected.length) return
+        return runAction('bulk:' + action, invoke => invoke('bulkAction', { action, ...topicScope, ids: selected, ...extra }), result => {
           if (result.rolledBack === true) {
             setNotice(t('notice.bulkRolledBack', { failed: String(result.failedCount) }))
           } else if (result.failedCount > 0) {
@@ -310,23 +305,17 @@
           setSelected([])
           setBulkTagOpen(false)
           setBulkTagValue('')
-          await load()
-        } catch (failure) {
-          if (projectView === projectViewGeneration.current) setError(messageOf(failure))
-        } finally {
-          setBusy('')
-        }
+        })
       }
 
       const openTopicSuggestions = async () => {
         if (call === null) return
         const projectView = projectViewGeneration.current
-        const projectKey = scope === 'project' && typeof currentProjectKey === 'string' ? currentProjectKey : undefined
         setTopicSuggestOpen(true)
         setTopicSuggestions(null)
         setTopicSuggestBusy(true)
         try {
-          const suggestions = await call('topicSuggestions', { scope, projectKey })
+          const suggestions = await call('topicSuggestions', topicScope)
           if (projectView === projectViewGeneration.current) setTopicSuggestions(suggestions)
         } catch (failure) {
           if (projectView === projectViewGeneration.current) {
@@ -338,24 +327,11 @@
         }
       }
 
-      const mergeTopic = async (item) => {
-        if (call === null || busy !== '') return
-        const projectView = projectViewGeneration.current
-        const projectKey = scope === 'project' && typeof currentProjectKey === 'string' ? currentProjectKey : undefined
-        setBusy('topic:merge')
-        setError('')
-        try {
-          const result = await call('mergeTopics', { scope, projectKey, from: item.from, to: item.to })
-          if (projectView !== projectViewGeneration.current) return
+      const mergeTopic = item => runAction('topic:merge', invoke =>
+        invoke('mergeTopics', { ...topicScope, from: item.from, to: item.to }), result => {
           setNotice(t('topic.merged', { count: String(result.merged ?? 0) }))
           setTopicSuggestOpen(false)
-          await load()
-        } catch (failure) {
-          if (projectView === projectViewGeneration.current) setError(messageOf(failure))
-        } finally {
-          setBusy('')
-        }
-      }
+        })
 
       const submitBulkTag = () => {
         const tags = bulkTagValue.split(',').map((tag) => tag.trim()).filter((tag) => tag !== '')
@@ -365,20 +341,12 @@
 
       const rebuild = () => runAction('rebuild', (invoke) => invoke('rebuildIndex', {}), 'notice.rebuilt')
 
-      const saveEdit = async (patch) => {
-        if (editing === null || call === null || busy !== '') return
-        setBusy('save')
-        setEditError('')
-        try {
-          await call('update', { ...targetOf(editing), patch })
+      const saveEdit = async patch => {
+        if (!editing) return
+        return runAction('save', invoke => invoke('update', { ...targetOf(editing), patch }), () => {
           setEditing(null)
           setNotice(t('notice.saved'))
-          await load()
-        } catch (failure) {
-          setEditError(messageOf(failure))
-        } finally {
-          setBusy('')
-        }
+        }, setEditError)
       }
 
       const heading = h('h2', { className: 'dsh-memory-heading' }, t('panel.title'))
@@ -413,6 +381,7 @@
       const currentProjectKey = scope === 'project'
         ? (data?.scope === 'project' ? data.projectKey : projectOverride ?? stats?.currentProjectKey ?? stats?.browseableProjectKeys?.[0] ?? null)
         : null
+      const topicScope = { scope, projectKey: typeof currentProjectKey === 'string' ? currentProjectKey : undefined }
       const projectOptions = [...new Set([...(stats?.projectKeys ?? []), ...(stats?.browseableProjectKeys ?? []),
         ...(typeof currentProjectKey === 'string' ? [currentProjectKey] : [])])]
       const selectProject = key => {
@@ -481,7 +450,7 @@
       if (view === 'brief') {
         return h('div', { className: 'dsh-memory-root' }, pageTop,
           error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error) : null,
-          h(ProjectBrief, { call, t, locale, initialProject: stats?.currentProjectKey, projectKeys: stats?.projectKeys ?? [] }))
+          h(ProjectBrief, { call, sessionId, t, locale, initialProject: stats?.currentProjectKey, projectKeys: stats?.projectKeys ?? [] }))
       }
 
       if (view === 'activity') {
@@ -492,7 +461,9 @@
               h(MemoryTotals, { stats, t, locale }),
               h(ContextUsage, { sessionId,
                 sample: activeSessionPanel === null ? null : { sessionId: activeSessionPanel.sessionId, usage: activeSessionPanel.usage },
-                enabled: activeSessionPanel?.injectEnabled ?? stats.injectEnabled, preparing: sessionRunning === true, t, locale })),
+                enabled: (activeSessionPanel?.injectEnabled ?? stats.injectEnabled) && activeSessionPanel?.policy?.read !== false, preparing: sessionRunning === true, t, locale })),
+            h(MemoryStatus, { key:sessionId, call, sessionId, stats, sample:activeSessionPanel, refresh:refreshSessionPanel,
+              running:sessionRunning, t, locale, onSaved:load }),
             h(ActivityTrends, { stats, activity: data?.activity, t, locale }),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
@@ -793,6 +764,7 @@
                   : null,
                 h('div', { className: 'dsh-memory-row-foot' },
                   h('span', { className: 'dsh-memory-row-meta' },
+                    h('span', null, record.recallCount ? t('ins.uses',{count:record.recallCount,time:formatTime(record.lastRecalledAt,locale)}) : t('ins.noUsage')),
                     h('span', null, t('row.updated', { value: formatTime(record.updatedAt, locale) })),
                     h('span', null, t('row.confidence', { value: Number(record.confidence).toFixed(2) }))),
                   h('div', { className: 'dsh-memory-row-controls' },

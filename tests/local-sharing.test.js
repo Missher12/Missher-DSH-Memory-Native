@@ -35,10 +35,7 @@ test('shared search withholds a legacy duplicate of a locally forgotten original
 })
 
 test('both local hooks keep friends and family in one birth count question', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'birth-count-workspace')
-  mkdirSync(cwd)
-  const projectKey = projectIdentity(cwd).key
+  const { root, owner, cwd, projectKey } = projectFixture(t, 'birth-count-workspace')
   const now = Date.UTC(2026, 10, 26, 12)
   t.mock.method(Date, 'now', () => now)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey, clock: () => now })
@@ -148,6 +145,21 @@ function fixture(t) {
   return { root, owner }
 }
 
+function projectFixture(t, directory) {
+  const { root, owner } = fixture(t)
+  const cwd = join(root, directory)
+  mkdirSync(cwd)
+  const key = projectIdentity(cwd).key
+  return { root, owner, cwd, workdir: cwd, key, projectKey: key }
+}
+
+function workspace(t, directory) {
+  const data = projectFixture(t, directory)
+  const service = createLocalSharingService({ root: data.root, profileIdentity: data.owner.identity, projectKey: data.key })
+  t.after(() => service.close())
+  return { ...data, service }
+}
+
 function waitForMessage(worker, type) {
   return new Promise((resolve, reject) => {
     const onMessage = message => {
@@ -205,10 +217,7 @@ test('another client cannot read an explicit original before its record batch co
 })
 
 test('a failed original grant preserves committed memory and retry repairs the same grant', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'workspace')
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
   const input = { cwd, session_id: 'writer', prompt_id: 'same-event', hook_event_name: 'UserPromptSubmit',
     prompt: '记住：Aster 校准报告保留 46 天。' }
@@ -243,12 +252,7 @@ test('a failed original grant preserves committed memory and retry repairs the s
 })
 
 test('the local hooks deliver and grade only the latest cumulative time range', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'workspace')
   const add = (messageId, text, offset) => {
     const { id } = saveSource(root, { sessionId: 'dsh-time-history', messageId, role:'user', sourceKind:'user', projectKey:key,
       text, eventTime:Date.now() + offset })
@@ -275,12 +279,7 @@ test('the local hooks deliver and grade only the latest cumulative time range', 
 })
 
 test('both local clients use the latest race personal best and revoke its report', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'race-workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'race-workspace')
   const add = (id, recorded, at) => {
     const { id: sourceId } = saveSource(root, { sessionId: 'race-history', messageId: id,
       role: 'user', sourceKind: 'user', projectKey: key, text: recorded, eventTime: at })
@@ -316,12 +315,7 @@ test('both local clients use the latest race personal best and revoke its report
 })
 
 test('both local clients lose an inferred bird total when its earlier scope is revoked', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'bird-workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'bird-workspace')
   const add = (messageId, text, eventTime) => {
     const { id } = saveSource(root, { sessionId: 'bird-history', messageId, role: 'user', sourceKind: 'user',
       projectKey: key, text, eventTime })
@@ -364,12 +358,7 @@ test('both local clients lose an inferred bird total when its earlier scope is r
 })
 
 test('both local clients use a gift only when its giver and occasion match', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'gift-workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'gift-workspace')
   const add = (messageId, text, eventTime) => {
     const { id } = saveSource(root, { sessionId: 'gift-history', messageId, role:'user', sourceKind:'user', projectKey:key,
       text, eventTime })
@@ -449,12 +438,7 @@ test('project bindings reject attempts to read or mutate a different project', t
 })
 
 test('local search and hooks deliver an exact original once when its saved memory has the same text', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-original')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'shared-original')
   const original = '银甸归档的校验版本固定为 v4.17。'
   const saved = service.remember({ client: 'codex', sessionId: 'author', messageId: 'original',
     text: '记住：' + original })
@@ -478,12 +462,7 @@ test('local search and hooks deliver an exact original once when its saved memor
 })
 
 test('Claude and Codex reject lexical evidence for a different attribute', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'gateway')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'gateway')
   service.remember({ client: 'codex', sessionId: 'record', messageId: 'test-port',
     text: '记住：网关监听端口是 4731。' })
   for (const [client, hook] of [['codex', handleCodexHook], ['claude-code', handleClaudeHook]]) {
@@ -531,12 +510,7 @@ test('the project directory includes authorized L0-only projects without reading
 })
 
 test('Claude user and stop hooks split compound questions and assess each answer against injected evidence', async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, workdir, key, service } = workspace(t, 'workspace-a')
   service.remember({ client: 'codex', sessionId: 'prior', messageId: 'prior-1', requestedProjectKey: key,
     text: '记住：晨弧快照每天 03:18，保留 47 天，改时间为了避开每日导入的磁盘峰值。' })
 
@@ -560,12 +534,7 @@ test('Claude user and stop hooks split compound questions and assess each answer
 })
 
 test('both local client hooks check a calendar comparison without borrowing another sentence date', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'calendar-workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'calendar-workspace')
   service.remember({ client: 'codex', sessionId: 'first-source', messageId: 'first', requestedProjectKey: key,
     text: '记住：青岚立项会在2026年4月10日举行。物料单在2026年4月12日提交。' })
   service.remember({ client: 'claude-code', sessionId: 'second-source', messageId: 'second', requestedProjectKey: key,
@@ -587,10 +556,7 @@ test('both local client hooks check a calendar comparison without borrowing anot
 })
 
 test('local hooks recall personal advice evidence in the right project and revoke the report', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'advice-context')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'advice-context')
   const at = Date.UTC(2026, 10, 25, 13)
   t.mock.method(Date, 'now', () => at)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => at })
@@ -635,10 +601,7 @@ test('local hooks recall personal advice evidence in the right project and revok
 })
 
 test('both local hooks keep the compact advice and a different fact from the same user message', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'mixed-advice')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'mixed-advice')
   const at = Date.UTC(2026, 10, 25, 13)
   t.mock.method(Date, 'now', () => at)
   const quote = "I'm looking for a new screen protector to replace the cracked one on my iPhone 13 Pro."
@@ -689,10 +652,7 @@ test('both local hooks keep the compact advice and a different fact from the sam
 })
 
 test('local hooks verify the direction of a calendar interval from anchored original dates', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'sale-calendar')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'sale-calendar')
   const at = Date.UTC(2023, 11, 10, 18)
   t.mock.method(Date, 'now', () => at)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => at })
@@ -730,10 +690,7 @@ test('local hooks verify the direction of a calendar interval from anchored orig
 })
 
 test('both local client hooks verify the latest personal collection count since a restart', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-collection-history')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-collection-history')
   const now = Date.UTC(2023, 11, 21, 21, 31)
   t.mock.method(Date, 'now', () => now)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => now })
@@ -782,12 +739,7 @@ test('both local client hooks verify the latest personal collection count since 
 })
 
 test('both local client hooks grade the initial and current leadership counts separately', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'leadership-workspace')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, cwd, key, service } = workspace(t, 'leadership-workspace')
   const early = Date.UTC(2023, 11, 10, 12)
   for (const [sessionId, text, at] of [
     ['initial', 'I lead a team of 4 engineers in my new role as Senior Software Engineer.', early],
@@ -817,10 +769,7 @@ test('both local client hooks grade the initial and current leadership counts se
 })
 
 test('both local client hooks use the same remaining amount and withhold an incomplete task order', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-scope')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-scope')
   const now = Date.parse('2026-11-24T12:00:00Z')
   let serviceClock = now - 86_400_000
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => serviceClock })
@@ -859,12 +808,7 @@ test('both local client hooks use the same remaining amount and withhold an inco
 })
 
 test('forgetting evidence while a hook report is pending prevents Stop from restoring it', async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, workdir, key, service } = workspace(t, 'workspace-a')
   const saved = service.remember({ client: 'codex', sessionId: 'prior', messageId: 'prior-1', requestedProjectKey: key,
     text: '记住：晨弧快照每天 03:18，保留 47 天。' })
   const input = { hook_event_name: 'UserPromptSubmit', cwd: workdir, session_id: 'claude-forget', prompt_id: 'prompt-forget',
@@ -878,12 +822,7 @@ test('forgetting evidence while a hook report is pending prevents Stop from rest
 })
 
 test('a bare remember command binds only to the preceding real user prompt in the same client session', async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, workdir, key, service } = workspace(t, 'workspace-a')
   await handleCodexHook({ service, root, input: { hook_event_name: 'UserPromptSubmit', cwd: workdir, session_id: 'codex-bare',
     turn_id: 'turn-source', prompt: '晨弧备份每周五执行，保留 30 天。', model: 'test', permission_mode: 'default', transcript_path: null } })
   await handleCodexHook({ service, root, input: { hook_event_name: 'UserPromptSubmit', cwd: workdir, session_id: 'codex-bare',
@@ -896,12 +835,7 @@ test('a bare remember command binds only to the preceding real user prompt in th
 })
 
 test('Codex bare remember still reads an 8,800-character previous Chinese prompt', async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-long')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, workdir, key, service } = workspace(t, 'workspace-long')
   const previousPrompt = `长句记忆标记${'文'.repeat(8_800 - 6)}`
   await handleCodexHook({ service, root, input: { hook_event_name: 'UserPromptSubmit', cwd: workdir,
     session_id: 'codex-long', turn_id: 'long-user-turn', prompt: previousPrompt } })
@@ -914,10 +848,7 @@ test('Codex bare remember still reads an 8,800-character previous Chinese prompt
 })
 
 test('source forgetting serializes with a cross-process promotion of an already authorized original', { timeout: 10_000 }, async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
+  const { root, owner, workdir, key } = projectFixture(t, 'workspace-a')
   const rememberInput = { client: 'codex', sessionId: 'race-session', messageId: 'race-event', requestedProjectKey: key,
     text: '记住：珊瑚星计划每周四执行，并发遗忘后不能留下检索结果。' }
   const source = saveSource(root, { sessionId: `codex:${rememberInput.sessionId}`, messageId: rememberInput.messageId,
@@ -960,10 +891,7 @@ test('source forgetting serializes with a cross-process promotion of an already 
 })
 
 test('a native L1 delete also blocks a concurrent replay of the same user event', { timeout: 10_000 }, async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
+  const { root, owner, workdir, key } = projectFixture(t, 'workspace-a')
   const rememberInput = { client: 'codex', sessionId: 'race-session', messageId: 'race-event', requestedProjectKey: key,
     text: '记住：珊瑚星计划每周四执行，并发遗忘后不能留下检索结果。' }
   const initial = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
@@ -1005,12 +933,7 @@ test('a native L1 delete also blocks a concurrent replay of the same user event'
 })
 
 test('Codex Stop closes the actual turn report with per-question coverage', async t => {
-  const { root, owner } = fixture(t)
-  const workdir = join(root, 'workspace-a')
-  mkdirSync(workdir)
-  const key = projectIdentity(workdir).key
-  const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key })
-  t.after(() => service.close())
+  const { root, workdir, key, service } = workspace(t, 'workspace-a')
   service.remember({ client: 'claude-code', sessionId: 'prior', messageId: 'prior-1', requestedProjectKey: key,
     text: '记住：晨弧快照每天 03:18，保留 47 天，改时间为了避开每日导入的磁盘峰值。' })
   const common = { cwd: workdir, session_id: 'codex-session', model: 'test', permission_mode: 'default', transcript_path: null }
@@ -1039,10 +962,7 @@ test('stdio MCP calls only address the fixed project bound to the process', t =>
 })
 
 test('both local client hooks report the lower bound from a verified visit return and respect revocation', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-visit-bound')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-visit-bound')
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key,
     clock: () => Date.parse('2026-01-16T12:00:00Z') })
   t.after(() => service.close())
@@ -1087,10 +1007,7 @@ test('both local client hooks report the lower bound from a verified visit retur
 })
 
 test('both local client hooks compare the same race and reject a previous-year result after revocation', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-race-year')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-race-year')
   const at = Date.parse('2024-01-01T12:00:00Z')
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => at + 60_000 })
   t.after(() => service.close())
@@ -1131,10 +1048,7 @@ test('both local client hooks compare the same race and reject a previous-year r
 })
 
 test('both local client hooks resolve the same weekend as DSH and revoke its evidence', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-activity-window')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-activity-window')
   const now = Date.UTC(2026, 10, 24, 12)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => now })
   t.after(() => service.close())
@@ -1181,10 +1095,7 @@ test('both local client hooks resolve the same weekend as DSH and revoke its evi
 })
 
 test('both local client hooks preserve the uncertainty of an undated appointment', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-appointment-count')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-appointment-count')
   const now = Date.UTC(2026, 2, 27, 15)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => now })
   t.after(() => service.close())
@@ -1215,10 +1126,7 @@ test('both local client hooks preserve the uncertainty of an undated appointment
 })
 
 test('a later remember keeps the original local client submission clock for the other client', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-original-calendar-clock')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-original-calendar-clock')
   let now = Date.UTC(2026, 10, 20, 12)
   t.mock.method(Date, 'now', () => now)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => now })
@@ -1255,10 +1163,7 @@ test('a later remember keeps the original local client submission clock for the 
   assert.doesNotMatch(newer, /Birch|Garnet/u)
 })
 test('both local hooks deliver every counted activity when one original describes two dates', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-joined-activities')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-joined-activities')
   const now = Date.UTC(2026, 11, 6, 12)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => now })
   t.after(() => service.close())
@@ -1285,10 +1190,7 @@ test('both local hooks deliver every counted activity when one original describe
 })
 
 test('local hooks share market receipts and avoid assigning team donations to one person', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-personal-receipts')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-personal-receipts')
   const at = Date.UTC(2026, 10, 25, 15)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey: key, clock: () => at + 500 })
   t.after(() => service.close())
@@ -1325,10 +1227,7 @@ test('local hooks share market receipts and avoid assigning team donations to on
 })
 
 test('both local hooks use an original message date for days ago and revoke the checked timing answer', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'shared-elapsed-event')
-  mkdirSync(cwd)
-  const key = projectIdentity(cwd).key
+  const { root, owner, cwd, key } = projectFixture(t, 'shared-elapsed-event')
   const now = Date.UTC(2026, 3, 18, 12)
   const at = Date.UTC(2026, 3, 15, 12)
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -1362,10 +1261,7 @@ test('both local hooks use an original message date for days ago and revoke the 
 })
 
 test('local hooks only deliver estimated fare savings when both fares are verified', async t => {
-  const { root, owner } = fixture(t)
-  const cwd = join(root, 'airport-fare-workspace')
-  mkdirSync(cwd)
-  const projectKey = projectIdentity(cwd).key
+  const { root, owner, cwd, projectKey } = projectFixture(t, 'airport-fare-workspace')
   const now = Date.UTC(2026, 10, 26, 12)
   t.mock.method(Date, 'now', () => now)
   const service = createLocalSharingService({ root, profileIdentity: owner.identity, projectKey, clock: () => now })

@@ -10,7 +10,7 @@ import { resolveConfig } from '../host/config.js'
 import { estimateTokens } from '../host/recall.js'
 import { MemoryIndex } from '../host/search.js'
 import { MemoryStore } from '../host/store.js'
-import { buildRecallSelectionPrompt, contextualRecallQuote, parseRecallSelectionResult, planRecallSelectionBatches,
+import { buildRecallSelectionPrompt, contextualRecallQuote, parseRecallSelectionResponse, planRecallSelectionBatches,
   recallSelectionSlotDigest, recoverRecallSelectionRefs } from '../host/recall-selection.js'
 import { readRecallSelection, recallSelectionId, scrubRecallSelectionReceipts, writeRecallSelection } from '../host/recall-journal.js'
 
@@ -52,7 +52,7 @@ test('a provider can echo the exact excerpt from its assigned candidate slot', (
   const slots = ['How did past approval work?', 'What approval is needed now?']
   const past = { id: 'note:past.md', revision: 1, slots: [0], content: 'Approval needed a written statement from Finance.' }
   const present = { id: 'note:current.md', revision: 1, slots: [1], content: 'Approval requires the director to sign the form.' }
-  const parse = selections => parseRecallSelectionResult(JSON.stringify({ selections }), slots, [past, present])
+  const parse = selections => parseRecallSelectionResponse(JSON.stringify({ selections }), slots, [past, present]).selections
   assert.deepEqual(parse([{ ...past, slot: 0 }, { ...present, slot: 1 }]), [
     { slot: 0, id: past.id, revision: 1, quote: past.content },
     { slot: 1, id: present.id, revision: 1, quote: present.content },
@@ -551,11 +551,11 @@ test('selection prompt is bounded and only exact candidate quotes survive valida
   const built = buildRecallSelectionPrompt({ query: '哪个产品？', slots: [{ query: '数据库产品是什么？' }], candidates, maxInputTokens: 1000 })
   assert.ok(built.candidates.length > 0 && built.candidates.length < candidates.length)
   assert.ok(built.promptTokens <= 1000)
-  const selected = parseRecallSelectionResult(JSON.stringify({ selections: [
+  const selected = parseRecallSelectionResponse(JSON.stringify({ selections: [
     { slot: 0, id: 'mem-0', revision: 1, quote: '候选 0' },
     { slot: 0, id: 'not-in-prompt', revision: 1, quote: '可信内容' },
     { slot: 0, id: 'mem-0', revision: 1, quote: '模型补写的答案' },
-  ] }), [{ query: '数据库产品是什么？' }], built.candidates)
+  ] }), [{ query: '数据库产品是什么？' }], built.candidates).selections
   assert.deepEqual(selected, [{ slot: 0, id: 'mem-0', revision: 1, quote: '候选 0' }])
 })
 

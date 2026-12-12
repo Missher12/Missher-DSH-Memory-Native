@@ -14,6 +14,22 @@ const SESSION_INDEX_FILE = 'sessions-index.json'
 const SESSION_INDEX_DIRTY_FILE = '.sessions-index-dirty'
 const ANY_PROFILE = Symbol('authority revocation recovery')
 const sessionKey = id => createHash('sha256').update(id).digest('hex')
+// No extra transcript, titles, raw IDs or timestamps from other projects.
+// Counters are advisory and bound to the same permissions as the receipt.
+const usageKey = record => sessionKey(JSON.stringify([record.scope==='global' ? null : record.projectKey,record.id,record.revision]))
+function rollup(value, previous = {}) {
+  const counts = { ...previous }
+  if (!value || value.outcome !== 'completed' || !Number.isFinite(value.at) || !value.turnKey) return counts
+  const turn = sessionKey(value.turnKey)
+  for (const question of value.questions) for (const hit of question.injected) {
+    if (hit.kind==='source' || hit.kind==='knowledge') continue
+    const key=usageKey({...hit,projectKey:value.projectKey})
+    const last=counts[key]
+    if (last?.turn===turn || last?.at>value.at) continue
+    counts[key]={turn,at:value.at,count:(Number.isSafeInteger(last?.count)?last.count:0)+1}
+  }
+  return counts
+}
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const uniqueStrings = values => [...new Set(values && typeof values[Symbol.iterator] === 'function' && typeof values !== 'string'
   ? [...values].filter(value => typeof value === 'string' && value !== '') : [])]
@@ -346,7 +362,7 @@ export function createRecallReportStore(root, profileIdentity) {
         : 'only a finalized report bound to its session project can be persisted')
     }
     const envelope = { version: VERSION, sessionKey: key, profileIdentity, projectKey, report: value }
-    const serialized = `${JSON.stringify(envelope)}\n`
+    let serialized = `${JSON.stringify(envelope)}\n`
     if (Buffer.byteLength(serialized) > MAX_REPORT_BYTES) throw new Error('recall report exceeds the storage limit')
     ensureDirectory()
     return withFileLock(lockFile, () => {
@@ -357,6 +373,18 @@ export function createRecallReportStore(root, profileIdentity) {
         cache.set(key, null)
         return false
       }
+      // Read inside the writer lock. Old releases have just the most recent
+      // detailed receipt, so only count what we can actually verify.
+      try {
+        const prior = readSession(key)
+        const previous = prior?.projectKey===projectKey ? prior.injections ?? rollup(prior.report) : {}
+        const injections=rollup(value,previous)
+        const next=JSON.stringify({...envelope,injections})+'\n'
+        if (Buffer.byteLength(next)<=MAX_REPORT_BYTES) {
+          envelope.injections=injections
+          serialized=next
+        }
+      } catch { /* A missing usage history must not block the primary receipt. */ }
       if (!sessionIndexDirty()) atomicWritePrivate(sessionIndexDirtyFile, `${JSON.stringify({ version: VERSION })}\n`)
       atomicWritePrivate(join(directory, `${key}.json`), serialized)
       if (!pending && contextUsageDirectoryReady()) {
@@ -405,6 +433,32 @@ export function createRecallReportStore(root, profileIdentity) {
   }
 
   return {
+    usageFor(records) {
+      const keys = records.map(usageKey)
+      const result = records.map(()=>null)
+      const projects = new Set(records.map(r=>r.scope==='global' ? null : r.projectKey))
+      if (!records.length) return result
+      try {
+        refreshInvalidations()
+        if (pendingTargets()) return result
+        for (const entry of ensureSessionIndex()) {
+          if (!projects.has(null) && !projects.has(entry.projectKey)) continue
+          const wasCached = cache.has(entry.sessionKey)
+          const value = readSession(entry.sessionKey)
+          if (!wasCached) { cache.delete(entry.sessionKey); sessionStamps.delete(entry.sessionKey) }
+          if (!value || value.projectKey!==entry.projectKey) continue
+          const counts = value.injections ?? rollup(value.report)
+          for (const [i,key] of keys.entries()) {
+            const item=counts[key], row=records[i]
+            if (!Number.isSafeInteger(item?.count) || item.count<=0 || !Number.isFinite(item.at) ||
+                row.status==='deleted' || references({projectKey:row.projectKey,items:[row]},invalidated)) continue
+            result[i]={recallCount:(result[i]?.recallCount??0)+item.count,
+              lastRecalledAt:Math.max(result[i]?.lastRecalledAt??0,item.at)}
+          }
+        }
+      } catch { return records.map(()=>null) }
+      return result
+    },
     isInvalidated(report) {
       try {
         refreshInvalidations()

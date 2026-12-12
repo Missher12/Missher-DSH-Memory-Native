@@ -262,10 +262,6 @@ export function profileViewResult(view, { limit = PROFILE_TRAITS_LIMIT, now = Da
   return { traits, total: view.total, generatedAt: now }
 }
 
-export function profileViewLines(view, now = Date.now()) {
-  return formatProfileLines(profileViewResult(view, { limit: 2, now }).traits, { limit: 2, maxChars: 300, compact: true })
-}
-
 /**
  * One-line profile lines for prompt injection (bounded, no instructions).
  * @param {object[]} traits

@@ -6,7 +6,7 @@ import test from 'node:test'
 
 import { resolveConfig } from '../host/config.js'
 import { createCompleteBackup, verifyBackup } from '../host/backup.js'
-import { pruneBackups, runMaintenance } from '../host/maintenance.js'
+import { runMaintenance } from '../host/maintenance.js'
 import { MemoryStore } from '../host/store.js'
 
 const NOW = 1_700_000_000_000
@@ -86,16 +86,20 @@ test('failed backup reports the failure and does not prune previous recovery fil
   assert.equal(readdirSync(dir).length, 9)
 })
 
-test('pruneBackups keeps the newest files', (t) => {
-  const { root } = setup(t)
+test('maintenance keeps the verified snapshot and six newest older files', async t => {
+  const { root, store, config } = setup(t)
   const dir = join(root, 'backups')
   mkdirSync(dir, { recursive: true })
-  for (let index = 0; index < 9; index += 1) {
-    writeFileSync(join(dir, `memories-test-${index}.json`), '{}')
+  for (let index = 0; index < 9; index++) {
+    const path = join(dir, `memories-test-${index}.json`)
+    writeFileSync(path, '{}')
+    utimesSync(path, index + 1, index + 1)
   }
-  const removed = pruneBackups(root, 7)
-  assert.equal(removed, 2)
-  assert.equal(readdirSync(dir).filter((name) => name.startsWith('memories-')).length, 7)
+  const result = await runMaintenance({ store, config, now: NOW })
+  assert.equal(result.pruned, 3)
+  assert.ok(existsSync(result.backedUp))
+  assert.deepEqual(readdirSync(dir).filter(name => name.startsWith('memories-test-')).sort(),
+    [3, 4, 5, 6, 7, 8].map(i => `memories-test-${i}.json`))
 })
 
 function seedSmallNotes(root) {

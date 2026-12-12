@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -35,8 +36,7 @@ function makeFakeLlm(markers) {
 }
 
 test('a long turn split into three segments covers head/middle/tail facts across capped child tasks', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-completeness-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-completeness-')
   const markers = Array.from({ length: 10 }, (_, index) => `QA-FACT-${String(index + 1).padStart(2, '0')}`)
   const filler = '这是一段不含事实标记的填充文本。'.repeat(200)
   const text = markers.map((marker) => `${marker}：验收事实。${filler}`).join('')
@@ -73,8 +73,7 @@ test('a long turn split into three segments covers head/middle/tail facts across
 })
 
 test('known empty max-tokens output preserves the receipt without paid recursive splitting', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-empty-max-tokens-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-empty-max-tokens-')
   let calls = 0
   const llm = {
     async resolveModelInfo() { return {} },
@@ -106,8 +105,7 @@ test('known empty max-tokens output preserves the receipt without paid recursive
 })
 
 test('internal-only segments are skipped without a paid model request', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-internal-only-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-internal-only-')
   let calls = 0
   const llm = { async resolveModelInfo() { return {} }, async *stream() { calls += 1; yield { type: 'finish', reason: { kind: 'stop' } } } }
   const store = new MemoryStore({ root, clock: () => NOW }).open()
@@ -133,8 +131,7 @@ test('internal-only segments are skipped without a paid model request', async (t
 })
 
 test('parent settlement cascades through multilevel done children but stops at failed/unknown/leaf partial', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-settle-parents-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-settle-parents-')
   const store = new MemoryStore({ root, clock: () => NOW }).open()
   const pipeline = new CapturePipeline({
     store, index: new MemoryIndex(), config: resolveConfig({ capture: { minTurnChars: 0 } }),
@@ -178,8 +175,7 @@ test('parent settlement cascades through multilevel done children but stops at f
 })
 
 test('a terminal length receipt with empty text is known, not unknown', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-empty-length-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-empty-length-')
   const llm = { async resolveModelInfo() { return {} }, async *stream() { yield { type: 'finish', reason: { kind: 'length' } } } }
   const store = new MemoryStore({ root, clock: () => NOW }).open()
   const pipeline = new CapturePipeline({
@@ -197,8 +193,7 @@ test('a terminal length receipt with empty text is known, not unknown', async (t
 })
 
 test('a truncated non-JSON completion preserves the paid result and splits instead of failed', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-truncated-no-json-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-truncated-no-json-')
   let calls = 0
   const llm = {
     async resolveModelInfo() { return {} },

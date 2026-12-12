@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,8 +34,7 @@ const CWD = '/tmp/capacity-project'
 const KEY = projectIdentity(CWD).key
 
 test('an extraction with no items leaves the store unchanged without an all-record scan', t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-empty-apply-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-empty-apply-')
   const store = new MemoryStore({ root }).open()
   const listAll = t.mock.method(store, 'listAll')
   const capture = new CaptureApplyCoordinator({ store, index: new MemoryIndex(), config: resolveConfig({}), clock: () => NOW })
@@ -112,8 +112,7 @@ test('capture status returns while source sizes are pending and rechecks the cha
 })
 
 test('maintenance compresses sources and never deletes user originals', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capacity-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-capacity-')
   const store = new MemoryStore({ root, clock: () => NOW }).open()
   const index = new MemoryIndex()
   const referenced = saveSource(root, { sessionId: 's', messageId: 'm-ref', role: 'user', sourceKind: 'user', at: NOW, text: '被记忆引用的原文' })
@@ -164,8 +163,7 @@ test('maintenance compresses sources and never deletes user originals', (t) => {
 })
 
 test('maintenance keeps old sources readable regardless of age', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capacity-window-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-capacity-window-')
   const source = saveSource(root, { sessionId: 's', messageId: 'm', role: 'user', sourceKind: 'user', at: NOW, text: '新原文' })
   const old = new Date(NOW - 5 * 86_400_000)
   utimesSync(join(root, 'capture', 'sources', `${source.id}.json`), old, old)
@@ -199,8 +197,7 @@ test('scheduled compression honors disabled maintenance and resumes readable leg
 })
 
 test('turn ledger compaction keeps every identity and source text readable', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capacity-ledger-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-capacity-ledger-')
   const source = saveSource(root, { sessionId: 's', messageId: 'ledger', role: 'user', sourceKind: 'user', at: NOW, text: '账本压缩后仍应可读回的原文' })
   mkdirSync(join(root, 'capture'), { recursive: true })
   const lines = []
@@ -227,8 +224,7 @@ function readSourceText(root, id) {
 
 
 test('sources are transparently gzipped and read back byte-for-byte', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capacity-gzip-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-capacity-gzip-')
   const text = '可压缩的原始用户文本：Capacity-Roundtrip-20261105。'.repeat(1500)
   const source = saveSource(root, { sessionId: 's', messageId: 'gzip', role: 'user', sourceKind: 'user', at: NOW, text })
   const jsonFile = join(root, 'capture', 'sources', `${source.id}.json`)
@@ -288,8 +284,7 @@ test('property: a turn syncs source metadata together and publishes only verifie
 })
 
 test('legacy inline sources are compressed by maintenance and stay readable', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-capacity-legacy-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-capacity-legacy-')
   const text = '旧版内联原文需要透明压缩。'.repeat(1200)
   const source = saveSource(root, { sessionId: 's', messageId: 'legacy', role: 'user', sourceKind: 'user', at: NOW, text })
   const jsonFile = join(root, 'capture', 'sources', `${source.id}.json`)
@@ -303,8 +298,7 @@ test('legacy inline sources are compressed by maintenance and stay readable', (t
 
 
 test('a legal short write during legacy compression still preserves the original bytes', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-gzip-short-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-gzip-short-')
   const dir = join(root, 'capture', 'sources')
   mkdirSync(dir, { recursive: true })
   const id = 'src_1234567890abcdef12345678'
@@ -339,8 +333,7 @@ test('a legal short write during legacy compression still preserves the original
 })
 
 test('a zero-progress write during compression keeps the inline original readable', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-gzip-fail-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-memory-gzip-fail-')
   const dir = join(root, 'capture', 'sources')
   mkdirSync(dir, { recursive: true })
   const id = 'src_abcdefabcdefabcdefabcdef'

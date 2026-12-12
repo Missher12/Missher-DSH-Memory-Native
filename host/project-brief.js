@@ -1,9 +1,6 @@
-import { hotRecord } from './cache-records.js'
+import { hotRecord, isPinned } from './cache-records.js'
 import { projectQuoteReader } from './project-topics.js'
-import { directQuoteRef, matchesSourceMessage } from './records.js'
-import { isRecallSourceStatement, readGrantedSource } from './source-passages.js'
-import { sourceSentences } from './sentences.js'
-import { sourceAvailableAt, sourceTimeReference } from './source-time.js'
+import { directQuoteRef } from './records.js'
 import { resolveLegacyOriginal } from './record-evidence.js'
 import { isValidProjectKey } from './paths.js'
 import { estimateTokens, formatMemoryLine, hasMeaningfulMatch } from './recall.js'
@@ -16,12 +13,11 @@ const SECTIONS = [
 ]
 const time = value => Number.isFinite(value) ? value : null
 
-function sectionFor(record, now) {
-  const meta = hotRecord(record)
+function sectionFor(meta, now) {
   if (meta.status === 'candidate') return 'unresolved'
   if (meta.status === 'archived' || meta.status === 'superseded') return 'history'
   if (meta.status !== 'active') return null
-  if (time(record.validFrom) !== null && record.validFrom > now) return 'unresolved'
+  if (time(meta.validFrom) !== null && meta.validFrom > now) return 'unresolved'
   if (time(meta.validTo) !== null && meta.validTo <= now) return 'history'
   if (meta.kind === 'episode') return 'history'
   return meta.kind === 'decision' ? 'decisions' : 'current'
@@ -69,23 +65,44 @@ export function deriveProjectBrief(store, input) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer from 1 to 200')
   if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative safe integer')
   if (!Number.isFinite(now)) throw new TypeError('now must be a finite timestamp')
-  const groups = new Map(SECTIONS.map(([id]) => [id, []]))
   const { topics, relatedTo } = input
+  const directory = input.directory === true && relatedTo == null
+  const order = directory ? [['rules', '置顶约定'], ...SECTIONS] : SECTIONS
   store.refreshScope?.('project', projectKey)
   const quotes = projectQuoteReader(store, projectKey)
-  const records = relatedTo == null ? store.list('project', projectKey)
-    : organizeQuotes(topics?.read(projectKey, relatedTo, quotes) ?? [], now)
-  for (const record of records) {
-    const meta = hotRecord(record)
-    if (meta.scope !== 'project' || meta.projectKey !== projectKey) continue
-    const section = relatedTo != null && record.conflict ? 'unresolved' : sectionFor(record, now)
-    if (section !== null) groups.get(section).push(record)
+  const view = relatedTo != null
+    ? { rows:organizeQuotes(topics?.read(projectKey, relatedTo, quotes) ?? [], now) }
+    : store.orderedView?.('project', projectKey) ?? { rows:store.list('project', projectKey) }
+  // Group references once, but resolve quotes and check grants for each page.
+  // A clock change can cross either edge of a validity interval without a write.
+  let grouped = view.brief
+  if (!grouped || grouped.directory !== directory || now < grouped.at || now >= grouped.expires) {
+    const all = {}, byTopic = new Map()
+    let expires = Infinity
+    for (const record of view.rows) {
+      const meta = hotRecord(record)
+      if (meta.scope !== 'project' || meta.projectKey !== projectKey || meta.status === 'deleted') continue
+      if (meta.validFrom > now) expires = Math.min(expires, meta.validFrom)
+      if (meta.validTo > now) expires = Math.min(expires, meta.validTo)
+      const section = relatedTo != null && record.conflict ? 'unresolved' : sectionFor(meta, now)
+      if (section === null) continue
+      const bucket = directory && section === 'decisions' && isPinned(record) ? 'rules' : section
+      ;(all[bucket] ??= []).push(record)
+      if (!directory || !meta.topic) continue
+      if (!byTopic.has(meta.topic)) byTopic.set(meta.topic, { count: 0 })
+      const topic = byTopic.get(meta.topic)
+      topic.count++
+      ;(topic[bucket] ??= []).push(record)
+    }
+    grouped = view.brief = { all, byTopic, directory, at:now, expires,
+      counts:Array.from(byTopic, ([name, group]) => [name, group.count]).sort((a,b) => b[1]-a[1]) }
   }
+  const groups = directory && input.topic ? grouped.byTopic.get(input.topic) : grouped.all
   // Paging happens before reading text or source excerpts from lazy records.
   let total = 0, remaining = limit
   const sections = []
-  for (const [id, title] of SECTIONS) {
-    const records = groups.get(id)
+  for (const [id, title] of order) {
+    const records = groups?.[id] ?? []
     const start = Math.max(0, offset - total)
     const page = remaining > 0 ? records.slice(start, start + remaining) : []
     remaining -= page.length
@@ -102,6 +119,7 @@ export function deriveProjectBrief(store, input) {
         id: record.id,
         ...(relatedTo == null && topics?.hasRelated(record, quotes) ? { relatedTopic: record.topic } : {}),
         ...(relatedTo != null ? { members: record.members, conflict: record.conflict === true } : {}),
+        ...(input.directory ? { updatedAt: time(record.updatedAt) } : {}),
         revision: record.revision,
         kind: record.kind,
         scope: 'project',
@@ -117,72 +135,12 @@ export function deriveProjectBrief(store, input) {
       }
     }) })
   }
-  return { projectKey, sections, total, limit, offset, nextOffset: offset + limit < total ? offset + limit : null }
+  return { projectKey, sections, total, limit, offset,
+    ...(directory ? { directory: grouped.counts.map(([name,count]) => ({name,count})) } : {}),
+    nextOffset: offset + limit < total ? offset + limit : null }
 }
 
-const HANDOFF_FIELDS = [
-  /^(?:[^:：。!?！？]{0,24}(?:停点|进度)\s*[:：]|[^。!?！？]{0,28}(?:已完成|做到|停在)|(?:progress|stopped at)\s*[:：])/iu,
-  /^(?:下一步|接下来|next step)\s*(?:[:：,，]|(?=\p{L}))/iu,
-  /^(?:待确认|待解决|未决|卡点|blocked on|pending)\s*(?:[:：,，]|(?=\p{L}))/iu,
-]
-const subjectKey = value => String(value ?? '').normalize('NFKC').trim().toLowerCase()
-
-/** Choose one actual user progress update. Each returned line is an exact in-scope quotation. */
-export function selectProjectHandoff(store, index, { projectKey, subject, now, maxTokens, eligible }) {
-  if (maxTokens <= 0) return null
-  const scope = { scope: 'project', projectKey }
-  const matches = index.search(subject || '停点 进度 已完成 下一步 待确认 progress next step', {
-    scopes: ['project'], projectKey, statuses: ['active'], kinds: ['fact', 'decision', 'episode'], now, limit: 24,
-  })
-  const named = subjectKey(subject)
-  const originals = new Map()
-  const accepted = new Set()
-  let latest = null
-  for (const hit of matches) {
-    const record = store.find(hit.record.id, [scope])
-    if (!record || record.revision !== hit.record.revision || record.scope !== 'project' ||
-        record.projectKey !== projectKey || record.evidenceRole !== 'user' || !eligible(record)) continue
-    for (const anchor of record.sourceRefs ?? []) {
-      if (!directQuoteRef(anchor) || accepted.has(anchor.sourceId)) continue
-      if (!originals.has(anchor.sourceId)) {
-        if (originals.size >= 12) continue
-        originals.set(anchor.sourceId, readGrantedSource(store.root, anchor.sourceId, projectKey))
-      }
-      const source = originals.get(anchor.sourceId)
-      if (!matchesSourceMessage(anchor, source) || source.text.length > 4000 ||
-          source.text.slice(anchor.from, anchor.to) !== anchor.excerpt) continue
-      const timing = sourceTimeReference(source)
-      if (!sourceAvailableAt(timing, now)) continue
-      const sentences = sourceSentences(source.text)
-      const statements = HANDOFF_FIELDS.map(pattern => sentences.filter(sentence =>
-        sentence.length <= 160 && !/[<>\x60]/u.test(sentence) && pattern.test(sentence) && isRecallSourceStatement(sentence)))
-      if (statements.some(group => group.length > 1)) continue
-      const [progress, next, pending] = statements.map(group => group[0])
-      if (!progress || ![progress, next, pending].includes(anchor.excerpt)) continue
-      if (named && !subjectKey(progress).includes(named) && subjectKey(record.topic) !== named) continue
-      accepted.add(source.id)
-      const at = timing.eventTime ?? source.at
-      if (!latest || at > latest.at) latest = { hit, record, source, timing, at, statements: [progress, next, pending], ambiguous: false }
-      else if (at === latest.at) latest.ambiguous = true
-    }
-  }
-  if (!latest || latest.ambiguous) return null
-  const { hit, record, source, timing, statements } = latest
-  const heading = '[项目接续 · 用户原话]'
-  const lines = [], sourceRefs = []
-  for (const excerpt of statements.filter(Boolean)) {
-    const line = '- ' + excerpt
-    if (estimateTokens([heading, ...lines, line].join('\n')) > maxTokens) continue
-    const from = source.text.indexOf(excerpt)
-    sourceRefs.push({ sourceId: source.id, sessionId: source.sessionId, messageId: source.messageId, role: source.role,
-      sourceKind: source.sourceKind, from, to: from + excerpt.length, excerpt, ...timing })
-    lines.push(line)
-  }
-  if (!sourceRefs.some(ref => ref.excerpt === statements[0])) return null
-  const evidence = { ...hit, record: { ...record, sourceRefs } }
-  return { text: [heading, ...lines].join('\n'), hits: [evidence],
-    injected: [{ row: { hit: evidence }, text: lines.join('\n') }] }
-}
+export { selectProjectHandoff } from './project-continuity.js'
 
 /** Read only the shortlisted current decisions from the warm project index. */
 export function selectOpeningBrief(store, index, {

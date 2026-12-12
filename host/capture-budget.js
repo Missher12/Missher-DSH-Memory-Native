@@ -86,12 +86,6 @@ export function dayKey(ms) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-export function nextDayStart(ms) {
-  const date = new Date(ms)
-  date.setHours(24, 0, 0, 0)
-  return date.getTime()
-}
-
 // Older receipts used UTC dates. Keep their calls on the correct local usage day.
 export function receiptDay(day, at, calendar) {
   return calendar !== 'local' && Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === day

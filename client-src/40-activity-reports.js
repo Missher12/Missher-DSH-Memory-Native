@@ -401,7 +401,8 @@
         questionRows.length ? h('ul', null, questionRows) : null)
     }
 
-    function ProjectBrief({ call, projectKeys, initialProject, t, locale }) {
+    function ProjectBrief({ call, sessionId, projectKeys, initialProject, t, locale }) {
+      const [filterTopic, setFilterTopic] = React.useState('')
       const [relatedTo, setRelatedTo] = React.useState(null)
       const [project, setProject] = React.useState(initialProject ?? '')
       const [offset, setOffset] = React.useState(0)
@@ -416,13 +417,34 @@
       React.useEffect(() => {
         if (!call || !project) return undefined
         let cancelled = false
-        setLoading(true); setError(''); setResult(null)
-        call('projectBrief', { projectKey: project, relatedTo, offset, limit: 40 })
+        setLoading(true); setError('')
+        call('projectBrief', { sessionId, projectKey: project, relatedTo, directory: true, topic: filterTopic, offset, limit: 40 })
           .then(next => { if (!cancelled) setResult(next) })
           .catch(failure => { if (!cancelled) setError(messageOf(failure)) })
           .finally(() => { if (!cancelled) setLoading(false) })
         return () => { cancelled = true }
-      }, [call, project, relatedTo, offset, refresh])
+      }, [call, sessionId, project, relatedTo, filterTopic, offset, refresh])
+      const share = async (item,mode) => {
+        setLoading(true)
+        try {
+          await call('projectRules', { action:'set', sessionId, projectKey:project, id:item.id, revision:item.revision, mode })
+          setRefresh(value=>value+1)
+        } catch (e) { setError(messageOf(e)); setLoading(false) }
+      }
+      const handoff = result?.handoff
+      const handoffRow = item => {
+        const { ref, field } = item
+        const caption = t('brief.'+(field==='pending'?'pendingField':field))
+        // Only shorten the collapsed label. The disclosure shows the original.
+        const value = ref.excerpt.replace(/^(?:[^。！？!?：:]{0,24}(?:停点|进度)|下一步|接下来|待确认|待解决|未决|卡点|已否决|不采用|放弃方案|已排除|验收结果|验收|验证结果|实测|已决定|最终决定|当前结论|progress|stopped at|next step|blocked on|pending|rejected|verification|decision)\s*[:：]\s*/iu, '')
+        const origin = [ref.sessionId,ref.messageId].filter(Boolean).join(' · ')
+        return h('li',{key:field,className:'dsh-memory-history-item'},
+          h('details',{className:'dsh-memory-brief-sources'},
+            h('summary',null,h('strong',null,caption), ' · ',value||ref.excerpt),
+            h('blockquote',null,ref.excerpt),
+            h('div',{className:'dsh-memory-brief-meta'},formatTime(item.at,locale),' · v',item.revision),
+            origin ? h('div',{className:'dsh-memory-brief-meta'},origin) : null))
+      }
       const sectionNodes = (result?.sections ?? []).map(section => {
         const items = section.items.map(item => {
           const statusKey = item.conflict ? 'brief.conflict' : item.status !== 'active' ? 'status.' + item.status
@@ -435,10 +457,17 @@
           return h('li', { key: relatedTo ? JSON.stringify([item.id, item.content]) : item.id, className: 'dsh-memory-history-item' },
             item.relatedTopic ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(item.id) } }, t('brief.related', { topic: item.relatedTopic })) : null,
             h('p', { className: 'dsh-memory-history-content' }, item.content),
+            result?.rules?.choices?.[item.id] ? h(SettingRow, {label:t('brief.scope'),hint:t('brief.scopeHint')}, () =>
+              h(Select, { className:'dsh-memory-select', 'aria-label':t('brief.scope'), value:result.rules.choices[item.id],
+                onChange:event=>share(item,event.target.value), disabled:loading },
+                (result.rules.repository ? ['private','children','repository'] : ['private','children']).map(mode =>
+                  h('option', {key:mode,value:mode}, t('brief.'+mode))))) : null,
             h('details', { className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
               h('summary', null,
                 h('span', { className: 'dsh-memory-brief-meta' },
-                  h('span', null, t(statusKey)),
+                  h('span', null, t(statusKey), ' · v', item.revision),
+                  Number.isFinite(item.updatedAt) ? h('span', null, t('row.updated', { value: formatTime(item.updatedAt, locale) })) : null,
+                  item.supersedesId ? h('span', null, t('brief.replaces', { id: item.supersedesId })) : null,
                   Number.isFinite(item.validFrom) ? h('span', null, t('brief.since', { time: formatTime(item.validFrom, locale) })) : null,
                   Number.isFinite(item.validTo) ? h('span', null, t('brief.until', { time: formatTime(item.validTo, locale) })) : null),
                 h('span', { className: 'dsh-memory-brief-toggle' }, t('brief.sources'), sources.length ? ' · ' + sources.length : '')),
@@ -451,17 +480,33 @@
       return h('section', { className: 'dsh-memory-brief' },
         h('div', { className: 'dsh-memory-brief-tools' },
           h(Field, { label: t('brief.project') },
-            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setRelatedTo(null); setOffset(0) } },
+            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setFilterTopic(''); setRelatedTo(null); setOffset(0) } },
               !project ? h('option', { value: '' }, t('brief.choose')) : null,
               options.map(key => h('option', { key, value: key }, key)))),
+          !relatedTo && result?.directory?.length ? h(Field, { label: t('brief.topics') },
+            h(Select, { className: 'dsh-memory-select', value: filterTopic, title: filterTopic, 'aria-label': t('brief.topics'),
+              onChange: event => { setFilterTopic(event.target.value); setOffset(0) } },
+              h('option', { value: '' }, t('brief.allTopics')),
+              result.directory.map(({ name, count }) => h('option', { key: name, value: name }, name + ' · ' + count)))) : null,
           relatedTo ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(null) } }, t('brief.all')) : null,
           h('button', { type: 'button', className: 'dsh-memory-button', disabled: loading || !project, onClick: () => setRefresh(value => value + 1) }, t('actions.refresh'))),
         loading ? h('p', { role: 'status', className: 'dsh-memory-muted' }, t('list.loading')) : null,
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,
         !project ? h('p', { className: 'dsh-memory-muted' }, t('error.missingProject')) : null,
         result?.total === 0 ? h('p', { className: 'dsh-memory-muted' }, t('brief.empty')) : null,
-        sectionNodes,
-        result ? h('div', { className: 'dsh-memory-pager' },
+        !loading && !error && handoff?.length ? h('section',{className:'dsh-memory-brief-section'},
+          h('h3',{className:'dsh-memory-section-title'},[t('brief.handoff'),handoff[0].topic].filter(Boolean).join(' · ')),
+          h('ul',{className:'dsh-memory-history'},handoff.map(handoffRow)),
+          ['next','pending'].filter(field=>!handoff.some(item=>item.field===field)).map(field=>
+            h('p',{key:field,className:'dsh-memory-muted'},t('brief.'+(field==='pending'?'pendingField':field)),' · ',t('brief.noProof')))) : null,
+        !loading && !error && result?.rulesUnavailable ? h('p',{className:'dsh-memory-muted'},t('brief.scopeFailed')) : null,
+        !loading && !error && result?.rules && offset===0 ? h(React.Fragment,null,
+          result.rules.inherited.length ? h('details',{className:'dsh-memory-brief-sources'},
+            h('summary',null,t('brief.inherited'),' · ',result.rules.inherited.length),
+            result.rules.inherited.map((rule,i)=>h('p',{key:i},t('brief.'+rule.mode),' · v',rule.revision,' · ',rule.content))) : null,
+          result.rules.inherited.length || Object.keys(result.rules.choices).length ? h('small',{className:'dsh-memory-muted'},t('brief.native')) : null) : null,
+        loading || error ? null : sectionNodes,
+        result && !loading && !error ? h('div', { className: 'dsh-memory-pager' },
           h('span', null, t('pager.total', { total: String(result.total) })),
           h('div', { className: 'dsh-memory-pager-actions' },
             h('button', { type: 'button', className: 'dsh-memory-button', disabled: offset === 0 || loading, onClick: () => setOffset(Math.max(0, offset - 40)) }, t('pager.prev')),

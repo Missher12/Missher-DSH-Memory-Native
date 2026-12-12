@@ -707,3 +707,21 @@ test('editing a recoverable record retires its old report revision but permits t
   assert.equal(reports.get('session-source-edit', PROJECT), null)
   assert.equal(reports.write('session-source-edit', PROJECT, { ...staleSourceReport, questions: staleSourceReport.questions.map(revise) }), false)
 })
+
+test('injection totals count turns, not slots or repeated steps, across restart and revision',t=>{
+  const root=rootFor(t), id='mem_turn_use', w=createRecallReportStore(root,PROFILE)
+  const row={scope:'project',projectKey:PROJECT,id,revision:1}
+  const read=(r=row)=>createRecallReportStore(root,PROFILE).usageFor([r])[0]
+  for (const s of ['a','b']) for (let turn=1;turn<=3;turn++) {
+    const r=report('turn'+turn,id,SOURCE_A)
+    r.at=turn
+    r.questions.push(...r.questions)
+    for (let step=0;step<3;step++) w.write(s,PROJECT,r)
+  }
+  assert.deepEqual(read(),{recallCount:6,lastRecalledAt:3})
+  assert.equal(read({...row,revision:2}),null)
+  assert.equal(read({...row,projectKey:'d'.repeat(64)}),null)
+  assert.equal(createRecallReportStore(root,'c'.repeat(64)).usageFor([row])[0],null)
+  w.invalidateReferences({sourceIds:[SOURCE_A]})
+  assert.equal(read(),null)
+})

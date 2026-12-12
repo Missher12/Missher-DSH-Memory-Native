@@ -12,6 +12,7 @@
 
 import { isCjk, tokenize } from './tokenize.js'
 import { analyzeUserMessageControls } from './user-controls.js'
+import { focusRecall } from './recall-intent.js'
 import { calendarWindowPrompt, calendarComparison, calendarDateSearchLabel, calendarEventEvidence, calendarEventTerms, formatCalendarInterval, readDayCount } from './calendar-recall.js'
 import { quantityEvidence, quantityRecallPlan } from './quantity-recall.js'
 import { declaredCountFacts, declaredCountQuery } from './declared-count.js'
@@ -102,7 +103,7 @@ function normalizeRelativeUnit(unit) {
 
 /** Resolve an explicit date or relative-time request without using observedAt as a proxy. */
 export function recallTimeIntent(query, now = Date.now()) {
-  const text = String(query ?? '')
+  const text = focusRecall(query).text
   const chineseDate = text.match(/(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/u)
   const isoDate = chineseDate ?? text.match(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/u)
   if (isoDate) {
@@ -285,6 +286,20 @@ const ANCHOR_ATTRIBUTE_PATTERN = /(?:最低版本|最高版本|版本(?:号)?|�
 
 function valueAttributeFamilies(text) {
   return VALUE_ATTRIBUTE_FAMILIES.filter(([, pattern]) => pattern.test(String(text ?? ''))).map(([name]) => name)
+}
+
+// A small project may mention the same entity in every revision. IDF alone
+// cannot distinguish a precise, single-valued property from filler there.
+export function exactPropertyHit(plan, hit) {
+  if (hit.record.kind !== 'fact' && hit.record.kind !== 'decision') return false
+  const families = valueAttributeFamilies(plan.query)
+  if (families.length !== 1) return false
+  const entity = entityResidueForPart(plan.query).replace(/(?:请求|监听)/gu, '').trim()
+  if (entity.length < 2 || !matchesRecallEntity(hit, [entity])) return false
+  return recallEvidenceClauses(hit.record.content, [entity]).some(clause =>
+    /\d/u.test(clause) && !/[？?]|(?:如果|假设|示例|不要|不是|不再)/u.test(clause) &&
+    valueAttributeFamilies(clause).includes(families[0]) &&
+    matchesRecallAttribute({ ...hit, record: { ...hit.record, content: clause } }, plan.query, plan.detail, [entity]))
 }
 
 export function recallUnitProperty(query) {
@@ -564,7 +579,7 @@ const detailKinds = [
     fact: /\b(?:name\s+(?:is|was)|named|called)\s+\S+/iu },
   { name: 'floor', ask: /(?:哪(?:一)?|第几|几)[层楼]|楼层|\bwhich floor\b/iu,
     fact: /(?:第?[\d零一二三四五六七八九十百]+[层楼]|[上下顶底]层|地下.{0,5}层|\bfloor\s*\d+\b)/iu },
-  { name: 'retention', ask: /(?:保留|留存)(?:期限|时间|时长|多久|多少天|几天)?|保存多久|保多久|留多久|^多久/u,
+  { name: 'retention', ask: /(?:保留|留存)(?:期限|时间|时长|多久|多少天|几天|$)|保存多久|保多久|留多久|^多久/u,
     fact: /(?:保留|留存|保存).{0,18}(?:\d+|[一二三四五六七八九十半]+)\s*(?:天|日|周|月|年|小时)|(?:永久|长期)保留/u },
   { name: 'clock', ask: /(?:执行|启动|开始|运行|调度)(?:时间|时刻)|(?<!超)时间$|几点|什么时[候刻]|哪(?:个|一)?时刻/u,
     fact: /(?:[01]?\d|2[0-3])[:：][0-5]\d|(?:凌晨|早上|上午|下午|晚上|每日|每天).{0,6}[一二三四五六七八九十\d]+点/u },
@@ -774,8 +789,10 @@ function recencyScore(record, now) {
  */
 /** Retrieval attempts for a turn: follow-ups try the last two user messages. */
 export function recallQueryPlan(query, previousQuery, followUp, { calendar = true, purchase = true, itemPrices = true } = {}) {
-  const controls = analyzeUserMessageControls(query)
+  const intent = focusRecall(query)
+  const controls = analyzeUserMessageControls(intent.text)
   const current = controls.retrievalQuery.trim()
+  if (intent.actionOnly && !followUp) return [{ query: current, role: 'root', entityTerms: [], actionOnly: true }]
   const stateFields = !followUp ? stateFieldPlans(controls.questionText, current.replace(/[?？。]+$/u, '')) : null
   if (stateFields && recallTimeIntent(controls.questionText).kind !== 'as-of') return stateFields
   const elapsed = !followUp ? elapsedQuery(controls.questionText) : null
@@ -845,6 +862,10 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
     : null
   const effectiveParts = parts.map((part, index) => {
     const subject = entityResidueForPart(part)
+    if (index > 0 && /^(?:现在|目前|当前|以前|之前|当时)$/u.test(part) && partFamilies[index-1].length === 1) {
+      const previousProperty = parts[index-1].replace(/现在|目前|当前|以前|之前|当时/gu, '').trim()
+      if (previousProperty) return previousProperty + ' ' + part
+    }
     // Share a trailing property only with a bare subject ("pnpm 和 Node 版本").
     // A different property such as an algorithm must not inherit the next
     // clause's duration or limit merely because it has no numeric family.
@@ -948,11 +969,6 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
     }
   }
   return plan
-}
-
-/** Retrieval attempts for a turn, retaining the entity scope of each child. */
-export function recallQueries(query, previousQuery, followUp) {
-  return recallQueryPlan(query, previousQuery, followUp).map((item) => item.query)
 }
 
 export function rankHits(hits, options = {}) {

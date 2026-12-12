@@ -1,3 +1,4 @@
+import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,8 +40,7 @@ function item(index, complete) {
 }
 
 test('exactly four items with complete=true are done, not split', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-complete-true-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-complete-true-')
   const items = [0, 1, 2, 3].map((i) => item(i))
   const llm = { async resolveModelInfo() { return {} }, async *stream() {
     yield { type: 'text-delta', text: JSON.stringify({ memories: items, complete: true }) }
@@ -55,8 +55,7 @@ test('exactly four items with complete=true are done, not split', async (t) => {
 })
 
 test('automatic extraction saves every supported item in a long, complete reply', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-extraction-items-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-extraction-items-')
   const memories = Array.from({ length: 26 }, (_, index) => item(index))
   const calls = []
   const llm = { async resolveModelInfo() { return {} }, async *stream(request) {
@@ -79,8 +78,7 @@ test('automatic extraction saves every supported item in a long, complete reply'
 })
 
 test('completing a truncated extraction includes verified facts beyond the old item limit', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-dense-completion-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-dense-completion-')
   const memories = Array.from({ length: 26 }, (_, index) => item(index))
   const initial = memories.slice(0, -1)
   const prompts = []
@@ -105,8 +103,7 @@ test('completing a truncated extraction includes verified facts beyond the old i
 })
 
 test('complete=false on a dense segment uses a bounded applied-only completion prompt', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-complete-false-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-complete-false-')
   let calls = 0
   const prompts = []
   const llm = { async resolveModelInfo() { return {} }, async *stream({ messages }) {
@@ -167,8 +164,7 @@ test('completion marks only committed records as already saved', async t => {
 })
 
 test('queued legacy completion discards an unverified applied list while retaining committed facts', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-legacy-applied-list-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-legacy-applied-list-')
   const prompts = []
   const llm = { async resolveModelInfo() { return {} }, async *stream({ messages }) {
     prompts.push(messages[0].content[0].text)
@@ -204,8 +200,7 @@ test('queued legacy completion discards an unverified applied list while retaini
 })
 
 test('provider truncation cannot be made complete by a marker', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-complete-truncated-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-complete-truncated-')
   const llm = { async resolveModelInfo() { return {} }, async *stream() {
     yield { type: 'text-delta', text: JSON.stringify({ memories: [0, 1, 2, 3].map((i) => item(i)), complete: true }) }
     yield { type: 'finish', reason: { kind: 'length' } }
@@ -218,8 +213,7 @@ test('provider truncation cannot be made complete by a marker', async (t) => {
 })
 
 test('a completion round with no new facts stops instead of paying forever', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-complete-no-progress-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-complete-no-progress-')
   const llm = { async resolveModelInfo() { return {} }, async *stream() {
     yield { type: 'text-delta', text: JSON.stringify({ memories: [item(0)], complete: false }) }
     yield { type: 'finish', reason: { kind: 'stop' } }
@@ -237,8 +231,7 @@ test('a completion round with no new facts stops instead of paying forever', asy
 })
 
 for (const throughParent of [false, true]) test(`explicit retry of an old unmarked partial keeps its paid result (${throughParent ? 'parent' : 'leaf'})`, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-old-partial-retry-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = temporaryRoot(t, 'dsh-old-partial-retry-')
   let calls = 0
   const llm = { async resolveModelInfo() { return {} }, async *stream() {
     calls += 1

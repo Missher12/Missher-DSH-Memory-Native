@@ -47,7 +47,7 @@ export function packCacheParts(data) {
   const meta = { scopes: data.scopes, graph: {...data.graph, records:part(data.graph.records)},
     profile:{...data.profile,bytes:part(data.profile.bytes)},
     records:{...mapParts({raw:rec.raw,starts:rec.starts,lengths:rec.lengths,blockIds:rec.blockIds,blockOffsets:rec.blockOffsets}),
-      columns:rec.columns.map(packColumn)},
+      ...(rec.flags && {flags:part(rec.flags)}), columns:rec.columns.map(packColumn)},
     index:{...index,docs:mapParts(docs),postings:mapParts(postings),slots:part(idx.slots),
       slotById:part(Uint32Array.from(idx.slotById.values())),
       lengths:part(Uint32Array.from(idx.lengths)),df:part(Uint32Array.from(idx.df))} }
@@ -56,8 +56,6 @@ export function packCacheParts(data) {
   head.writeUInt32LE(encoded.length);encoded.copy(head,4)
   return [head, ...blocks]
 }
-
-export const packCache = data => Buffer.concat(packCacheParts(data))
 
 export function unpackCache(body) {
   const size=body.readUInt32LE(0), start=Math.ceil((size+4)/8)*8

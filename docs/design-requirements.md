@@ -130,7 +130,7 @@
 ## 7. 变更流程
 
 1. 修改本文档（写清组件/尺寸/状态变化）。
-2. 改 `client.js`（样式与结构）。
+2. 改 `client-src/` 中的样式与结构，用 `node scripts/build-client.mjs` 生成 `client.js`。
 3. 用 `design-demos/` 或 `/tmp/dsh-memory-harness` 渲染截图，对照第 6 节。
 4. 通过后 touch `client.js` 走 HMR，让用户在真实页面确认。
 5. 把结果记入 `docs/verification.md`。

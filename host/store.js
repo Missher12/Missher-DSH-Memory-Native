@@ -33,6 +33,7 @@ import { authorityAppend, authorityIdentity, clearAuthorityIntent, prepareAuthor
 
 import { isValidProjectKey, scopePaths } from './paths.js'
 import { buildRecord, isValidMemoryId, nextRevision } from './records.js'
+import { newestRows } from './lexical-rebuild.js'
 import { CACHE_FILE, hotRecord, rememberAuthority } from './cache-records.js'
 import { atomicWritePrivate, syncDirectory, truncateFile, withFileLock, writeAll } from './persistence.js'
 import { createCompleteBackup } from './backup.js'
@@ -226,6 +227,9 @@ export class MemoryStore {
   #root
   #clock
   #scopes = new Map()
+  #views = new WeakMap()
+  #orderMetrics = { rustSorts:0, promoted:0, fallbacks:0 }
+  get orderMetrics() { return { ...this.#orderMetrics } }
   #meta
   #beforeWrite = null
   #onChange = null
@@ -265,6 +269,8 @@ export class MemoryStore {
   }
 
   #notifyChange(event) {
+    // Appends update or drop the view at commit, before notifying observers.
+    if (event.type !== 'upsert') this.#views.delete(event.state)
     this.#onChange?.(event)
     for (const listener of this.#changeListeners) {
       try { listener(event) } catch { /* Observers cannot interrupt a committed write. */ }
@@ -283,11 +289,13 @@ export class MemoryStore {
       state.file = paths.file
       state.aggregate = null
     }
+    this.#views = new WeakMap()
     this.#scopes = scopes
     return this
   }
 
   reset(keep = null) {
+    this.#views = new WeakMap()
     this.#scopes.clear()
     if (keep !== null) this.#scopes.set(keep.key, keep)
   }
@@ -358,13 +366,48 @@ export class MemoryStore {
     return this.#state(scope, projectKey).records.values()
   }
 
+  // Keep the ordering and partitions beside the loaded scope, never in its
+  // snapshot. Each row is an existing immutable revision, not a copy of its body.
+  #view(state) {
+    let view = this.#views.get(state)
+    if (!view) {
+      view = { revision: Symbol() }
+      this.#views.set(state, view)
+    }
+    return view
+  }
+
+  orderedView(scope, projectKey) {
+    const state = this.#state(scope, projectKey)
+    const view = this.#view(state)
+    view.rows ??= view.promoted ?? newestRows([...state.records.values()], row => hotRecord(row).updatedAt ?? 0, this.#orderMetrics)
+    return view
+  }
+
+  excerptView(projectKey) {
+    const state = this.#state('project', projectKey)
+    const view = this.#view(state)
+    if (view.rows || !state.records.shortlist) return this.orderedView('project', projectKey)
+    return view.excerpts ??= { revision:view.revision, rows:state.records.shortlist(true, undefined, this.#orderMetrics) }
+  }
+
   /** All loaded revisions of one scope, newest first. */
   list(scope, projectKey, options = {}) {
     const state = this.#state(scope, projectKey)
-    const includeDeleted = options.includeDeleted === true
-    return [...state.records.values()]
-      .filter((record) => includeDeleted || hotRecord(record).status !== 'deleted')
-      .sort((a, b) => (hotRecord(b).updatedAt ?? 0) - (hotRecord(a).updatedAt ?? 0))
+    const view = this.#view(state)
+    const limit = options.limit
+    if (!view.rows && state.records.shortlist && options.includeDeleted !== true &&
+        Number.isInteger(limit) && limit > 0 && limit <= 256) {
+      if (!view.recent || view.recent.limit < limit) {
+        view.recent = {limit, rows:state.records.shortlist(false, limit, this.#orderMetrics)}
+      }
+      return view.recent.rows.slice(0, limit)
+    }
+    this.orderedView(scope, projectKey)
+    const rows = options.includeDeleted === true ? view.rows
+      : view.visible ??= view.rows.filter(record => hotRecord(record).status !== 'deleted')
+    // Callers sort, splice and append to their own lists.
+    return rows.slice(0, options.limit)
   }
 
   /** Project keys that already have an authority file on disk. */
@@ -471,12 +514,32 @@ export class MemoryStore {
   }
 
   #acceptAppend({ state, changes, lines, bytes }) {
+    const ordered = this.#views.get(state)?.rows
+    this.#views.delete(state)
     for (let i = 0; i < changes.length; i++) {
       const change = changes[i]
       state.records.set(change.record.id, change.record)
       this.#adjustAggregate(state, change.previous, change.record)
       rememberAuthority(change.record, lines[i])
       state.lines += 1
+    }
+    // A strictly newer single revision can move to the front. Keep the prior
+    // snapshot intact. A tie, import, clock rewind or partial view sorts afresh.
+    if (ordered?.length >= 512 && changes.length === 1) {
+      const { record, previous } = changes[0]
+      if (Number.isFinite(record.updatedAt) && record.updatedAt > (hotRecord(ordered[0]).updatedAt ?? 0)) {
+        const at = previous ? ordered.indexOf(previous) : ordered.length
+        if (at >= 0) {
+          const rows = ordered.slice()
+          if (previous) {
+            rows.copyWithin(1, 0, at)
+            rows[0] = record
+          } else rows.unshift(record)
+          // Only repeat this work after a reader consumes the new order.
+          this.#views.set(state, { promoted:rows, revision:Symbol() })
+          this.#orderMetrics.promoted++
+        }
+      }
     }
     state.bytes += bytes.length
     state.stamp = fileStamp(state.file)
@@ -862,6 +925,7 @@ export class MemoryStore {
         } finally {
           try { unlinkSync(temp) } catch (error) { if (error?.code !== 'ENOENT') throw error }
         }
+        this.#views.delete(state)
         state.records.delete(id)
         this.#adjustAggregate(state, previous, undefined)
         state.lines = kept.length
