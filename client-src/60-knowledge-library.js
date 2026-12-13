@@ -110,7 +110,7 @@
             h(Select, { className: 'dsh-memory-select', value: draft.projectKey, 'aria-label': t('brief.project'),
               onChange: event => setDraft({ ...draft, projectKey: event.target.value }) },
               h('option', { value: '' }, t('brief.choose')),
-              [...new Set([...projectKeys, ...(draft.projectKey ? [draft.projectKey] : [])])].map(key => h('option', { key, value: key }, key)))) : null,
+              projectOptionsFor([...new Set([...projectKeys, ...(draft.projectKey ? [draft.projectKey] : [])])], t))) : null,
           h(Field, { label: t('library.bodyField'), wide: true, hint: t('library.bodyHint') },
             h('textarea', {
               className: 'dsh-memory-textarea dsh-memory-library-body',

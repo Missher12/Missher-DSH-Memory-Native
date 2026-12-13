@@ -202,12 +202,26 @@
       }, h('h3', { className: 'dsh-memory-modal-title', id: titleId }, title), children)
     }
 
+    function projectOptionsFor(keys, t) {
+      const names = keys.map(key => {
+        const name = key.replace(/-[0-9a-f]{12}$/, '')
+        return name === 'default-workspace' ? t('project.default') : name || key
+      })
+      const seen = new Set()
+      const duplicates = new Set()
+      for (const name of names) {
+        if (seen.has(name)) duplicates.add(name)
+        seen.add(name)
+      }
+      return keys.map((key, i) => h('option', { key, value: key, title: key }, duplicates.has(names[i]) ? key : names[i]))
+    }
+
     // Keep the menu in the browser top layer so scrolling containers cannot clip
     // it. Unlike an OS select popup, its bounds stay inside the settings dialog.
     function Select(props) {
       const { children, value, onChange, ...buttonProps } = props
       const options = React.Children.toArray(children).filter(React.isValidElement).map(child => ({
-        value: String(child.props.value), label: child.props.children, disabled: child.props.disabled === true,
+        value: String(child.props.value), label: child.props.children, title: child.props.title, disabled: child.props.disabled === true,
       }))
       const selected = options.findIndex(option => option.value === String(value))
       const [open, setOpen] = React.useState(false)
@@ -317,7 +331,7 @@
           'aria-label': buttonProps['aria-label'], onMouseDown: event => event.preventDefault(),
           onClick: event => event.preventDefault(),
         }, options.map((option, index) => h('div', {
-          key: option.value, id: id + '-' + index, role: 'option', className: 'dsh-memory-select-option',
+          key: option.value, id: id + '-' + index, role: 'option', title: option.title, className: 'dsh-memory-select-option',
           'aria-selected': index === selected, 'aria-disabled': option.disabled || undefined, 'data-active': index === active,
           onPointerMove: () => { if (!option.disabled) setActive(index) }, onClick: () => choose(index),
         }, h('span', { className: 'dsh-memory-select-mark', 'aria-hidden': true }, index === selected ? '✓' : ''), option.label))))

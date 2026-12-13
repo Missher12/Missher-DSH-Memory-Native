@@ -414,8 +414,8 @@
         setNotice('')
       }
       const filtering = query !== '' || status !== '' || kind !== '' || topic !== ''
-      const showMissingProject = !filtering && scope === 'project' && currentProjectKey === null &&
-        stats !== null && stats.total > 0
+      const hasMemories = stats?.total > 0
+      const showMissingProject = !filtering && scope === 'project' && currentProjectKey === null && hasMemories
 
       const sections = [
         { key: 'activity', views: ['activity'] },
@@ -457,21 +457,21 @@
         return h('div', { className: 'dsh-memory-root' }, pageTop,
           error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error) : null,
           stats ? h('div', { className: 'dsh-memory-activity-view' },
+            h(MemoryTotals, { stats, t, locale }),
             h('div', { className: 'dsh-memory-activity-overview' },
-              h(MemoryTotals, { stats, t, locale }),
               h(ContextUsage, { sessionId,
                 sample: activeSessionPanel === null ? null : { sessionId: activeSessionPanel.sessionId, usage: activeSessionPanel.usage },
-                enabled: (activeSessionPanel?.injectEnabled ?? stats.injectEnabled) && activeSessionPanel?.policy?.read !== false, preparing: sessionRunning === true, t, locale })),
-            h(MemoryStatus, { key:sessionId, call, sessionId, stats, sample:activeSessionPanel, refresh:refreshSessionPanel,
-              running:sessionRunning, t, locale, onSaved:load }),
-            h(ActivityTrends, { stats, activity: data?.activity, t, locale }),
+                enabled: (activeSessionPanel?.injectEnabled ?? stats.injectEnabled) && activeSessionPanel?.policy?.read !== false, preparing: sessionRunning === true, t, locale }),
+              h(MemoryStatus, { key: sessionId, call, sessionId, stats, sample: activeSessionPanel, refresh: refreshSessionPanel,
+                running: sessionRunning, t, locale, onSaved: load })),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
-              stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
-              h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
-              h(RecallReport, { report: activeSessionPanel?.report ?? null, t, locale, call, onSaved: reloadAfterRecallChange }),
               h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
-              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null)) : null)
+              h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
+              activeSessionPanel?.report ? h(RecallReport, { report: activeSessionPanel.report, t, locale, call, onSaved: reloadAfterRecallChange }) : null,
+              stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null,
+              stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
+              h(ActivityTrends, { stats, activity: data?.activity, t, locale }))) : null)
       }
 
       if (view === 'profile') {
@@ -663,7 +663,7 @@
               onChange: event => selectProject(event.target.value),
               'aria-label': t('filter.project'),
               title: currentProjectKey ?? '',
-            }, projectOptions.map(key => h('option', { key, value: key, title: key }, key)))) : null),
+            }, projectOptionsFor(projectOptions, t))) : null),
           h('div', { className: 'dsh-memory-filter-details', id: filterId, hidden: !filtersOpen },
             h(Field, { label: t('filter.status') },
             h(Select, {
@@ -728,10 +728,12 @@
         loading && data === null ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('list.loading')) : null,
         error !== '' || (loading && data === null) ? null : items.length === 0
           ? h('div', { className: 'dsh-memory-empty' },
-            h('p', { className: 'dsh-memory-empty-title' }, filtering ? t('list.noMatch') : t('list.empty.title')),
+            h('p', { className: 'dsh-memory-empty-title' }, filtering ? t('list.noMatch') : t(hasMemories ? 'list.empty.scope' : 'list.empty.title')),
             filtering || showMissingProject
               ? null
-              : h('p', { className: 'dsh-memory-empty-body' }, t('list.empty.body')),
+              : h('p', { className: 'dsh-memory-empty-body' }, hasMemories
+                ? t('list.empty.otherScopes', { count: stats.total.toLocaleString(locale) })
+                : t('list.empty.body')),
             showMissingProject ? h('p', { className: 'dsh-memory-empty-body' }, t('error.missingProject')) : null)
           : h('ul', { className: 'dsh-memory-list' },
             items.map((record) => {

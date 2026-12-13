@@ -47,6 +47,41 @@ test('every RPC forwards only to the matching method and propagates its error', 
   } finally { hooks.deregister() }
 })
 
+test('the settings slot reads optional status on both DSH hosts without touching a guarded property', t => {
+  let plugin, inject
+  const loader = { load(module) { plugin = module.factory(() => ({})) } }
+  runInNewContext(assembleClient(), { window: { __ModuleLoader__: loader } })
+  const current = { getSnapshot: () => ({ key: 'active' }), subscribe: () => () => {} }
+  const status = { getSnapshot: () => new Map([['active', { running: true }]]), subscribe: () => () => {} }
+  const services = {}
+  const dispose = plugin.apply({
+    get: key => services[key], effect: run => run(), locale: { register() {}, bind: () => id => id },
+    slots: { inject: (_, run) => run(), register(entry) { inject = entry.inject; return () => {} } },
+  })
+  t.after(dispose)
+  const guarded = new Proxy({ adapter: { current } }, {
+    get(target, key) {
+      if (key === 'sessionStatus') assert.fail('unregistered access to uiSession.sessionStatus')
+      return target[key]
+    },
+  })
+  for (const [session, separate, expected] of [
+    [guarded, status, status],
+    [guarded, undefined, null],
+    [{ adapter: { current }, sessionStatus: status }, undefined, status],
+    [undefined, undefined, null],
+    [guarded, {}, null],
+  ]) {
+    services.uiSession = session
+    services['uiSession.sessionStatus'] = separate
+    const props = inject()
+    assert.equal(props.sessionSource.getSnapshot()?.key, session ? 'active' : undefined)
+    assert.deepEqual(props.sessionStatusSource.getSnapshot(), expected?.getSnapshot() ?? null)
+    if (expected) assert.equal(props.sessionStatusSource, expected)
+    assert.equal(typeof props.sessionStatusSource.subscribe(() => {}), 'function')
+  }
+})
+
 function panelFixture(t) {
   let plugin, render, load, view
   const react={

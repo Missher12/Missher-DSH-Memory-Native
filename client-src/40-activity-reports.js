@@ -482,7 +482,7 @@
           h(Field, { label: t('brief.project') },
             h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setFilterTopic(''); setRelatedTo(null); setOffset(0) } },
               !project ? h('option', { value: '' }, t('brief.choose')) : null,
-              options.map(key => h('option', { key, value: key }, key)))),
+              projectOptionsFor(options, t))),
           !relatedTo && result?.directory?.length ? h(Field, { label: t('brief.topics') },
             h(Select, { className: 'dsh-memory-select', value: filterTopic, title: filterTopic, 'aria-label': t('brief.topics'),
               onChange: event => { setFilterTopic(event.target.value); setOffset(0) } },

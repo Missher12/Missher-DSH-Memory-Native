@@ -189,7 +189,7 @@
       return h('section',{className:'dsh-memory-insight'},
         h(InsightTabs,{items:['receipt','review','times','controls'].map(key=>[key,t('ins.'+key)]),value:section,change:setSection}),
         section==='receipt' ? policy?.read===false ? h('span',{className:'dsh-memory-muted'},t('ins.off')) :
-          report ? h(ReceiptMap,{key:report.at,report,usage:sample?.usage,t,locale}) : h('span',{className:'dsh-memory-muted'},t('recall.empty')) : null,
+          report ? h(ReceiptMap,{key:report.at,report,usage:sample?.usage,t,locale}) : h('span',{className:'dsh-memory-muted'},t('ins.empty')) : null,
         section==='receipt' && policy?.read!==false && sample?.usage?.nativeInstructions?.length ?
           h('p',{className:'dsh-memory-muted'},t('ins.native'),' · ',sample.usage.nativeInstructions.join(' · ')) : null,
         section==='receipt' && policy?.read!==false && sample?.usage?.appliedRules?.length ?

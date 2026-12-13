@@ -1,7 +1,5 @@
     const CSS = `
     /* The panel uses the host's controls, type and surface colors. */
-    :is([role="dialog"], dialog):has(.dsh-memory-root),
-    :is([role="dialog"], dialog) :has(.dsh-memory-root) { scrollbar-gutter: stable; }
 
     .dsh-memory-root {
       --memory-text: var(--dsw-alias-label-primary);
@@ -17,7 +15,7 @@
       --memory-control-height: 32px;
       --memory-control-column: minmax(112px, 46%);
       display: flex; flex-direction: column; gap: 16px;
-      max-width: 760px; min-width: 0; padding-bottom: 8px;
+      width: 100%; max-width: 760px; min-width: 0; padding-bottom: 8px;
       container-type: inline-size; color: var(--memory-text); font-size: 13px; line-height: 1.5;
     }
     .dsh-memory-page-top { display: grid; gap: 12px; min-width: 0; }
@@ -42,10 +40,18 @@
     .dsh-memory-detail { color: var(--memory-muted); font-size: 12px; overflow-wrap: anywhere; }
     .dsh-memory-empty { display: grid; gap: 6px; padding: 16px 0; border-top: 1px solid var(--memory-line); }
 
-    .dsh-memory-navigation { display: grid; gap: 8px; min-width: 0; }
+    .dsh-memory-navigation { display: grid; gap: 14px; min-width: 0; }
     .dsh-memory-view-tabs, .dsh-memory-subnav { display: flex; flex-wrap: wrap; align-items: stretch; min-width: 0; }
     .dsh-memory-view-tabs { gap: 4px 24px; border-bottom: 1px solid var(--memory-rule); }
-    .dsh-memory-subnav { gap: 4px; }
+    .dsh-memory-subnav {
+      gap: 3px; border-radius: 8px; padding: 3px;
+      background: color-mix(in srgb, var(--memory-hover) 76%, transparent);
+    }
+    .dsh-memory-subnav .dsh-memory-view-tab { flex: 1 1 auto; min-height: 30px; padding-inline: 8px; }
+    .dsh-memory-subnav .dsh-memory-view-tab[data-active="true"] {
+      background: var(--dsw-alias-bg-overlay, var(--memory-fill)); color: var(--memory-text); font-weight: 600;
+      box-shadow: 0 0 0 1px var(--memory-rule);
+    }
     .dsh-memory-view-tab, .dsh-memory-kind-tab, .dsh-memory-tabs button {
       min-height: var(--memory-control-height); border: 0; background: transparent; color: var(--memory-muted);
       padding: 4px 9px; border-radius: 6px; font: inherit; cursor: pointer;
@@ -54,7 +60,6 @@
     .dsh-memory-view-tabs .dsh-memory-view-tab[data-active="true"] {
       box-shadow: inset 0 -2px var(--memory-text); color: var(--memory-text);
     }
-    .dsh-memory-subnav .dsh-memory-view-tab[data-active="true"],
     .dsh-memory-kind-tab[data-active="true"],
     .dsh-memory-tabs button[aria-selected="true"] {
       background: var(--memory-hover); color: var(--memory-text); font-weight: 600;
@@ -169,10 +174,9 @@
     .dsh-memory-disclosure-head:hover { color: var(--memory-text); }
 
     /* Activity overview */
-    .dsh-memory-activity-view { display: grid; gap: 20px; min-width: 0; }
-    .dsh-memory-activity-overview { display: grid; gap: 13px; }
+    .dsh-memory-activity-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; min-width: 0; }
+    .dsh-memory-activity-overview { display: grid; gap: 10px; min-width: 0; }
     .dsh-memory-context-usage { display: grid; gap: 6px; min-width: 0; }
-    .dsh-memory-context-usage .dsh-memory-section-title { font-size: 13px; font-weight: 500; }
     .dsh-memory-context-usage-head, .dsh-memory-activity-head, .dsh-memory-trend-head {
       display: flex; align-items: baseline; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap;
     }
@@ -182,19 +186,18 @@
     .dsh-memory-context-usage-track { height: 5px; border-radius: 3px; overflow: hidden; background: var(--memory-line); }
     .dsh-memory-context-usage-track > span { display: block; height: 100%; border-radius: inherit; background: var(--memory-accent); }
     .dsh-memory-activity-totals {
-      display: grid; grid-auto-flow: column; grid-template-columns: minmax(0, 1.45fr);
-      grid-auto-columns: minmax(0, 1fr); gap: 8px 12px;
-      margin: 0; padding: 3px 0;
+      display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
+      margin: 0; padding-block: 3px 0; font-variant-numeric: tabular-nums;
     }
-    .dsh-memory-activity-totals > div { display: flex; flex-direction: column-reverse; justify-content: flex-start; min-width: 0; }
-    .dsh-memory-activity-totals > div + div { padding-left: 12px; border-left: 1px solid var(--memory-rule); }
+    .dsh-memory-activity-totals > div { display: grid; grid-template-rows: 1fr auto; gap: 4px; min-width: 0; }
+    .dsh-memory-activity-totals > div + div { padding-left: clamp(12px, 4cqi, 32px); border-left: 1px solid var(--memory-rule); }
     .dsh-memory-activity-totals dt { color: var(--memory-muted); font-size: 12px; overflow-wrap: anywhere; }
     .dsh-memory-activity-totals dd {
-      margin: 0; font-size: 18px; line-height: 1.24; font-weight: 550; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+      margin: 0; font-size: 24px; line-height: 1.2; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere;
     }
-    .dsh-memory-activity-totals [data-metric="total"] dd { font-size: 29px; font-weight: 600; letter-spacing: -.025em; }
-    .dsh-memory-trends-section { padding-top: 4px; border-top: 1px solid var(--memory-line); }
-    .dsh-memory-trends-section > summary { min-height: 32px; }
+    .dsh-memory-trends-section { border-top: 1px solid var(--memory-rule); }
+    .dsh-memory-trends-section > summary { min-height: 52px; flex-wrap: wrap; }
+    .dsh-memory-trends-section > summary > :first-child { margin-right: auto; }
     .dsh-memory-trends-body { display: grid; gap: 15px; padding-top: 5px; min-width: 0; }
     .dsh-memory-activity { min-width: 0; }
     .dsh-memory-activity-title, .dsh-memory-tabs, .dsh-memory-palette { display: flex; align-items: center; gap: 5px; }
@@ -274,10 +277,13 @@
     .dsh-memory-trend-legend i { width: 7px; height: 7px; border-radius: 2px; background: var(--memory-accent); }
     .dsh-memory-trend-legend em { color: var(--dsw-alias-state-warn-primary, var(--memory-text)); font-style: normal; }
     .dsh-memory-trend-facts { padding-top: 8px; border-top: 1px solid var(--memory-line); }
-    .dsh-memory-activity-operations { display: grid; }
-    .dsh-memory-activity-operations > h3 { margin-bottom: 8px; }
+    .dsh-memory-activity-operations { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .dsh-memory-activity-operations > h3 { margin-bottom: 6px; }
+    .dsh-memory-activity-operations .dsh-memory-activity-line:not(summary) { padding-inline-end: 18px; }
+    .dsh-memory-activity-line > .dsh-memory-muted { font-size: 13px; }
+    .dsh-memory-activity-overview > .dsh-memory-insight > .dsh-memory-muted:only-of-type { padding: 2px 0; }
     .dsh-memory-activity-line {
-      display: flex; align-items: center; gap: 6px 10px; min-height: 40px; box-sizing: border-box;
+      display: flex; align-items: center; gap: 6px 10px; min-height: 44px; box-sizing: border-box;
       padding: 4px 0; border-top: 1px solid var(--memory-rule); overflow-wrap: anywhere;
     }
     .dsh-memory-activity-label { margin-right: auto; font-weight: 500; min-width: 0; }
@@ -316,6 +322,7 @@
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px;
     }
     .dsh-memory-scope .dsh-memory-field { grid-template-columns: auto minmax(0, 1fr); }
+    .dsh-memory-scope .dsh-memory-field:only-child { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) var(--memory-control-column); }
     .dsh-memory-filter-details { padding: 4px 0; border-top: 1px solid var(--memory-rule); }
     .dsh-memory-filter-details .dsh-memory-field { padding: 4px 0; }
     .dsh-memory-filter-actions { display: flex; justify-content: flex-end; padding-top: 4px; }
@@ -525,15 +532,18 @@
     @container (max-width: 430px) {
       .dsh-memory-view-tabs { gap: 2px 14px; }
       .dsh-memory-row-foot { row-gap: 2px; }
-      .dsh-memory-activity-totals { column-gap: 8px; }
+      .dsh-memory-subnav .dsh-memory-view-tab { padding-inline: 4px; font-size: 12px; }
       .dsh-memory-activity-totals > div + div { padding-left: 8px; }
-      .dsh-memory-activity-totals [data-metric="total"] dd { font-size: 25px; }
+      .dsh-memory-activity-totals dd { font-size: 20px; }
       .dsh-memory-heatmap, .dsh-memory-heat-months { gap: 2px; }
       .dsh-memory-heat-months { font-size: 9px; }
       .dsh-memory-settings-row { gap: 4px 9px; }
     }
 
     @container (max-width: 350px) {
+      .dsh-memory-activity-totals { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+      .dsh-memory-activity-totals > div:nth-child(odd) { padding-left: 0; border: none; }
+      .dsh-memory-insight > .dsh-memory-subnav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .dsh-memory-scope { grid-template-columns: minmax(0, 1fr); }
       .dsh-memory-scope .dsh-memory-field { grid-template-columns: minmax(0, 1fr) var(--memory-control-column); }
     }

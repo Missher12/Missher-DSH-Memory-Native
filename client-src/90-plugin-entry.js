@@ -1,5 +1,18 @@
     const inject = ['slots', 'locale']
 
+    function sessionSources(ctx) {
+      const session = ctx.get('uiSession')
+      // DSH 0.3 provides a separate service. Requiring it would disable the
+      // panel on 0.2, where only the session object's own field exists.
+      const status = ctx.get('uiSession.sessionStatus') ??
+        (session && Object.hasOwn(session, 'sessionStatus') ? session.sessionStatus : null)
+      return {
+        sessionSource: session?.adapter?.current ?? EMPTY_SESSION_SOURCE,
+        sessionStatusSource: typeof status?.getSnapshot === 'function' && typeof status.subscribe === 'function'
+          ? status : EMPTY_SESSION_SOURCE,
+      }
+    }
+
     function apply(ctx) {
       let style = null
       try {
@@ -48,8 +61,7 @@
           t: ctx.locale.bind(NS),
           store: transport,
           locale: ctx.locale.snapshot?.active,
-          sessionSource: ctx.get('uiSession')?.adapter?.current ?? EMPTY_SESSION_SOURCE,
-          sessionStatusSource: ctx.get('uiSession')?.sessionStatus ?? EMPTY_SESSION_SOURCE,
+          ...sessionSources(ctx),
         }),
       }, MemoryPanel))
       return () => {

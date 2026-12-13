@@ -125,9 +125,13 @@
       const calls = stats.captureBudget?.used
       const storageNotice = stats.captureStorageState === 'checking' ? 'settings.captureStorageChecking'
         : stats.captureStorageState === 'unavailable' ? 'settings.captureStorageUnavailable' : null
-      const [open, setOpen] = React.useState(true)
+      const [open, setOpen] = React.useState(false)
+      const totals = stats.usage?.totals
+      const tokens = (totals?.injectTokens ?? 0) + (totals?.extractTokens ?? 0)
       return h('details', { className: 'dsh-memory-trends-section dsh-memory-disclosure', open, onToggle: event => setOpen(event.currentTarget.open) },
-        h('summary', { className: 'dsh-memory-disclosure-head dsh-memory-section-title' }, t('activity.trends')),
+        h('summary', { className: 'dsh-memory-disclosure-head' },
+          h('span', { className: 'dsh-memory-section-title' }, t('activity.trends')),
+          totals && !open ? h('span', { className: 'dsh-memory-muted' }, t('activity.usageSummary', { tokens: tokens.toLocaleString(locale) })) : null),
         open ? h('div', { className: 'dsh-memory-trends-body' },
           h(ActivityHeatmap, { activity, t, locale }),
           h(TokenTrend, { usage: stats.usage, t }),
