@@ -1,76 +1,84 @@
     function InsightTabs({ items, value, change }) {
-      return h('div', { className: 'dsh-memory-subnav' }, items.map(([id, name]) =>
+      return h('div', { className: 'dm-chips' }, items.map(([id, name]) =>
         h('button', { type: 'button', key: id, className: 'dsh-memory-view-tab', 'data-active': value === id,
           'aria-pressed': value === id, onClick: () => change(id) }, name)))
     }
 
-    function InsightPages({ offset, size, total, setOffset, t }) {
-      if (total <= size) return null
+    function InsightPages({ offset, size, total, setOffset, t, previous }) {
+      if (!offset && total <= size) return null
       return h('div', { className: 'dsh-memory-pager' },
         h('span', null, (offset + 1) + '–' + Math.min(offset + size, total) + ' / ' + total),
         h('div', { className: 'dsh-memory-pager-actions' },
           h('button', { type: 'button', className: 'dsh-memory-button', disabled: !offset,
-            onClick: () => setOffset(Math.max(0,offset-size)) }, t('pager.prev')),
+            onClick: () => setOffset(previous ?? Math.max(0,offset-size)) }, t('pager.prev')),
           h('button', { type: 'button', className: 'dsh-memory-button', disabled: offset+size >= total,
             onClick: () => setOffset(offset+size) }, t('pager.next'))))
     }
 
-    function ReceiptMap({ report, usage, t, locale }) {
-      const rows = report.questions ?? []
-      const [picked,setPicked] = React.useState(0)
-      const index = picked < rows.length ? picked : 0
-      const row = rows[index]
-      const offset = Math.floor(index/55)*55
-      const hits = q => new Set([...(q.hits ?? []), ...(q.injected ?? []), ...(q.notInjected ?? [])].map(e => e.id)).size
-      const state = q => q.answerCoverage === 'covered' ? 'match' : hits(q) ? 'check' : 'none'
-      const verified = rows.filter(q => q.injected?.some(item => item.verified === true)).length
-      const sent = ['requested','completed','unknown'].includes(report.providerState)
-      const prior = usage?.at > (report.contextUsage?.at ?? report.at)
-      const warning = ['failed','unknown','partial','budget-exhausted'].includes(report.completionState)
+    function receiptResults(rows, filter, term) {
       const counts = { match: 0, check: 0, none: 0 }
-      for (const q of rows) counts[state(q)]++
-      return h('div', { className: 'dsh-memory-insight' },
-        prior ? h('span',{className:'dsh-memory-muted'},t('ins.earlier')) : null,
-        h('div', { className: 'dsh-memory-pair dsh-memory-muted' },
-          h('span', null, Number.isFinite(report.at) ? formatTime(report.at,locale) : null,
-            report.actionCount ? ' · ' + t('ins.actions',{ count: report.actionCount }) : ''),
-          h('span', null, t('ins.omit',{ count: report.budgetOmitted?.length ?? 0 }), ' · ',
-            t(sent ? 'ins.sent' : 'ins.noCall'))),
-        warning ? h('div', { className: 'dsh-memory-error-text' }, t('recall.' + (report.completionState === 'budget-exhausted' ? 'budget' : report.completionState)),
-          report.reason ? ' · ' + report.reason : null) : null,
-        report.actionOnly ? h('span', { className:'dsh-memory-muted' }, t('ins.actionOnly')) : null,
-        row ? h(React.Fragment, null,
-          h('div', { className:'dsh-memory-pair' },
-            h('strong', null, t('ins.split', {count: rows.length})),
-            h('span', { className: 'dsh-memory-muted' }, t('ins.verified',{count:verified}))),
-          h('div', { className: 'dsh-memory-path', 'aria-live': 'polite' },
-            h('strong', null, t('ins.step', {count:index+1})), '  ',
-            t('ins.hit',{count:hits(row)}), '  ›  ', t('ins.added',{count:row.injected?.length ?? 0}), '  ›  ',
-            t('recall.answer.'+(row.answerCoverage ?? 'pending'))),
-          h('div', { className: 'dsh-memory-slots' },
-            rows.slice(offset,offset+55).map((q,i) => h('button', { type:'button', key:offset+i,
-              'data-result':state(q), 'aria-pressed':index === offset+i, title:q.query,
-              'aria-label': [t('ins.step',{count:offset+i+1}), t('recall.answer.'+(q.answerCoverage ?? 'pending'))].join(' · '),
-              onClick:()=>setPicked(offset+i) },offset+i+1))),
-          h('div', { className: 'dsh-memory-legend dsh-memory-muted' }, Object.keys(counts).map(key =>
-            h('span',{key},h('i',{'data-result':key}),t('ins.'+key), ' ', counts[key]))),
-          h(InsightPages,{offset,size:55,total:rows.length,setOffset:setPicked,t}),
-          h('details', { className: 'dsh-memory-brief-sources', key:index },
-            h('summary', null, row.query),
-            h('p',{className:'dsh-memory-muted'},t(report.budgetOmitted?.includes(row.query) ? 'ins.partial' :
-              row.injected?.length ? (row.detail==='project-handoff' ? 'brief.handoff' : 'ins.current') :
-                warning ? 'ins.blocked' : hits(row) ? 'ins.notChosen' : 'ins.notMatched')),
-            ...(row.injected ?? []).map((item,i) => h('div', {key:i},
-              h('blockquote',null,item.text),
-              h('div',{className:'dsh-memory-brief-meta'},[item.projectKey ?? (item.scope==='global'?t('library.scope.global'):null),
-                item.revision?'v'+item.revision:null,item.verified && item.sourceRefs?.some(ref=>ref.excerpt)?t('ins.proof'):t('recall.recordOnly')].filter(Boolean).join(' · ')),
-              (item.sourceRefs??[]).filter(ref=>ref.excerpt).map((ref,key)=>h('details',{key},
-                h('summary',null,[t('brief.sources'),ref.sessionId,Number.isFinite(ref.at)?formatTime(ref.at,locale):null].filter(Boolean).join(' · ')),
-                h('blockquote',null,ref.excerpt))))),
-            ...(row.notInjected??[]).map((item,i)=>h('p',{key:'n'+i,className:'dsh-memory-muted'},
-              [t('ins.notChosen'),item.projectKey,item.revision?'v'+item.revision:null,item.sourceRefs?.[0]?.sessionId].filter(Boolean).join(' · '))),
-            row.answerExcerpt ? h('p',null,t('recall.answer'),' · ',row.answerExcerpt) : h('span', {className:'dsh-memory-muted'}, t('recall.answer.'+(row.answerCoverage ?? 'pending'))))
-        ) : null)
+      const items = []
+      const needle = term.trim().toLowerCase()
+      const number = /^#?\d+$/.test(needle) ? Number(needle.replace('#', '')) : null
+      let verified = 0, added = 0, found = 0
+      rows.forEach((question, index) => {
+        const hits = new Set([...(question.hits ?? []), ...(question.injected ?? []),
+          ...(question.notInjected ?? [])].map(e => e.id)).size
+        const state = question.answerCoverage === 'covered' ? 'match' : hits ? 'check' : 'none'
+        counts[state]++
+        if (hits) found++
+        if (question.injected?.length) added++
+        if ([question.hits, question.injected, question.notInjected].some(group => group?.some(item => item.verified === true))) verified++
+        if (filter && state !== filter) return
+        if (number !== null ? index + 1 !== number : !String(question.query ?? '').toLowerCase().includes(needle)) return
+        items.push({ question, index, state, hits })
+      })
+      return { items, counts, verified, added, found }
+    }
+
+    function ReceiptBrowser({ report, usage, t, locale, warning, status, renderQuestion, children }) {
+      const [open, setOpen] = React.useState(false)
+      const [term, setTerm] = React.useState('')
+      const [filter, setFilter] = React.useState('')
+      const [offset, setOffset] = React.useState(0)
+      const rows = report.questions ?? []
+      const { items, counts, verified, added, found } = receiptResults(rows, filter, term)
+      const size = 5
+      const start = offset < items.length ? offset : 0
+      const prior = usage?.at > (report.contextUsage?.at ?? report.at)
+      const omitted = report.budgetOmitted?.length ?? 0
+      const title = status || (report.actionOnly ? t('ins.actionOnly')
+        : !rows.length ? t('recall.title')
+        : counts.none === rows.length ? t('recall.answer.no-evidence')
+        : t('recall.coverage', { covered: counts.match, total: report.total ?? rows.length }))
+      const filters = Object.keys(counts).filter(key => counts[key] > 0)
+      const notes = [Number.isFinite(report.at) && formatTime(report.at, locale),
+        report.actionCount > 0 && t('ins.actions', { count: report.actionCount }),
+        omitted > 0 && t('ins.omit', { count: omitted })].filter(Boolean)
+      return h('div', { className: 'dsh-memory-receipt' },
+        prior ? h('p', { className: 'dsh-memory-muted' }, t('ins.earlier')) : null,
+        h(Drill, { t, className: 'dsh-memory-disclosure', open, onChange: setOpen, title:t('ins.receipt') },
+          h('span', { className: 'dsh-memory-disclosure-head dsh-memory-receipt-summary' },
+            h('span', { className: 'dsh-memory-summary-copy' },
+              h('span',{className:'dm-recall-line'},h('span',null,t('recall.title')),
+                h('span', { className: warning ? 'dsh-memory-activity-warning' : 'dsh-memory-muted' }, title)),
+              notes.length ? h('span', { className: 'dsh-memory-muted' }, notes.join(' · ')) : null),
+            h('span', { className: 'dsh-memory-inspect' }, rows.length ? t('ins.split', { count: rows.length }) : t('ins.details'))),
+          open ? h('div', { className: 'dsh-memory-insight dsh-memory-receipt-body' },
+            children,
+            rows.length?h('p',{className:'dm-progress'},t('ui.range',{hits:found,verified,added,matches:counts.match})):null,
+            rows.length > size || filters.length > 1 || filter || term ? h('div', { className: 'dsh-memory-receipt-tools' },
+              rows.length > size || term ? h('input', { type: 'search', className: 'dsh-memory-input', value: term,
+                placeholder: t('ins.search'), 'aria-label': t('ins.search'),
+                onChange: e => { setTerm(e.target.value); setOffset(0) } }) : null,
+              filters.length > 1 || filter ? h(Choice, { t, chips:true, className: 'dsh-memory-select', value: filter,
+                'aria-label': t('ins.filter'), onChange: e => { setFilter(e.target.value); setOffset(0) } },
+                h('option', { value: '' }, t('ins.any') + ' · ' + rows.length),
+                filters.map(key => h('option', { key, value: key }, t('ins.' + key) + ' · ' + counts[key]))) : null) : null,
+            rows.length && !items.length ? h('p', { role: 'status', className: 'dsh-memory-muted' }, t('list.noMatch')) : null,
+            items.length ? h('ol', { className: 'dsh-memory-queries' },
+              items.slice(start, start + size).map(renderQuestion)) : null,
+            h(InsightPages, { offset: start, total: items.length, size, setOffset, t })) : null))
     }
 
     function ExtractionTimes({ stats, t }) {
@@ -111,6 +119,7 @@
       },[call,filter,revision])
       const [last,setLast] = React.useState(null)
       const [deferred,setDeferred] = React.useState([])
+      const rowKey=r=>JSON.stringify([r.projectKey,r.id])
       const members = r => data.items.filter(item=>item.conflictGroup===r.conflictGroup)
       const change = async (r,action)=>{
         setBusy(true)
@@ -131,7 +140,7 @@
         } catch(e) { setBusy(false);setError(messageOf(e)) }
       }
       const action = (label,onClick) => h('button',{type:'button',className:'dsh-memory-button',disabled:busy,onClick},t(label))
-      const choose = (key,label,groups,prefix) => h(SettingRow,{label:t(label)},()=>h(Select,{
+      const choose = (key,label,groups,prefix) => h(Field,{label:t(label)},h(Choice,{t,chips:true,
         className:'dsh-memory-select','aria-label':t(label),value:filter[key]??'',disabled:busy,
         onChange:event=>setFilter({...filter,offset:0,[key]:event.target.value})},
         h('option',{value:''},t('ins.any')),Object.entries(groups).map(([k,n])=>h('option',{key:k,value:k},t(prefix+k)+' · '+n))))
@@ -143,7 +152,7 @@
         data ? h(React.Fragment,null,
           h(InsightTabs,{items:[['candidate',data.candidates],['conflict',data.conflicts],['duplicate',data.duplicates],['expired',data.expired]]
             .map(([k,n])=>[k,t('ins.'+k)+' '+n]),value:filter.reason,change:reason=>{if(!busy)setFilter({reason,offset:0})}}),
-          filter.reason==='candidate' ? h('div',null,
+          filter.reason==='candidate' ? h('div',{className:'dm-review-filters'},
             h('div',{className:'dsh-memory-age'},data.ages.map((n,i)=>h('div',{key:i},
               h('span',{className:'dsh-memory-muted'},t('ins.age'+i)),h('strong',null,n),
               h('div',{className:'dsh-memory-tick',style:{width:(100*n/Math.max(...data.ages,1))+'%'}})))),
@@ -151,15 +160,15 @@
             choose('kind','ins.kind',data.byKind,'kind.'),choose('origin','ins.origin',data.bySource,'ins.')) : null,
           h('span',{className:'dsh-memory-muted'},t('ins.reviewHint')),
           busy ? h('div',{role:'status'},t('list.loading')) : data.total ?
-          h('ul',{className:'dsh-memory-history'},data.items.map(r=>h('li',{className:'dsh-memory-history-item',key:r.id},
-            h('div',{className:'dsh-memory-brief-meta'},[r.conflictGroup ? t('ins.group',{number:r.conflictGroup}) : null,
-              r.projectKey??t('library.scope.global'),r.topic,t('kind.'+r.kind),t('ins.'+r.origin),
+          h('ul',{className:'dsh-memory-history'},data.items.map(r=>h('li',{className:'dsh-memory-history-item',key:JSON.stringify([r.projectKey,r.id])},
+            h('div',{className:'dsh-memory-brief-meta',title:r.projectKey},[r.conflictGroup ? t('ins.group',{number:r.conflictGroup}) : null,
+              r.projectKey ? projectName(r.projectKey,t) : t('library.scope.global'),r.topic,t('kind.'+r.kind),t('ins.'+r.origin),
               t('status.'+r.status),formatTime(r.updatedAt,locale)].filter(Boolean).join(' · ')),
             h('p',{className:'dsh-memory-history-content'},r.content),
-            r.original ? h('details',{className:'dsh-memory-brief-sources'},h('summary',null,t('brief.sources')),
+            r.original ? h(Drill,{t,className:'dsh-memory-brief-sources'},h('span',null,t('brief.sources')),
               h('blockquote',null,r.original.excerpt), h('span',{className:'dsh-memory-muted'},r.original.sessionId))
               : h('span',{className:'dsh-memory-muted'},t('recall.recordOnly')),
-            deferred.includes(r.id) ? h('div',{className:'dsh-memory-pair'},t('ins.deferred'),action('ins.undo',()=>setDeferred(deferred.filter(id=>id!==r.id)))) :
+            deferred.includes(rowKey(r)) ? h('div',{className:'dsh-memory-pair'},t('ins.deferred'),action('ins.undo',()=>setDeferred(deferred.filter(id=>id!==rowKey(r))))) :
             h('div',{className:'dsh-memory-pager-actions',style:{flexWrap:'wrap'}},
               filter.reason==='conflict' && members(r).length>1 ?
                 h('button',{type:'button',className:'dsh-memory-button',disabled:busy,onClick:()=>change(r,'adopt')},
@@ -168,14 +177,14 @@
                   action('ins.new',()=>change(r,'approve')):null,
               sessionId && projectKey && !running && r.origin==='user' && (r.scope==='global'||r.projectKey===projectKey) &&
                 !(r.validTo && r.validTo<=Date.now()) ? action('ins.one',()=>change(r,'once')) : null,
-              action('ins.later',()=>setDeferred([...deferred,r.id])),
+              action('ins.later',()=>setDeferred([...deferred,rowKey(r)])),
               action('ins.historyOnly',()=>change(r,'archive')))))) : h('p',{className:'dsh-memory-muted'},t('ins.clean')),
-          h(InsightPages,{offset:data.offset,size:12,total:data.total,setOffset:offset=>{if(!busy)setFilter({...filter,offset})},t}))
+          h(InsightPages,{offset:data.offset,size:data.pageSize||12,previous:data.previousOffset,total:data.total,setOffset:offset=>{if(!busy)setFilter({...filter,offset})},t}))
           : busy ? h('span',{role:'status'},t('list.loading')) : null)
     }
 
-    function MemoryStatus({ call, sessionId, stats, sample, refresh, running, t, locale, onSaved }) {
-      const [section,setSection] = React.useState('receipt')
+    function MemoryStatus({ call, sessionId, stats, sample, refresh, running, t, locale, onSaved, onRecallChange }) {
+      const [section,setSection] = React.useState(null)
       const [saving,setSaving] = React.useState(false)
       const [error,setError] = React.useState('')
       const policy=sample?.policy
@@ -187,14 +196,18 @@
       }
       const report = sample?.report
       return h('section',{className:'dsh-memory-insight'},
-        h(InsightTabs,{items:['receipt','review','times','controls'].map(key=>[key,t('ins.'+key)]),value:section,change:setSection}),
-        section==='receipt' ? policy?.read===false ? h('span',{className:'dsh-memory-muted'},t('ins.off')) :
-          report ? h(ReceiptMap,{key:report.at,report,usage:sample?.usage,t,locale}) : h('span',{className:'dsh-memory-muted'},t('ins.empty')) : null,
-        section==='receipt' && policy?.read!==false && sample?.usage?.nativeInstructions?.length ?
+        h('div',{className:'dm-group dm-operations'},
+          ['review','times','controls'].map(id=>h('button',{key:id,type:'button',className:'dm-link',onClick:()=>setSection(id)},
+            h('span',null,t('ins.'+id)),h(Chevron)))),
+
+        !section ? policy?.read===false ? h('span',{className:'dsh-memory-muted'},t('ins.off')) :
+          report ? h(RecallReport,{key:report.at,report,usage:sample?.usage,t,locale,call,onSaved:onRecallChange}) : h('span',{className:'dsh-memory-muted'},t(sessionId&&!sample?'ui.waiting':'ins.empty')) : null,
+        !section && policy?.read!==false && sample?.usage?.nativeInstructions?.length ?
           h('p',{className:'dsh-memory-muted'},t('ins.native'),' · ',sample.usage.nativeInstructions.join(' · ')) : null,
-        section==='receipt' && policy?.read!==false && sample?.usage?.appliedRules?.length ?
+        !section && policy?.read!==false && sample?.usage?.appliedRules?.length ?
           h('p',{className:'dsh-memory-muted'},t('ins.inherited'),' · ',
             sample.usage.appliedRules.map(rule=>t('brief.'+rule.mode)+' v'+rule.revision).join(' · ')) : null,
+        section?h(Page,{t,title:t('ins.'+section),onClose:()=>setSection(null),busy:saving},
         section==='review' ? h(ReviewList,{call,t,locale,onSaved,sessionId,projectKey:stats?.currentProjectKey,running}) : null,
         section==='times' ? h(ExtractionTimes,{stats,t}) : null,
         section==='controls' ? !policy || policy.unavailable ? h('span',{className:'dsh-memory-muted'},t('ins.noSession')) :
@@ -204,5 +217,5 @@
                 'aria-label':t('ins.'+key),'aria-describedby':description,disabled:saving||running===true,
                 onClick:()=>toggle(key)},h('span',{className:'dsh-memory-switch-knob'})))),
             h('p',{className:'dsh-memory-muted'},t(running?'ins.running':'ins.scope')),
-            error?h('p',{role:'alert',className:'dsh-memory-error-text'},error):null) : null)
+            error?h('p',{role:'alert',className:'dsh-memory-error-text'},error):null) : null):null)
     }

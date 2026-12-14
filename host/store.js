@@ -814,8 +814,8 @@ export class MemoryStore {
   }
 
   /** Soft-delete one record (writes a tombstone revision). */
-  remove(id, scopes) {
-    return this.update(id, { status: 'deleted' }, scopes)
+  remove(id, scopes, expectedRevision) {
+    return this.update(id, { status: 'deleted' }, scopes, { expectedRevision })
   }
 
   /** Rewrite one authority file with only the latest revision per id (locked, re-reads first). */
@@ -882,7 +882,7 @@ export class MemoryStore {
   }
 
   /** Physically remove every revision of one record (used by the recycle bin). */
-  purge(id, scopes) {
+  purge(id, scopes, { requireDeleted = false, expectedRevision } = {}) {
     this.#beforeWrite?.()
     for (const { scope, projectKey } of scopes) {
       const state = this.#state(scope, projectKey)
@@ -890,6 +890,10 @@ export class MemoryStore {
         this.#refreshState(state)
         const previous = state.records.get(id)
         if (!previous) return null
+        if ((requireDeleted && previous.status !== 'deleted') ||
+            (expectedRevision !== undefined && previous.revision !== expectedRevision)) {
+          throw new Error('这条记忆已修改，请刷新后再确认。')
+        }
         const history = readJsonl(state.file, this.#root).records
         const kept = history.filter(record => record.id !== id)
         const removed = history.filter(record => record.id === id)

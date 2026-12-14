@@ -10,7 +10,13 @@
       const [conflict, setConflict] = React.useState(false)
       const [notice, setNotice] = React.useState('')
 
+      const noteRequest=React.useRef(0)
+      const originalDraft=React.useRef(null)
+      const cancel=()=>{
+        if (!draft || JSON.stringify(draft)===originalDraft.current || window.confirm(t('ui.ask'))) close()
+      }
       const close = () => {
+        noteRequest.current++
         setEditing(false)
         setNote(null)
         setDraft(null)
@@ -21,6 +27,7 @@
 
       const loadNote = async (file) => {
         if (call === null) return
+        const request=++noteRequest.current
         setEditing(true)
         setOpening(true)
         setNoteError('')
@@ -28,19 +35,23 @@
         setNotice('')
         try {
           const next = await call('knowledgeNote', { file })
+          if (request!==noteRequest.current) return
           setNote(next)
-          setDraft({
+          const loaded={
             title: next.title ?? '',
             topic: next.topic ?? '',
             tags: (Array.isArray(next.tags) ? next.tags : []).join(', '),
             body: next.body ?? '',
             scope: next.scope ?? 'unbound',
             projectKey: next.projectKey ?? '',
-          })
+          }
+          originalDraft.current=JSON.stringify(loaded)
+          setDraft(loaded)
         } catch (failure) {
+          if (request!==noteRequest.current) return
           setNoteError(t('library.openFailed', { reason: messageOf(failure) }))
         } finally {
-          setOpening(false)
+          if (request===noteRequest.current) setOpening(false)
         }
       }
 
@@ -79,7 +90,7 @@
 
       const editor = draft === null
         ? null
-        : h('form', { className: 'dsh-memory-form', onSubmit: save },
+        : h('fieldset',{className:'dm-editor',disabled:saving},h('form', { className: 'dsh-memory-form', onSubmit: save },
           conflict ? h('p', { className: 'dsh-memory-library-conflict', role: 'alert' }, t('library.conflict')) : null,
           h(Field, { label: t('library.titleField') },
             h('input', {
@@ -103,17 +114,17 @@
               onChange: (event) => setDraft({ ...draft, tags: event.target.value }),
             })),
           h(Field, { label: t('library.recallScope'), hint: t('library.scopeHint') },
-            h(Select, { className: 'dsh-memory-select', value: draft.scope, 'aria-label': t('library.recallScope'),
+            h(Choice, { t, className: 'dsh-memory-select', value: draft.scope, 'aria-label': t('library.recallScope'),
               onChange: event => setDraft({ ...draft, scope: event.target.value, projectKey: event.target.value === 'project' ? draft.projectKey : '' }) },
               ['unbound','project','global'].map(scope => h('option', { key: scope, value: scope }, t('library.scope.' + scope))))),
           draft.scope === 'project' ? h(Field, { label: t('brief.project') },
-            h(Select, { className: 'dsh-memory-select', value: draft.projectKey, 'aria-label': t('brief.project'),
+            h(Choice, { t, list:true, className: 'dsh-memory-select', value: draft.projectKey, 'aria-label': t('brief.project'),
               onChange: event => setDraft({ ...draft, projectKey: event.target.value }) },
               h('option', { value: '' }, t('brief.choose')),
               projectOptionsFor([...new Set([...projectKeys, ...(draft.projectKey ? [draft.projectKey] : [])])], t))) : null,
           h(Field, { label: t('library.bodyField'), wide: true, hint: t('library.bodyHint') },
-            h('textarea', {
-              className: 'dsh-memory-textarea dsh-memory-library-body',
+            h(GrowingText, {
+              className: 'dsh-memory-textarea dsh-memory-library-body', 'aria-label':t('library.bodyField'),
               rows: 10,
               value: draft.body,
               onChange: (event) => setDraft({ ...draft, body: event.target.value }),
@@ -121,18 +132,18 @@
           noteError === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, noteError),
           h('div', { className: 'dsh-memory-modal-actions' },
             conflict
-              ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => loadNote(note.file), disabled: saving }, t('library.reload'))
+              ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { if(window.confirm(t('ui.ask'))) void loadNote(note.file) }, disabled: saving }, t('library.reload'))
               : null,
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: close, disabled: saving }, t('actions.cancel')),
+            h('button', { type: 'button', className: 'dsh-memory-button', onClick: cancel, disabled: saving }, t('actions.cancel')),
             h('button', {
               type: 'submit',
               className: 'dsh-memory-button',
               'data-primary': 'true',
               disabled: saving || draft.title.trim() === '' || (draft.scope === 'project' && !draft.projectKey),
-            }, saving ? t('library.saving') : t('actions.save'))))
+            }, saving ? t('library.saving') : t('actions.save')))))
 
       const modal = editing
-        ? h(PanelDialog, { title: t('library.editorTitle'), onClose: close, busy: saving },
+        ? h(Page, { t, title: t('library.editorTitle'), onClose: cancel, busy: saving },
           note === null ? null : h('p', { className: 'dsh-memory-library-file' }, note.file),
           opening
             ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('library.loading'))
@@ -140,13 +151,12 @@
               ? h('div', null,
                 noteError === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, noteError),
                 h('div', { className: 'dsh-memory-modal-actions' },
-                  h('button', { type: 'button', className: 'dsh-memory-button', onClick: close }, t('actions.cancel'))))
+                  h('button', { type: 'button', className: 'dsh-memory-button', onClick: cancel }, t('actions.cancel'))))
               : editor)
         : null
 
       return h('section', { className: 'dsh-memory-library' },
         h('div', { className: 'dsh-memory-section-head' },
-          h('h3', { className: 'dsh-memory-section-title' }, t('library.title')),
           h('span', { className: 'dsh-memory-list-total' }, t('library.total', { count: String(notes.length) }))),
         notice === '' ? null : h('p', { className: 'dsh-memory-library-notice', role: 'status' }, notice),
         loading
@@ -154,7 +164,9 @@
           : error !== ''
             ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, t('library.failed', { reason: error }))
             : notes.length === 0
-              ? h('p', { className: 'dsh-memory-muted' }, t('library.empty'))
+              ? h('div', { className: 'dsh-memory-empty' },
+                h('p', { className: 'dsh-memory-muted' }, t('library.empty')),
+                h('button', { type: 'button', className: 'dsh-memory-button', onClick: props.onConfigure }, t('library.configure')))
               : h('ul', { className: 'dsh-memory-history' }, notes.map((note) => h('li', { key: note.file, className: 'dsh-memory-history-item' },
                 h('button', {
                   type: 'button',
@@ -187,18 +199,22 @@
         }
       }, [])
 
+      const cancel=()=>{
+        if (content===record.content && tags===(record.tags??[]).join(', ') && pinned===!!record.pinned &&
+            status===(EDITABLE_STATUSES.includes(record.status)?record.status:'archived') || window.confirm(t('ui.ask'))) onCancel()
+      }
       const submit = (event) => {
         event.preventDefault()
         if (busy) return
         const nextTags = tags.split(/[,\uFF0C]/u).map((tag) => tag.trim()).filter((tag) => tag !== '')
-        onSave({ content: content.trim(), tags: nextTags, status, pinned })
+        onSave({content:content.trim(),tags:nextTags,pinned,...(record.status==='superseded'&&status==='archived'?{}:{status})})
       }
 
-      return h(PanelDialog, { title: t('edit.title'), onClose: onCancel, busy },
-        h('form', { className: 'dsh-memory-form', onSubmit: submit },
+      return h(Page, { t, title: t('edit.title'), onClose: cancel, busy },
+        h('fieldset',{className:'dm-editor',disabled:busy},h('form', { className: 'dsh-memory-form', onSubmit: submit },
           h(Field, { label: t('edit.content'), wide: true },
-            h('textarea', {
-              ref: contentRef,
+            h(GrowingText, {
+              focusRef: contentRef, 'aria-label':t('edit.content'),
               className: 'dsh-memory-textarea',
               value: content,
               rows: 5,
@@ -213,7 +229,7 @@
               placeholder: t('edit.tagsHint'),
             })),
           h(Field, { label: t('edit.status') },
-            h(Select, {
+            h(Choice, { t,
               className: 'dsh-memory-select',
               value: status,
               'aria-label': t('edit.status'),
@@ -228,13 +244,13 @@
             h('span', null, t('edit.pinned'))),
           error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, t('edit.error', { message: error })),
           h('div', { className: 'dsh-memory-modal-actions' },
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: onCancel, disabled: busy }, t('actions.cancel')),
+            h('button', { type: 'button', className: 'dsh-memory-button', onClick: cancel, disabled: busy }, t('actions.cancel')),
             h('button', {
               type: 'submit',
               className: 'dsh-memory-button',
               'data-primary': 'true',
               disabled: busy || content.trim() === '',
-            }, busy ? t('actions.saving') : t('actions.save')))))
+            }, busy ? t('actions.saving') : t('actions.save'))))))
     }
 
     /** Character-level change summary between two revisions. */

@@ -131,11 +131,12 @@
 
     function MemoryTotals({ stats, t, locale }) {
       const counts = ['total', 'active', 'candidate', 'projects']
-      return h('dl', { className: 'dsh-memory-activity-totals' },
-        counts.filter(key => key !== 'candidate' || stats.candidate > 0).map(key =>
+      return h('section',{className:'dm-metrics','aria-label':t('ui.all')},
+        h('dl', { className: 'dsh-memory-activity-totals' },
+        counts.map(key =>
           h('div', { key, 'data-metric': key },
             h('dt', null, t('stats.' + key)),
-            h('dd', null, stats[key].toLocaleString(locale || undefined)))))
+            h('dd', null, (stats[key] ?? 0).toLocaleString(locale || undefined))))))
     }
 
     function ActivityHeading({ title, value, warning = false }) {
@@ -145,77 +146,34 @@
       ]
     }
 
-    function ActivityDisclosure({ title, value, warning, children, focusRef, initialOpen }) {
+    function ActivityDisclosure({ t, title, value, warning, children, focusRef, open, onChange }) {
       const attrs = { className: 'dsh-memory-activity-disclosure dsh-memory-disclosure' }
       const heading = h(ActivityHeading, { title, value, warning })
       if (children == null) return h('div', { className: 'dsh-memory-activity-line' }, heading)
-      return h('details', { ...attrs, ref: focusRef, open: initialOpen },
-        h('summary', { className: 'dsh-memory-activity-line dsh-memory-disclosure-head' }, heading),
+      return h(Drill, { t, ...attrs, triggerRef: focusRef, title, open, onChange },
+        h('span', { className: 'dsh-memory-activity-line dsh-memory-disclosure-head' }, heading),
         h('div', { className: 'dsh-memory-activity-details' }, children))
     }
 
-    function PalettePicker(props) {
-      const { color, onColor, t } = props
-      const [open, setOpen] = React.useState(false)
-      const rootRef = React.useRef(null)
-      React.useEffect(() => {
-        if (!open) return undefined
-        const onPointerDown = (event) => {
-          if (rootRef.current !== null && !rootRef.current.contains(event.target)) setOpen(false)
-        }
-        const onKeyDown = (event) => {
-          if (event.key === 'Escape') setOpen(false)
-        }
-        document.addEventListener('mousedown', onPointerDown)
-        document.addEventListener('keydown', onKeyDown)
-        return () => {
-          document.removeEventListener('mousedown', onPointerDown)
-          document.removeEventListener('keydown', onKeyDown)
-        }
-      }, [open])
-      return h('div', { className: 'dsh-memory-palette', ref: rootRef },
-        h('button', {
-          type: 'button',
-          className: 'dsh-memory-palette-trigger',
-          'aria-label': t('activity.colorMenu'),
-          'aria-expanded': open,
-          'aria-haspopup': 'listbox',
-          onClick: () => setOpen((value) => !value),
-          title: t('activity.colorMenu'),
-        },
-        h('span', { className: 'dsh-memory-palette-swatch', 'aria-hidden': true,
-          style: { '--dsh-memory-swatch': color === '' ? 'var(--memory-accent)' : color } },
-          h('i', null), h('i', null), h('i', null))),
-        open ? h('div', { className: 'dsh-memory-palette-menu', role: 'listbox', 'aria-label': t('activity.colorMenu') },
-          PALETTE_PRESETS.map((preset) => h('button', {
-            key: preset.key,
-            type: 'button',
-            role: 'option',
-            'aria-selected': preset.value === color,
-            className: 'dsh-memory-palette-option',
-            onClick: () => {
-              onColor(preset.value)
-              setOpen(false)
-            },
-          },
-          preset.value === '' ? h('span', { className: 'dsh-memory-palette-theme' }, '\u25d1') : h('i', { className: 'dsh-memory-palette-dot', style: { background: preset.value } }),
-          t('activity.' + preset.key))),
-          h('label', { className: 'dsh-memory-palette-option' },
-            h('input', {
-              type: 'color',
-              className: 'dsh-memory-color-input',
-              value: color === '' ? '#2f6df6' : color,
-              onChange: (event) => onColor(event.target.value),
-            }),
-            t('activity.customColor'))) : null)
+    function PalettePicker({ color, onColor, t }) {
+      const custom = !PALETTE_PRESETS.some(item=>item.value===color)
+      return h('div',{className:'dm-seg dm-palette','aria-label':t('activity.colorMenu'),role:'radiogroup',onKeyDown:radioKeys},
+        PALETTE_PRESETS.map(({value,key})=>h('button',{key,type:'button',role:'radio',
+          'aria-label':t('activity.'+key),title:t('activity.'+key),'aria-checked':value===color,
+          tabIndex:value===color || (custom && !value) ? 0 : -1,onClick:()=>onColor(value)},
+          h('i',{style:{background:value||'var(--memory-accent)'}}))),
+        h('span',{className:'dm-divider'}),
+        h('label',{className:'dm-custom','data-selected':custom,title:t('activity.customColor')},
+          custom?h('i',{style:{background:color}}):'+',
+          h('input',{type:'color','aria-label':t('activity.customColor'),value:color||PALETTE_PRESETS[2].value,
+            onChange:event=>onColor(event.target.value)})))
     }
 
     function ActivityHeatmap(props) {
       const { activity, t, locale } = props
       const [mode, setMode] = React.useState('daily')
       const [color, setColor] = React.useState(readPalette)
-      const [tooltip, setTooltip] = React.useState(null)
-      const stageRef = React.useRef(null)
+      const [hovered, setHovered] = React.useState(null)
       const counts = new Map()
       const days = activity !== null && activity !== undefined && Array.isArray(activity.days) ? activity.days : []
       for (const day of days) {
@@ -238,41 +196,28 @@
         const sunday = new Date(firstCell.key + 'T00:00:00')
         labels.push({ week, text: monthShort(sunday, locale) })
       }
-      const showTooltip = (event, column, cell) => {
-        const stage = stageRef.current
-        if (stage === null) return
-        const rect = event.currentTarget.getBoundingClientRect()
-        const stageRect = stage.getBoundingClientRect()
-        const text = column.tip === null || column.tip === undefined
-          ? t('activity.cell', { date: cell.key, count: String(cell.count) })
-          : column.tip
-        const maxWidth = Math.min(240, stageRect.width - 16)
-        const half = maxWidth / 2
-        const center = rect.left - stageRect.left + rect.width / 2
-        const x = stageRect.width > maxWidth + 16
-          ? Math.min(Math.max(center, 8 + half), stageRect.width - 8 - half)
-          : stageRect.width / 2
-        const above = rect.top - stageRect.top > 34
-        const top = above ? rect.top - stageRect.top - 28 : rect.bottom - stageRect.top + 6
-        setTooltip({ x, top, text })
-      }
-      return h('section', { className: 'dsh-memory-activity', 'aria-label': t('activity.title'), style: { '--dsh-memory-particle-color': color === '' ? 'var(--dsw-alias-state-business-primary, #2f6df6)' : color } },
+      const currentPalette = PALETTE_PRESETS.find(item => item.value === color)
+      const summary = t('ui.recent', { scope: activity?.scope === 'global' ? t('filter.scope.global') :
+        activity?.projectKey ? projectName(activity.projectKey, t) : t('filter.scope.project') })
+      const describe = (column, cell) => column.tip ?? t('activity.cell', { date: cell.key, count: String(cell.count) })
+      return h('section', { className: 'dsh-memory-activity', 'aria-label': t('activity.title'), style: { '--dsh-memory-particle-color': color || 'var(--memory-accent)' } },
         h('div', { className: 'dsh-memory-activity-head' },
           h('div', { className: 'dsh-memory-activity-title' },
             h('h3', null, t('activity.title')),
-            h(PalettePicker, { color, onColor: (next) => { setColor(next); writePalette(next) }, t })),
-          h('div', { className: 'dsh-memory-tabs', role: 'tablist', 'aria-label': t('activity.title') },
+            h('span',{className:'dsh-memory-muted'},currentPalette ? t('activity.'+currentPalette.key) : color)),
+          h(PalettePicker, { color, onColor: (next) => { setColor(next); writePalette(next) }, t }),
+          h('div', { className: 'dm-seg dm-period',onKeyDown:radioKeys, role: 'radiogroup', 'aria-label': t('activity.title') },
             HEAT_MODES.map((item) => h('button', {
               key: item,
               type: 'button',
-              role: 'tab',
-              'aria-selected': mode === item,
-              onClick: () => setMode(item),
+              role: 'radio',
+              'aria-checked': mode === item,tabIndex:mode===item?0:-1,
+              onClick: () => { setHovered(null); setMode(item) },
             }, t('activity.mode.' + item))))),
         weeks.length === 0
-          ? h('p', { className: 'dsh-memory-heat-empty dsh-memory-help' }, t('activity.sparseHint'))
+          ? h('p', { className: 'dsh-memory-heat-empty dsh-memory-help' }, summary, ' · ', t('activity.sparseHint'))
           : h(React.Fragment, null,
-            h('div', { className: 'dsh-memory-heatmap-stage', ref: stageRef },
+            h('div', { className: 'dsh-memory-heatmap-stage',onMouseLeave:()=>setHovered(null) },
               h('div', { className: 'dsh-memory-heatmap' },
                 weeks.map((column, week) => column.cells.map((cell, row) => (cell === null
                   ? h('span', { key: week + ':' + row, className: 'dsh-memory-heat-cell', 'data-level': '0', 'data-future': 'true' })
@@ -280,13 +225,16 @@
                     key: week + ':' + row,
                     className: 'dsh-memory-heat-cell',
                     'data-level': String(cell.level),
-                    onMouseEnter: (event) => showTooltip(event, column, cell),
-                    onMouseLeave: () => setTooltip(null),
-                    'aria-label': t('activity.cell', { date: cell.key, count: String(cell.count) }),
-                  }))))),
-              tooltip === null ? null : h('div', { className: 'dsh-memory-heat-tooltip', style: { left: tooltip.x, top: tooltip.top } }, tooltip.text)),
+                    onMouseEnter: () => setHovered(describe(column, cell)),
+                    'aria-label': describe(column, cell),
+                  })))))),
             h('div', { className: 'dsh-memory-heat-months' },
-              labels.map((label) => h('span', { key: label.week, style: { gridColumn: String(label.week + 1) } }, label.text)))))
+              labels.map((label) => h('span', { key: label.week, style: { gridColumn: String(Math.max(3,Math.min(51,label.week + 1))) } }, label.text))),
+            h('div',{className:'dm-heat-caption'},
+              h('span',{className:'dsh-memory-muted'},hovered || summary),
+              h('span',{className:'dm-legend','aria-hidden':true},t('activity.less'),
+                [0,1,2,3,4,5].map(level=>h('i',{className:'dsh-memory-heat-cell', key:level,'data-level':level})),
+                t('activity.more')))))
     }
 
     function ContextUsage({ sessionId, sample, enabled, preparing, t, locale }) {
@@ -308,55 +256,54 @@
           amount === null
             ? h('span', { className: 'dsh-memory-muted' }, detail)
             : h('span', { className: 'dsh-memory-context-usage-amount', title: formatTime(usage.at, locale) }, amount)),
-        !hasUsage || usage.budget === 0 ? null : h('div', {
+        !hasUsage || value === 0 ? null : h('div', {
           className: 'dsh-memory-context-usage-track', role: 'meter', 'aria-label': title,
           'aria-valuemin': 0, 'aria-valuemax': usage.budget, 'aria-valuenow': value, 'aria-valuetext': amount,
         }, h('span', { style: { width: (100 * value / usage.budget) + '%' } })),
         hasUsage ? h('p', { className: 'dsh-memory-help' }, detail) : null)
     }
 
-    function RecallReport({ report, t, locale, call, onSaved }) {
+    function RecallReport({ report, usage, t, locale, call, onSaved }) {
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
       const forget = async evidence => {
         if (busy || !call || !window.confirm(t('recall.forgetConfirm'))) return
         setBusy(true); setError('')
-        try { await call('removeMemory', { id: evidence.id, scope: 'project', projectKey: evidence.projectKey }); await onSaved?.() }
+        try { await call('removeMemory', { id: evidence.id, scope: 'project', projectKey: evidence.projectKey, expectedRevision: evidence.revision ?? undefined }); await onSaved?.() }
         catch (failure) { setError(messageOf(failure)) }
         finally { setBusy(false) }
       }
-      const title = t('recall.title')
-      if (!report) return h(ActivityDisclosure, { title, value: t('recall.empty') })
       const stateKey = { 'not-needed': 'local', completed: 'completed', partial: 'partial', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
       const sent = ['completed', 'unknown', 'requested'].includes(report.providerState)
       const tokens = report.usage?.totalTokens
-      const questions = Array.isArray(report.questions) ? report.questions : []
-      const covered = questions.filter(question => question.answerCoverage === 'covered').length
-      const coverage = t('recall.coverage', { covered: String(covered), total: String(report.total ?? questions.length) })
       const warning = report.outcome === 'aborted' || ['partial', 'failed', 'unknown', 'budget'].includes(stateKey)
-      const status = { pending: 'recall.answer.pending', aborted: 'recall.answer.aborted' }[report.outcome]
-        ?? (stateKey === 'partial' ? 'recall.partial' : null)
-      const value = [coverage, status && t(status)].filter(Boolean).join(' · ')
+      const status = report.outcome === 'aborted' ? 'recall.answer.aborted' : warning ? 'recall.' + stateKey :
+        report.outcome === 'pending' ? 'recall.answer.pending' : null
       const evidenceNode = (evidence, showInjected = false) => {
         const refs = Array.isArray(evidence.sourceRefs) ? evidence.sourceRefs : []
         const source = evidence.noteTitle ?? t('recall.memorySource', {
-          kind: evidence.kind ?? 'memory', scope: evidence.scope === 'global' ? t('library.scope.global') : (evidence.projectKey ?? t('library.scope.project')),
+          kind: t('kind.' + ([...KINDS, 'knowledge', 'source', 'vault'].includes(evidence.kind) ? evidence.kind : 'memory')),
+          scope: evidence.scope === 'global' ? t('library.scope.global') :
+            evidence.projectKey ? projectName(evidence.projectKey, t) : t('library.scope.project'),
         })
-        const original = evidence.provenance === 'original' ? refs.find(ref => ref.excerpt && ref.sourceId && ref.from != null) : null
         const provenance = evidence.provenance === 'record' ? t('recall.recordOnly') : null
         return h('div', { key: evidence.id },
           showInjected && evidence.text ? h('blockquote', null, evidence.text) : null,
-          h('p', { className: 'dsh-memory-muted' }, [evidence.verified === false ? t('recall.answer.unverified') : null, source, provenance].filter(Boolean).join(' · ')),
-          showInjected ? original && !evidence.text?.includes(original.excerpt)
-            ? h('details', null, h('summary', null, t('recall.original')), h('blockquote', null, original.excerpt)) : null
+          h('p', { className: 'dsh-memory-muted', title: evidence.projectKey }, [evidence.verified === false ? t('recall.answer.unverified') : null, source, provenance].filter(Boolean).join(' · ')),
+          evidence.revision ? h('span', { className: 'dsh-memory-muted' }, 'v' + evidence.revision,
+            evidence.verified && refs.some(ref => ref.excerpt) ? ' · ' + t('ins.proof') : '') : null,
+          showInjected ? refs.filter(ref => ref.excerpt).map((ref, key) => h(Drill, { t, key },
+            h('span', null, [t('recall.original'), ref.sessionId, Number.isFinite(ref.at) && formatTime(ref.at, locale)].filter(Boolean).join(' · ')),
+            h('blockquote', null, ref.excerpt)))
             : evidence.selectedQuote ? h('blockquote', null, evidence.selectedQuote)
               : provenance ? null : refs.map((ref, index) => ref.excerpt ? h('blockquote', { key: index }, ref.excerpt) : null),
+          error && evidence.kind === 'source' ? h('p',{role:'alert',className:'dsh-memory-error-text'},error) : null,
           evidence.kind === 'source' ? h('div', { className: 'dsh-memory-danger-actions' }, h('button', {
             type: 'button', className: 'dsh-memory-button', 'data-danger': 'true', disabled: busy,
             onClick: () => forget(evidence),
           }, t('recall.forgetSource'))) : null)
       }
-      const questionRows = questions.map((question, index) => {
+      const renderQuestion = ({ question, index, hits, state }) => {
         const status = t('recall.answer.' + (question.answerCoverage ?? 'pending'))
         const injected = Array.isArray(question.injected) ? question.injected : []
         const injectedIds = new Set(injected.map(evidence => evidence.id))
@@ -380,15 +327,22 @@
         if (notInjected.length) detailSections.push(h('div', { key: 'not-injected' },
           h('strong', null, t('recall.notInjected')),
           h('ul', null, notInjected.map(evidence => h('li', { key: evidence.id }, evidenceNode(evidence))))))
-        return h('li', { key: index }, h('details', { className: 'dsh-memory-brief-sources' },
-          h('summary', null, question.query, ' · ', status),
-          h('div', { className: 'dsh-memory-activity-details' }, detailSections)))
-      })
-      return h(ActivityDisclosure, { title, value, warning },
+        const reason = report.budgetOmitted?.includes(question.query) ? 'ins.partial' :
+          injected.length ? (question.detail === 'project-handoff' ? 'brief.handoff' : 'ins.current') :
+            hits ? 'ins.notChosen' : warning ? 'ins.blocked' : 'ins.notMatched'
+        return h('li', { key: index }, h(Drill, { t, className: 'dsh-memory-disclosure' },
+          h('span', { className: 'dsh-memory-disclosure-head', title: status },
+            h('span', { className: 'dsh-memory-query-id', 'aria-label': t('ins.step', { count: index + 1 }) }, index + 1),
+            h('span', { className: 'dsh-memory-query-text' }, question.query),
+            h('span', { className: 'dsh-memory-muted', 'data-result': state }, t('ins.' + state))),
+          h('div', { className: 'dsh-memory-activity-details' },
+            h('p', { className: 'dsh-memory-muted' }, [t('ins.hit', { count: hits }), t('ins.added', { count: injected.length }), t(reason)].join(' · ')),
+            detailSections)))
+      }
+      return h(ReceiptBrowser, { report, usage, t, locale, warning, status: status && t(status), renderQuestion },
         h('p', { className: 'dsh-memory-brief-meta' },
-          Number.isFinite(report.at) ? h('time', { dateTime: new Date(report.at).toISOString() }, new Date(report.at).toLocaleString(locale)) : null,
-          report.projectKey ? h('span', null, report.projectKey) : null,
-          warning || !coverage ? null : h('span', null, t('recall.' + stateKey)),
+          report.projectKey ? h('span', { title: report.projectKey }, projectName(report.projectKey, t)) : null,
+          h('span', null, t(stateKey === 'completed' ? 'recall.completed' : sent ? 'ins.sent' : 'ins.noCall')),
           sent && report.provider?.model ? h('span', null, report.provider.model) : null,
           sent ? h('span', null, Number.isFinite(tokens) ? t('recall.usage', { tokens: String(tokens) }) : t('recall.usageUnknown')) : null),
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,
@@ -397,8 +351,7 @@
           count: String(report.localDeepRecall.queries.length),
           tokens: report.localDeepRecall.tokens.toLocaleString(locale || undefined),
           limit: report.localDeepRecall.limit.toLocaleString(locale || undefined),
-        })) : null,
-        questionRows.length ? h('ul', null, questionRows) : null)
+        })) : null)
     }
 
     function ProjectBrief({ call, sessionId, projectKeys, initialProject, t, locale }) {
@@ -439,8 +392,8 @@
         const value = ref.excerpt.replace(/^(?:[^。！？!?：:]{0,24}(?:停点|进度)|下一步|接下来|待确认|待解决|未决|卡点|已否决|不采用|放弃方案|已排除|验收结果|验收|验证结果|实测|已决定|最终决定|当前结论|progress|stopped at|next step|blocked on|pending|rejected|verification|decision)\s*[:：]\s*/iu, '')
         const origin = [ref.sessionId,ref.messageId].filter(Boolean).join(' · ')
         return h('li',{key:field,className:'dsh-memory-history-item'},
-          h('details',{className:'dsh-memory-brief-sources'},
-            h('summary',null,h('strong',null,caption), ' · ',value||ref.excerpt),
+          h(Drill,{t,className:'dsh-memory-brief-sources'},
+            h('span',null,h('strong',null,caption), ' · ',value||ref.excerpt),
             h('blockquote',null,ref.excerpt),
             h('div',{className:'dsh-memory-brief-meta'},formatTime(item.at,locale),' · v',item.revision),
             origin ? h('div',{className:'dsh-memory-brief-meta'},origin) : null))
@@ -458,12 +411,12 @@
             item.relatedTopic ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(item.id) } }, t('brief.related', { topic: item.relatedTopic })) : null,
             h('p', { className: 'dsh-memory-history-content' }, item.content),
             result?.rules?.choices?.[item.id] ? h(SettingRow, {label:t('brief.scope'),hint:t('brief.scopeHint')}, () =>
-              h(Select, { className:'dsh-memory-select', 'aria-label':t('brief.scope'), value:result.rules.choices[item.id],
+              h(Choice, { t, className:'dsh-memory-select', 'aria-label':t('brief.scope'), value:result.rules.choices[item.id],
                 onChange:event=>share(item,event.target.value), disabled:loading },
                 (result.rules.repository ? ['private','children','repository'] : ['private','children']).map(mode =>
                   h('option', {key:mode,value:mode}, t('brief.'+mode))))) : null,
-            h('details', { className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
-              h('summary', null,
+            h(Drill, { t, className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
+              h('span', null,
                 h('span', { className: 'dsh-memory-brief-meta' },
                   h('span', null, t(statusKey), ' · v', item.revision),
                   Number.isFinite(item.updatedAt) ? h('span', null, t('row.updated', { value: formatTime(item.updatedAt, locale) })) : null,
@@ -478,18 +431,20 @@
           h('ul', { className: 'dsh-memory-history' }, items))
       })
       return h('section', { className: 'dsh-memory-brief' },
+        h('div', { className: 'dsh-memory-section-head' },
+          h('h3', { className: 'dsh-memory-section-title' }, result ? t('pager.total', { total: String(result.total) }) : null),
+          h('button', { type: 'button', className: 'dsh-memory-button', disabled: loading || !project, onClick: () => setRefresh(value => value + 1) }, t('actions.refresh'))),
         h('div', { className: 'dsh-memory-brief-tools' },
           h(Field, { label: t('brief.project') },
-            h(Select, { className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setFilterTopic(''); setRelatedTo(null); setOffset(0) } },
+            h(Choice, { t, list:true, className: 'dsh-memory-select', value: project, title: project, 'aria-label': t('brief.project'), onChange: event => { setResult(null); setProject(event.target.value); setFilterTopic(''); setRelatedTo(null); setOffset(0) } },
               !project ? h('option', { value: '' }, t('brief.choose')) : null,
               projectOptionsFor(options, t))),
           !relatedTo && result?.directory?.length ? h(Field, { label: t('brief.topics') },
-            h(Select, { className: 'dsh-memory-select', value: filterTopic, title: filterTopic, 'aria-label': t('brief.topics'),
+            h(Choice, { t, list:true, className: 'dsh-memory-select', value: filterTopic, title: filterTopic, 'aria-label': t('brief.topics'),
               onChange: event => { setFilterTopic(event.target.value); setOffset(0) } },
               h('option', { value: '' }, t('brief.allTopics')),
               result.directory.map(({ name, count }) => h('option', { key: name, value: name }, name + ' · ' + count)))) : null,
-          relatedTo ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(null) } }, t('brief.all')) : null,
-          h('button', { type: 'button', className: 'dsh-memory-button', disabled: loading || !project, onClick: () => setRefresh(value => value + 1) }, t('actions.refresh'))),
+          relatedTo ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => { setResult(null); setOffset(0); setRelatedTo(null) } }, t('brief.all')) : null),
         loading ? h('p', { role: 'status', className: 'dsh-memory-muted' }, t('list.loading')) : null,
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,
         !project ? h('p', { className: 'dsh-memory-muted' }, t('error.missingProject')) : null,
@@ -501,12 +456,12 @@
             h('p',{key:field,className:'dsh-memory-muted'},t('brief.'+(field==='pending'?'pendingField':field)),' · ',t('brief.noProof')))) : null,
         !loading && !error && result?.rulesUnavailable ? h('p',{className:'dsh-memory-muted'},t('brief.scopeFailed')) : null,
         !loading && !error && result?.rules && offset===0 ? h(React.Fragment,null,
-          result.rules.inherited.length ? h('details',{className:'dsh-memory-brief-sources'},
-            h('summary',null,t('brief.inherited'),' · ',result.rules.inherited.length),
+          result.rules.inherited.length ? h(Drill,{t,className:'dsh-memory-brief-sources'},
+            h('span',null,t('brief.inherited'),' · ',result.rules.inherited.length),
             result.rules.inherited.map((rule,i)=>h('p',{key:i},t('brief.'+rule.mode),' · v',rule.revision,' · ',rule.content))) : null,
           result.rules.inherited.length || Object.keys(result.rules.choices).length ? h('small',{className:'dsh-memory-muted'},t('brief.native')) : null) : null,
         loading || error ? null : sectionNodes,
-        result && !loading && !error ? h('div', { className: 'dsh-memory-pager' },
+        result && (offset || result.nextOffset != null) && !loading && !error ? h('div', { className: 'dsh-memory-pager' },
           h('span', null, t('pager.total', { total: String(result.total) })),
           h('div', { className: 'dsh-memory-pager-actions' },
             h('button', { type: 'button', className: 'dsh-memory-button', disabled: offset === 0 || loading, onClick: () => setOffset(Math.max(0, offset - 40)) }, t('pager.prev')),
@@ -519,7 +474,6 @@
       const total = typeof profile?.total === 'number' ? profile.total : traits.length
       return h('section', { className: 'dsh-memory-profile' },
         h('div', { className: 'dsh-memory-section-head' },
-          h('h3', { className: 'dsh-memory-section-title' }, t('profile.title')),
           h('span', { className: 'dsh-memory-list-total' }, t('profile.summary', { count: String(total) }))),
         traits.length === 0
           ? h('p', { className: 'dsh-memory-muted' }, t('profile.empty'))
@@ -532,8 +486,8 @@
                   t('profile.evidence', { count: String(trait.evidenceCount) }), ' · ',
                   t('row.confidence', { value: Number(trait.confidence).toFixed(2) })))
               return h('li', { key: trait.id, className: 'dsh-memory-profile-item' },
-                evidence.length === 0 ? heading : h('details', { className: 'dsh-memory-disclosure' },
-                  h('summary', { className: 'dsh-memory-disclosure-head' }, heading),
+                evidence.length === 0 ? heading : h(Drill, { t, className: 'dsh-memory-disclosure' },
+                  h('span', { className: 'dsh-memory-disclosure-head' }, heading),
                   h('ul', { className: 'dsh-memory-profile-evidence' },
                     evidence.map(item => h('li', { key: item.id }, item.content)))))
             })))

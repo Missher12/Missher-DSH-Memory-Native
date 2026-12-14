@@ -887,3 +887,48 @@ test('graph query bypasses the startup preview cap and pages the full store',t=>
  assert.ok(page.nodes.some(n=>n.id==='mem_full1249'))
  assert.equal(page.total,1)
 })
+
+test('stale panel mutations cannot overwrite a newer revision, including a new tombstone', t => {
+  const { store, index, backend } = setup(t)
+  const first = seed(store, index)
+  const second = seed(store, index, { content: '另一条记忆，用于检查批量操作。' })
+  const target = { scope: 'project', projectKey: KEY, id: first.id, expectedRevision: first.revision }
+  const changed = backend.update({ ...target, patch: { content: '已经由另一个窗口保存的更新内容。' } }).record
+  assert.throws(() => backend.restoreRevision({ ...target, revision: first.revision }), /已修改/)
+  assert.throws(() => backend.removeMemory(target), /已修改/)
+  for (const action of ['tag', 'archive', 'delete']) {
+    const result = backend.bulkAction({ ...target, action, tags: ['test'], ids: [second.id, first.id],
+      expectedRevisions: { [first.id]: first.revision, [second.id]: second.revision } })
+    assert.equal(result.rolledBack, true)
+    assert.equal(result.updatedCount, 0)
+  }
+  const tombstone = backend.removeMemory({ ...target, expectedRevision: changed.revision })
+  assert.throws(() => backend.purgeMemory(target), /已修改/)
+  assert.throws(() => backend.restoreMemory(target), /已修改/)
+  assert.equal(backend.restoreMemory({ ...target, expectedRevision: tombstone.revision }).record.content, changed.content)
+})
+
+test('review pagination does not split a conflict group, even across multiple page sizes', async t => {
+  const {store, index} = setup(t)
+  for (const sizes of [[2,3,4,5,6],[11,2,13,7,3],[25],[12,12],[5,7,2]]) {
+    const review = sizes.flatMap((size,i) => Array.from({length:size},(_,j)=>({
+      ...seed(store,index,{content:'示例记录编号 '+i+' 备选值 '+j+'。'}),reasons:['conflict'],conflictGroup:i+1
+    })))
+    const backend = createPanelBackend({store,index,reviews:{read: async()=>({review})}})
+    const seen = []
+    let previous = 0
+    for (let offset=0; offset<review.length;) {
+      const page = await backend.memoryReview({reason:'conflict',offset})
+      assert.ok(page.items.length)
+      assert.equal(page.previousOffset,previous)
+      assert.equal(page.pageSize,page.items.length)
+      previous = offset
+      for (const group of new Set(page.items.map(r=>r.conflictGroup))) {
+        assert.equal(page.items.filter(r=>r.conflictGroup===group).length,sizes[group-1])
+      }
+      seen.push(...page.items.map(r=>r.id))
+      offset += page.items.length
+    }
+    assert.deepEqual(seen,review.map(r=>r.id))
+  }
+})

@@ -14,12 +14,7 @@
     }
 
     function apply(ctx) {
-      let style = null
-      try {
-        style = installStyle()
-      } catch {
-        style = null
-      }
+      removeLegacyStyles()
       const transport = createTransportStore(ctx)
       // Warm the RPC once per client activation: a broken mount or transport
       // surfaces immediately instead of only when the section is opened, and
@@ -71,13 +66,6 @@
           // Slot removal is best effort during page teardown.
         }
         transport.dispose()
-        if (style !== null) {
-          try {
-            style.remove()
-          } catch {
-            // The head may already be detached on teardown.
-          }
-        }
       }
     }
 

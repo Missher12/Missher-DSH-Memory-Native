@@ -3,16 +3,26 @@
       return typeof error.message === 'string' && error.message !== '' ? error.message : String(error)
     }
 
-    function installStyle() {
-      if (typeof document === 'undefined') return null
-      const key = PACKAGE + '/client.css'
-      if (document.querySelector('style[data-plugin-css="' + key + '"]') !== null) return null
-      const style = document.createElement('style')
-      style.dataset.plugin = PACKAGE
-      style.dataset.pluginCss = key
-      style.textContent = CSS
-      document.head.appendChild(style)
-      return style
+    // Old releases kept a singleton in <head>. It can outlive the plugin
+    // across a live update. Never adopt a node another instance can remove.
+    function removeLegacyStyles() {
+      if (typeof document === 'undefined') return
+      const selector = 'style[data-plugin-css="' + PACKAGE + '/client.css"]'
+      for (const node of document.querySelectorAll(selector)) node.remove()
+    }
+
+    // Let React commit the stylesheet with the view in its own document.
+    // An old instance can unmount at any point without touching this one.
+    function panelRoot(...children) {
+      return h('div', { className: 'dsh-memory-root' },
+        h('style', { 'data-dsh-memory-style': 'panel' }, CSS), ...children)
+    }
+
+    function Chevron({ back = false }) {
+      return h('svg', { className: 'dm-chev', viewBox: '0 0 16 16', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: false },
+        h('path', { d: back ? 'M10 3.5 5.5 8 10 12.5' : 'M6 3.5 10.5 8 6 12.5' }))
     }
 
     function strictCodec(typeSymbol) {
@@ -167,46 +177,13 @@
           typeof children === 'function' ? children(hasDescription ? descriptionId : undefined) : children))
     }
 
-    function PanelDialog({ title, children, onClose, busy = false }) {
-      const ref = React.useRef(null)
-      const titleId = React.useId()
-      React.useLayoutEffect(() => {
-        const dialog = ref.current
-        const returnFocus = document.activeElement
-        dialog.showModal()
-        return () => {
-          dialog.close()
-          if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus({ preventScroll: true })
-        }
-      }, [])
-      return h('dialog', {
-        ref,
-        className: 'dsh-memory-modal',
-        'aria-labelledby': titleId,
-        onCancel: event => {
-          event.preventDefault()
-          if (!busy) onClose()
-        },
-        onKeyDown: event => {
-          if (event.key !== 'Escape') return
-          event.preventDefault()
-          event.stopPropagation()
-          if (!busy) onClose()
-        },
-        onMouseDown: event => {
-          if (busy || event.target !== event.currentTarget) return
-          const bounds = event.currentTarget.getBoundingClientRect()
-          if (event.clientX < bounds.left || event.clientX > bounds.right ||
-              event.clientY < bounds.top || event.clientY > bounds.bottom) onClose()
-        },
-      }, h('h3', { className: 'dsh-memory-modal-title', id: titleId }, title), children)
+    function projectName(key, t) {
+      const name = key.replace(/-[0-9a-f]{12}$/, '')
+      return name === 'default-workspace' ? t('project.default') : name || key
     }
 
     function projectOptionsFor(keys, t) {
-      const names = keys.map(key => {
-        const name = key.replace(/-[0-9a-f]{12}$/, '')
-        return name === 'default-workspace' ? t('project.default') : name || key
-      })
+      const names = keys.map(key => projectName(key, t))
       const seen = new Set()
       const duplicates = new Set()
       for (const name of names) {
@@ -216,131 +193,116 @@
       return keys.map((key, i) => h('option', { key, value: key, title: key }, duplicates.has(names[i]) ? key : names[i]))
     }
 
-    // Keep the menu in the browser top layer so scrolling containers cannot clip
-    // it. Unlike an OS select popup, its bounds stay inside the settings dialog.
-    function Select(props) {
-      const { children, value, onChange, ...buttonProps } = props
-      const options = React.Children.toArray(children).filter(React.isValidElement).map(child => ({
-        value: String(child.props.value), label: child.props.children, title: child.props.title, disabled: child.props.disabled === true,
-      }))
-      const selected = options.findIndex(option => option.value === String(value))
-      const [open, setOpen] = React.useState(false)
-      const [active, setActive] = React.useState(selected)
-      const buttonRef = React.useRef(null)
-      const menuRef = React.useRef(null)
-      const typeahead = React.useRef({ text: '', at: 0 })
-      const id = React.useId()
-      const enabled = options.map((option, index) => option.disabled ? -1 : index).filter(index => index >= 0)
-
-      const choose = index => {
-        const option = options[index]
-        if (!option || option.disabled) return
-        setOpen(false)
-        if (option.value !== String(value)) onChange?.({ target: { value: option.value } })
-      }
-      const show = () => {
-        setActive(enabled.includes(selected) ? selected : enabled[0] ?? -1)
-        setOpen(true)
-      }
-
-      React.useLayoutEffect(() => {
-        if (!open) return undefined
-        const button = buttonRef.current, menu = menuRef.current
-        const position = () => {
-          const anchor = button.getBoundingClientRect()
-          const dialog = button.closest('[role="dialog"],dialog')?.getBoundingClientRect()
-          const viewport = window.visualViewport
-          const x = viewport?.offsetLeft ?? 0, y = viewport?.offsetTop ?? 0
-          const left = Math.max(x, dialog?.left ?? x) + 8
-          const right = Math.min(x + (viewport?.width ?? innerWidth), dialog?.right ?? innerWidth) - 8
-          const top = Math.max(y, dialog?.top ?? y) + 8
-          const bottom = Math.min(y + (viewport?.height ?? innerHeight), dialog?.bottom ?? innerHeight) - 8
-          if (anchor.bottom < top || anchor.top > bottom || right <= left) { setOpen(false); return }
-          const below = Math.max(0, bottom - anchor.bottom - 4), above = Math.max(0, anchor.top - top - 4)
-          const upward = below < Math.min(240, menu.scrollHeight) && above > below
-          const width = Math.min(Math.max(anchor.width, 220), right - left)
-          Object.assign(menu.style, {
-            width: width + 'px', maxHeight: Math.min(260, upward ? above : below) + 'px',
-            left: Math.max(left, Math.min(anchor.left, right - width)) + 'px',
-          })
-          menu.style.top = (upward ? anchor.top - menu.getBoundingClientRect().height - 4 : anchor.bottom + 4) + 'px'
-        }
-        menu.showPopover()
-        position()
-        const outside = event => {
-          if (!button.contains(event.target) && !menu.contains(event.target)) setOpen(false)
-        }
-        const scroll = event => { if (!menu.contains(event.target)) position() }
-        document.addEventListener('pointerdown', outside, true)
-        document.addEventListener('scroll', scroll, true)
-        window.addEventListener('resize', position)
-        window.visualViewport?.addEventListener('resize', position)
-        window.visualViewport?.addEventListener('scroll', position)
-        return () => {
-          if (menu.matches(':popover-open')) menu.hidePopover()
-          document.removeEventListener('pointerdown', outside, true)
-          document.removeEventListener('scroll', scroll, true)
-          window.removeEventListener('resize', position)
-          window.visualViewport?.removeEventListener('resize', position)
-          window.visualViewport?.removeEventListener('scroll', position)
-        }
-      }, [open])
-
-      React.useLayoutEffect(() => {
-        if (!open) return
-        const menu = menuRef.current, option = menu.children[active]
-        if (!option) return
-        if (option.offsetTop < menu.scrollTop) menu.scrollTop = option.offsetTop
-        else if (option.offsetTop + option.offsetHeight > menu.scrollTop + menu.clientHeight) {
-          menu.scrollTop = option.offsetTop + option.offsetHeight - menu.clientHeight
-        }
-      }, [open, active])
-
-      const keyDown = event => {
-        const key = event.key
-        if (key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); return }
-        if (key === 'Tab') { setOpen(false); return }
-        if (key === 'Enter' || key === ' ') {
-          event.preventDefault()
-          if (open) choose(active); else show()
-        } else if (['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(key)) {
-          event.preventDefault()
-          const current = enabled.indexOf(open ? active : selected)
-          const offset = key === 'PageDown' ? 10 : key === 'PageUp' ? -10 : key === 'ArrowUp' ? -1 : 1
-          const next = key === 'Home' ? 0 : key === 'End' ? enabled.length - 1 : Math.max(0, Math.min(enabled.length - 1, current + offset))
-          setActive(enabled[next] ?? -1)
-          setOpen(true)
-        } else if (key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-          const now = Date.now(), previous = typeahead.current
-          const text = (now - previous.at < 700 ? previous.text : '') + key.toLocaleLowerCase()
-          typeahead.current = { text, at: now }
-          const match = enabled.find(index => String(options[index].label).toLocaleLowerCase().startsWith(text))
-          if (match !== undefined) { event.preventDefault(); setActive(match); setOpen(true) }
-        }
-      }
-      return h(React.Fragment, null,
-        h('button', { ...buttonProps, ref: buttonRef, type: 'button', role: 'combobox',
-          'aria-expanded': open, 'aria-haspopup': 'listbox', 'aria-controls': id,
-          'aria-activedescendant': open && active >= 0 ? id + '-' + active : undefined,
-          title: buttonProps.title ?? String(options[selected]?.label ?? ''),
-          onClick: () => open ? setOpen(false) : show(), onKeyDown: keyDown, onBlur: () => setOpen(false),
-        }, h('span', { className: 'dsh-memory-select-value' }, options[selected]?.label ?? ''),
-        h('svg', { className: 'dsh-memory-select-arrow', viewBox: '0 0 12 12', 'aria-hidden': true },
-          h('path', { d: 'm3 4.5 3 3 3-3', fill: 'none', stroke: 'currentColor', strokeWidth: 1.3 }))),
-        h('div', { ref: menuRef, id, className: 'dsh-memory-select-menu', popover: 'manual', role: 'listbox',
-          'aria-label': buttonProps['aria-label'], onMouseDown: event => event.preventDefault(),
-          onClick: event => event.preventDefault(),
-        }, options.map((option, index) => h('div', {
-          key: option.value, id: id + '-' + index, role: 'option', title: option.title, className: 'dsh-memory-select-option',
-          'aria-selected': index === selected, 'aria-disabled': option.disabled || undefined, 'data-active': index === active,
-          onPointerMove: () => { if (!option.disabled) setActive(index) }, onClick: () => choose(index),
-        }, h('span', { className: 'dsh-memory-select-mark', 'aria-hidden': true }, index === selected ? '✓' : ''), option.label))))
+    function radioKeys(event) {
+      const delta = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key]
+      if (!delta || event.target.tagName !== 'BUTTON') return
+      const items = [...event.currentTarget.querySelectorAll(':scope > button:not(:disabled)')]
+      event.preventDefault()
+      const next = items[(items.indexOf(event.target) + delta + items.length) % items.length]
+      next?.focus()
+      next?.click()
     }
 
-    function Field(props) {
-      const label = h('span', { className: 'dsh-memory-field-label' }, props.label)
-      const hint = props.hint ? h('span', { className: 'dsh-memory-help' }, props.hint) : null
-      if (props.wide) return h('label', { className: 'dsh-memory-field dsh-memory-field-wide' }, label, props.children, hint)
-      return h('label', { className: 'dsh-memory-field' },
-        h('span', { className: 'dsh-memory-field-copy' }, label, hint), props.children)
+    // Only the innermost page is visible. The parent stays mounted to keep
+    // its query, caret, pagination and trigger available when going back.
+    function Page({ t, title, onClose, busy = false, children, origin }) {
+      const root = React.useRef(null)
+      const back = React.useRef(null)
+      const close = React.useRef(null)
+      close.current = () => { if (!busy) onClose() }
+      React.useLayoutEffect(() => {
+        const node = root.current
+        const previous = origin?.current ?? document.activeElement
+        const escape = event => {
+          if (event.key !== 'Escape' || event.isComposing || node.querySelector('.dm-page')) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          close.current()
+        }
+        window.addEventListener('keydown', escape, true)
+        back.current.focus({ preventScroll: true })
+        node.scrollIntoView({ block: 'start' })
+        return () => {
+          window.removeEventListener('keydown', escape, true)
+          requestAnimationFrame(() => {
+            if (previous?.isConnected && previous.getClientRects().length && !previous.closest('[hidden]')) {
+              previous.focus({ preventScroll: true })
+              previous.scrollIntoView({ block: 'nearest' })
+            }
+          })
+        }
+      }, [])
+      return h('section', { ref: root, className: 'dm-page' },
+        h('button', { className: 'dm-back', type:'button', ref:back, disabled:busy, onClick:()=>close.current() }, h(Chevron, { back:true }), t('ui.back')),
+        title ? h('h2',{className:'dsh-memory-heading'},title) : null, children)
+    }
+
+    function Drill({ t, className, children, disabled, triggerRef, onOpen, onExit, title, busy, suspended, open, onChange }) {
+      const [local, setLocal] = React.useState(false)
+      const active = open ?? local
+      const ref = React.useRef(null)
+      const [head, ...content] = React.Children.toArray(children)
+      const change = value => {
+        if (open == null) setLocal(value)
+        onChange?.(value)
+        if (value) onOpen?.()
+        else onExit?.()
+      }
+      return h('div', { className },
+        h('button', { type:'button', className:'dm-link', disabled, ref:node=>{ref.current=node; triggerRef?.(node)},
+          onClick:()=>change(true) }, head, h(Chevron)),
+        active && !suspended ? h(Page,{ t, origin:ref, busy, title, onClose:()=>change(false) },
+          title ? null : h('div',{className:'dm-page-label'},head), content) : null)
+    }
+
+    function Choice({ t, children, value, onChange, disabled, list, chips, 'aria-label': label }) {
+      const options = React.Children.toArray(children).map(child => ({
+        value:String(child.props.value), label:child.props.children, title:child.props.title, disabled:child.props.disabled,
+      }))
+      const [query,setQuery]=React.useState('')
+      const [open,setOpen]=React.useState(false)
+      const selected=options.find(item=>item.value===String(value))
+      const pick=item=>{
+        setOpen(false)
+        setQuery('')
+        if (item!==selected) onChange({target:{value:item.value}})
+      }
+      const long = list || (!chips && options.length>5)
+      const matches=options.filter(item=>!long || [item.label,item.title].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+      const buttons=h('div',{className:long?'dm-choices':chips?'dm-chips':'dm-seg',role:'radiogroup','aria-label':label,onKeyDown:long?undefined:radioKeys},
+        matches.map(item=>h('button',{key:item.value,type:'button',role:'radio',title:item.title,
+          tabIndex:long || !selected || item===selected ? 0 : -1,disabled:disabled||item.disabled,
+          'aria-checked':item===selected,onClick:()=>pick(item)},item.label,long&&item===selected?' ✓':'')))
+      if (!long) return buttons
+      return h(Drill,{t,title:label,disabled,open,onChange:next=>{setQuery('');setOpen(next)},className:'dm-choice-link'},
+        h('span',{title:selected?.title},selected?.label || value || label),
+        options.length>12?h('input',{className:'dsh-memory-input',type:'search',value:query,placeholder:t('filter.search'),
+          onChange:e=>setQuery(e.target.value),'aria-label':t('filter.search')}):null,
+        matches.length ? buttons : h('p',{className:'dsh-memory-muted'},t('list.noMatch')))
+    }
+
+    function Field({label,hint,wide,children}) {
+      return h('div',{className:'dsh-memory-field'+(wide?' dsh-memory-field-wide':''),role:'group','aria-label':label},
+        h('div',{className:'dsh-memory-field-copy'},h('span',{className:'dsh-memory-field-label'},label),
+          hint?h('span',{className:'dsh-memory-help'},hint):null),
+        React.isValidElement(children) && typeof children.type==='string' && !children.props['aria-label']
+          ? React.cloneElement(children,{'aria-label':label}) : children)
+    }
+
+    function GrowingText(props) {
+      const ref=React.useRef(null)
+      React.useLayoutEffect(()=>{
+        const node=ref.current
+        const fit=()=>{
+          if (!node.clientWidth) return
+          node.style.height='auto'
+          node.style.height=(node.scrollHeight+2)+'px'
+        }
+        fit()
+        let width=node.clientWidth
+        const watch=new ResizeObserver(()=>{if(node.clientWidth!==width){width=node.clientWidth;fit()}})
+        watch.observe(node)
+        return ()=>watch.disconnect()
+      },[props.value])
+      return h('textarea',{...props,ref:node=>{ref.current=node;if(props.focusRef)props.focusRef.current=node},focusRef:undefined})
     }

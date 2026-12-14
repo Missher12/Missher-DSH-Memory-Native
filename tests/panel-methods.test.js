@@ -128,3 +128,187 @@ test('tab loads request only the visible dataset after checking health',async t=
     }
   }
 })
+
+test('recall filters partition the report without renumbering questions or double-counting hits', () => {
+  let results
+  const loader = { load(module) { results = module.factory(() => ({})).receiptResults } }
+  const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, receiptResults }')
+  runInNewContext(source, { window: { __ModuleLoader__: loader } })
+  for (const n of [0, 1, 5, 6, 55, 56, 132, 1000]) {
+    const rows = Array.from({ length: n }, (_, i) => ({
+      query: 'DSH ' + (i + 1),
+      ...[
+        { answerCoverage: 'covered', hits: [{ id: 'a' }], injected: [{ id: 'a', verified: true }] },
+        { hits: [{ id: 'b' }], notInjected: [{ id: 'b' }] },
+        {},
+      ][i % 3],
+    }))
+    const all = results(rows, '', ' dSh ')
+    assert.equal(all.items.length, n)
+    assert.equal(all.verified, Math.ceil(n / 3))
+    const indices = []
+    for (const [group, state] of ['match', 'check', 'none'].entries()) {
+      const part = results(rows, state, '')
+      assert.equal(part.items.length, all.counts[state])
+      for (const { question, index, hits } of part.items) {
+        assert.equal(index % 3, group)
+        assert.equal(question, rows[index])
+        assert.equal(hits, group === 2 ? 0 : 1)
+        indices.push(index)
+      }
+    }
+    assert.deepEqual(indices.sort((a, b) => a - b), [...rows.keys()])
+    for (const term of ['#52', '52']) {
+      assert.deepEqual(Array.from(results(rows, 'match', term).items, item => item.index), n >= 52 ? [51] : [])
+      assert.equal(results(rows, 'none', term).items.length, 0)
+    }
+    assert.equal(results(rows, '', 'unmatched').items.length, 0)
+  }
+})
+
+test('dirty settings on every other page are outside the save scope', () => {
+  let keys
+  const loader = { load(module) { keys = module.factory(() => ({})).settingsKeys } }
+  const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, settingsKeys }')
+  runInNewContext(source, { window: { __ModuleLoader__: loader } })
+  const settings = ['capture','inject','budget','retention','maintenance','obsidianAuto','obsidianVault','obsidianFolder']
+  for (let mask = 0; mask < 1 << settings.length; mask++) {
+    const changed = settings.filter((key, index) => mask & (1 << index))
+    for (const page of ['capture','obsidian','data','unknown']) {
+      const allowed = changed.filter(key => keys(page).includes(key))
+      assert.deepEqual(allowed, changed.filter(key => page === (key.startsWith('obsidian') ? 'obsidian' : 'capture')))
+    }
+  }
+})
+
+test('coverage counts evidence per question independently of inclusion and answer state', () => {
+  let results
+  const loader = { load(module) { results = module.factory(() => ({})).receiptResults } }
+  const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, receiptResults }')
+  runInNewContext(source, { window: { __ModuleLoader__: loader } })
+  const example = { id: 'a', verified: true }
+  for (const count of [1, 2, 13, 132, 500]) {
+    const rows = Array.from({length: count}, () => [
+      { hits: [example,example], notInjected: [example] },
+      { hits: [example], injected: [example], answerCoverage: 'covered' },
+      { hits: [{id: 'b'}], answerCoverage: 'unverified' },
+      { answerCoverage: 'no-evidence' },
+    ]).flat()
+    for (const filter of ['', 'check', 'none', 'match']) {
+      const { found, verified, added, counts } = results(rows, filter, '#52')
+      assert.deepEqual([found,verified,added,counts.match,counts.none], [3*count,2*count,count,count,count])
+    }
+  }
+})
+
+test('recovery always confirms the selected task and sends its revision regardless of presentation order', async () => {
+  let render, accepted, question, cursor
+  const state = [], calls = []
+  const react = {
+    createElement(type, props, ...children) { return { type, props, children: children.flat() } },
+    useState(initial) {
+      const slot = cursor++
+      if (!(slot in state)) state[slot] = initial
+      return [state[slot], value => { state[slot] = value }]
+    },
+    useRef: current => ({current}),
+  }
+  const loader = { load(module) { render = module.factory(() => react).ExtractionStatus } }
+  const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, ExtractionStatus }')
+  runInNewContext(source, { window: {
+    __ModuleLoader__: loader,
+    confirm(message) { question = message; return accepted },
+  } })
+  const tasks = ['pending','unknown','failed','partial'].map((status, i) => ({
+    id: 'task-' + i, status, revision: i+5, recovery: { eligible: i !== 3, requiresConfirmation: i === 1 },
+  }))
+  const capture = {pending:1,unknown:1,failed:1,partial:1}
+  const call = async (name, args) => {
+    if (name === 'captureStatus') return { counts:capture, tasks }
+    calls.push([name, {...args}])
+  }
+  const view = () => {
+    cursor = 0
+    return render({t: key => key, stats: {capture}, call, onSaved: async () => {}})
+  }
+  function buttons(node) {
+    if (!node?.children) return []
+    if (node.type === 'button' && node.children.includes('ui.retry')) return [node]
+    return node.children.flatMap(buttons)
+  }
+  for (let i=0; i<tasks.length; i++) {
+    tasks.push(tasks.shift())
+    const panel = view()
+    panel.props.onChange(true)
+    panel.props.onOpen()
+    await new Promise(setImmediate)
+    const choices = buttons(view())
+    assert.equal(choices.length, 3)
+    for (const [index, task] of tasks.filter(t => t.recovery.eligible).entries()) {
+      accepted = false
+      await choices[index].props.onClick()
+      assert.equal(calls.length, 0)
+      assert.ok(question.includes(task.id))
+      assert.ok(question.includes(task.status === 'unknown' ? 'settings.captureUnknownConfirm' : 'ui.retryAsk'))
+      accepted = true
+      await choices[index].props.onClick()
+      assert.deepEqual(calls.splice(0), [['captureRetry', {
+        taskId: task.id, confirmUnknown: task.status === 'unknown', expectedRevision: task.revision,
+      }]])
+    }
+  }
+})
+
+test('the mounted panel owns its CSS across overlapping upgrades and late disposal of the prior release', t => {
+  const key = PANEL_PACKAGE + '/client.css'
+  const styles = new Set()
+  function sheet(name) {
+    const element = {dataset:{pluginCss:name}, textContent:'stale', remove(){styles.delete(this)}}
+    styles.add(element)
+    return element
+  }
+  const other = sheet('another-plugin/client.css')
+  const document = {
+    querySelectorAll(selector) {
+      return [...styles].filter(node => selector === 'style[data-plugin-css="' + node.dataset.pluginCss + '"]')
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null },
+    createElement: () => sheet(''), head: {appendChild: node => styles.add(node)},
+  }
+  const react = {
+    createElement:(tag,props,...children)=>({tag,props,children}),
+    useState:value=>[value,()=>{}], useRef:current=>({current}),
+    useEffect(){}, useId:()=> 'filter', useCallback:fn=>fn, useSyncExternalStore:(_,read)=>read(),
+  }
+  function activate() {
+    let plugin, render
+    runInNewContext(assembleClient(),{document,window:{__ModuleLoader__:{load(module){plugin=module.factory(()=>react)}}}})
+    const dispose=plugin.apply({
+      get(){},effect:run=>run(),locale:{register(){}},
+      slots:{inject:(_,register)=>register(),register:(_,component)=>{render=component;return ()=>{}}},
+    })
+    return {dispose, open:status=>render({t:id=>id,store:{getState:()=>({status,call:null})},
+      sessionSource:{getSnapshot:()=>null},sessionStatusSource:{getSnapshot:()=>null}})}
+  }
+  for (const order of ['clean','removed-first','late','orphaned']) {
+    const old = order === 'clean' ? null : sheet(key)
+    if (order === 'removed-first') old.remove()
+    const first = activate()
+    const second = activate()
+    if (order === 'late') old.remove()
+    first.dispose()
+    assert.deepEqual([...styles],[other],order)
+    for (const status of ['loading','unavailable','ready','ready']) {
+      const panel=second.open(status)
+      const sheets=panel.children.filter(node=>node?.tag==='style')
+      assert.equal(sheets.length,1,order)
+      const css=sheets[0].children[0]
+      for (const token of ['.dm-seg','.dm-palette i','.dm-custom input','.dm-group','.dsh-memory-activity-totals']) {
+        assert.ok(css.includes(token),token)
+      }
+      assert.doesNotMatch(css,/gradient\(|backdrop-filter|box-shadow|::-webkit-scrollbar|scrollbar-width|overflow(?:-y)?\s*:\s*(auto|scroll)/i)
+    }
+    second.dispose()
+    assert.deepEqual([...styles],[other])
+  }
+})

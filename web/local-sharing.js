@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector)
-const projectSelect = $('#project')
+const projectButton = $('#project')
 const notice = $('#notice')
 const REPORT_LIMIT = 20
 const BROWSE_LIMIT = 50
@@ -35,7 +35,7 @@ function clearProjectViews() {
   browseOffset = 0
   browseTotal = 0
   for (const selector of ['#results', '#brief', '#scenes', '#rules', '#browse']) $(selector).replaceChildren()
-  $('#browse').textContent = '展开后读取当前页。'
+  $('#more-reports').hidden = true
   $('#browse-pager').hidden = true
   renderReports()
 }
@@ -49,13 +49,22 @@ async function api(path, options = {}) {
   return value
 }
 
-function projectKey() { return projectSelect.value }
+function projectKey() { return projectButton.value }
 function isCurrentProject(key, generation) { return key === projectKey() && generation === projectGeneration }
 function element(tag, className, text) {
   const node = document.createElement(tag)
   if (className) node.className = className
   if (text !== undefined) node.textContent = text
   return node
+}
+
+function recordTitle(hit) {
+  const kinds = { preference:'偏好', fact:'事实', decision:'决策', episode:'片段', source:'原文' }
+  const states = { active:'生效', candidate:'待审', archived:'已归档', superseded:'已取代', deleted:'已删除' }
+  const title = element('div', 'row-title', [kinds[hit.kind] || hit.kind, states[hit.status] || hit.status,
+    hit.revision != null ? '第 ' + hit.revision + ' 版' : null].filter(Boolean).join(' · '))
+  title.title = hit.id || ''
+  return title
 }
 
 function sourceEvidence(parent, refs = []) {
@@ -71,6 +80,7 @@ function forgetButton(hit, key, generation, refreshView) {
   button.addEventListener('click', async () => {
     if (!isCurrentProject(key, generation)) return
     if (!confirm('遗忘这条内容及其来源后，它将从其他客户端的检索和相关报告中撤回。继续吗？')) return
+    button.disabled = true
     try {
       await api('/api/forget', { method: 'POST', body: JSON.stringify({ id: hit.id, projectKey: key }) })
       if (!isCurrentProject(key, generation)) return
@@ -79,6 +89,7 @@ function forgetButton(hit, key, generation, refreshView) {
       await loadReports({ reset: true })
       if (isCurrentProject(key, generation)) setNotice('已从共享记忆撤回该内容。')
     } catch (error) { if (isCurrentProject(key, generation)) setNotice(error.message, true) }
+    finally { button.disabled = false }
   })
   return button
 }
@@ -90,7 +101,7 @@ function showSearch(result, key, generation) {
   for (const hit of result.hits) {
     const row = element('article', 'row')
     const head = element('div', 'row-head')
-    const title = element('div', 'row-title', `${hit.kind === 'source' ? '原文' : hit.kind} · ${hit.id}@${hit.revision}`)
+    const title = recordTitle(hit)
     const actions = element('div', 'row-actions')
     actions.append(forgetButton(hit, key, generation, () => searchProject(key, $('#query').value.trim())))
     head.append(title, actions)
@@ -123,7 +134,7 @@ function renderBrowse(result, key, generation) {
   for (const hit of items) {
     const row = element('article', 'row')
     const head = element('div', 'row-head')
-    const title = element('div', 'row-title', `${hit.kind} · ${hit.status} · ${hit.id}@${hit.revision}`)
+    const title = recordTitle(hit)
     const actions = element('div', 'row-actions')
     actions.append(forgetButton(hit, key, generation, async () => {
       const query = $('#query').value.trim()
@@ -145,7 +156,7 @@ function renderBrowse(result, key, generation) {
 
 async function loadBrowsePage({ offset = browseOffset } = {}) {
   const key = projectKey()
-  if (!key || !$('#browse-details').open) return null
+  if (!key || $('#browse-details').hidden) return null
   const generation = projectGeneration
   const request = ++browseRequest
   const root = $('#browse')
@@ -178,7 +189,7 @@ function showBrief(brief) {
     root.append(element('h3', 'row-title', section.title))
     for (const item of section.items) {
       const row = element('article', 'row')
-      row.append(element('div', 'row-title', `${item.kind} · ${item.id}@${item.revision}`), element('p', 'row-text', item.content))
+      row.append(recordTitle(item), element('p', 'row-text', item.content))
       sourceEvidence(row, item.sourceRefs)
       root.append(row)
     }
@@ -211,8 +222,7 @@ function renderReports() {
   const rows = [...reportItems.values()].filter(item => item.projectKey === projectKey()).sort((a, b) => b.at - a.at)
   if (!rows.length) { root.append(element('p', 'muted', '当前项目还没有召回报告。')); return }
   for (const item of rows) {
-    const row = element('details', 'row')
-    row.append(element('summary', 'row-title', `${new Date(item.at).toLocaleString()} · ${reportOutcome(item.report)}`))
+    const row = drill(root, `${new Date(item.at).toLocaleString()} · ${reportOutcome(item.report)}`)
     for (const question of item.report.questions) {
       const status = answerStatus(question, item.report)
       row.append(element('p', 'row-text', `${question.query} · ${status}${question.answerExcerpt ? ` · ${question.answerExcerpt}` : ''}`))
@@ -221,7 +231,6 @@ function renderReports() {
         sourceEvidence(row, hit.sourceRefs)
       }
     }
-    root.append(row)
   }
 }
 
@@ -257,7 +266,7 @@ async function loadRules(key = projectKey(), generation = projectGeneration) {
   if (!rules.length) { root.append(element('p', 'muted', '没有长期规则。')); return }
   for (const rule of rules) {
     const row = element('article', 'row')
-    row.append(element('div', 'row-title', `${rule.kind} · ${rule.id}@${rule.revision}`), element('p', 'row-text', rule.content))
+    row.append(recordTitle(rule), element('p', 'row-text', rule.content))
     sourceEvidence(row, rule.sourceRefs)
     root.append(row)
   }
@@ -269,24 +278,10 @@ async function refresh() {
     setNotice('正在刷新…')
     const status = await api('/api/status')
     if (request !== refreshRequest) return
-    const selected = projectKey()
-    projectSelect.replaceChildren()
-    for (const key of status.projects) projectSelect.append(new Option(key, key))
-    if (status.projects.includes(selected)) projectSelect.value = selected
-    if (projectKey() !== selected) {
-      projectGeneration += 1
-      clearProjectViews()
-    }
-    projectSelect.disabled = status.projects.length === 0
-    $('#brief').replaceChildren()
-    $('#scenes').replaceChildren()
-    $('#rules').replaceChildren()
-    if (status.projects.length) await loadReports({ reset: reportProject !== projectKey() })
-    else { reportItems.clear(); reportProject = ''; reportOffset = 0; renderReports() }
-    if (status.projects.length && $('#browse-details').open) {
-      const offset = browseProject === projectKey() ? browseOffset : 0
-      await loadBrowsePage({ offset })
-    }
+    projects = status.projects
+    selectProject(projects.includes(projectKey()) ? projectKey() : projects[0] || '')
+    if (projects.length) await loadReports({ reset: true })
+    else clearProjectViews()
     if (request !== refreshRequest) return
     setNotice(status.projects.length ? `服务已连接 · ${status.projects.length} 个项目` : '服务已连接，尚无项目记忆。')
   } catch (error) { if (request === refreshRequest) setNotice(error.message, true) }
@@ -307,42 +302,51 @@ $('#remember-form').addEventListener('submit', async event => {
   event.preventDefault()
   const key = projectKey()
   const generation = projectGeneration
-  if (!key) return
+  const save = $('#remember-form button')
+  if (!key || save.disabled) return
   const originalUserMessage = $('#original-user-message').value
-  if (!confirm('确认把这段完整原话保存到当前项目的 DSH 共享记忆中？')) return
+  if (!confirm(`将完整原话保存到项目「${key}」的共享记忆？`)) return
+  save.disabled = true
   try {
     const result = await api('/api/remember', { method: 'POST', body: JSON.stringify({ projectKey: key, originalUserMessage,
       sessionId: sessionStorage.getItem('dsh-memory-web-session') || (sessionStorage.setItem('dsh-memory-web-session', crypto.randomUUID()), sessionStorage.getItem('dsh-memory-web-session')),
       messageId: crypto.randomUUID() }) })
-    if (isCurrentProject(key, generation)) setNotice(`已保存 ${result.records.length} 条分段记忆，并保留完整 L0 原文。`)
+    if (drafts.get(key) === originalUserMessage) drafts.delete(key)
+    if (key === projectKey() && editor.value === originalUserMessage) editor.value = ''
+    if (isCurrentProject(key, generation)) setNotice(`已保存 ${result.records.length} 条分段记忆，完整原话已保留。`)
   } catch (error) { if (isCurrentProject(key, generation)) setNotice(error.message, true) }
+  finally { save.disabled = false }
 })
 
 $('#load-brief').addEventListener('click', async () => {
   const key = projectKey()
   const generation = projectGeneration
   if (!key) return
+  showPage($('#archive'), $('#load-brief'))
+  $('#brief').textContent = '正在读取…'
+  $('#scenes').replaceChildren()
+  const id = ++archiveRequest
   try {
     const brief = await api(`/api/brief?projectKey=${encodeURIComponent(key)}`)
-    if (!isCurrentProject(key, generation)) return
+    if (id !== archiveRequest || !isCurrentProject(key, generation)) return
     showBrief(brief)
     const scenes = await api(`/api/scenes?projectKey=${encodeURIComponent(key)}`)
-    if (!isCurrentProject(key, generation)) return
+    if (id !== archiveRequest || !isCurrentProject(key, generation)) return
     const root = $('#scenes')
     root.replaceChildren()
     if (!scenes.length) root.append(element('p', 'muted', '当前项目还没有场景。'))
     for (const scene of scenes) {
-      const row = element('details', 'row')
-      row.append(element('summary', 'row-title', `${scene.title} · ${scene.records.length} 条`), element('pre', 'row-text', scene.text))
-      root.append(row)
+      drill(root, `${scene.title} · ${scene.records.length} 条`).append(element('pre', 'row-text', scene.text))
     }
     setNotice(`已读取 ${brief.total} 条档案条目与 ${scenes.length} 个场景。`)
-  } catch (error) { if (isCurrentProject(key, generation)) setNotice(error.message, true) }
+  } catch (error) { if (id === archiveRequest && isCurrentProject(key, generation)) { $('#brief').textContent = error.message; setNotice(error.message, true) } }
 })
 
 $('#load-rules').addEventListener('click', async () => {
   const key = projectKey()
   const generation = projectGeneration
+  showPage($('#rules'), $('#load-rules'))
+  $('#rules').replaceChildren()
   try { await loadRules(key, generation); if (isCurrentProject(key, generation)) setNotice('已读取长期规则。') }
   catch (error) { if (isCurrentProject(key, generation)) setNotice(error.message, true) }
 })
@@ -354,11 +358,9 @@ $('#more-reports').addEventListener('click', async () => {
   catch (error) { if (isCurrentProject(key, generation)) setNotice(error.message, true) }
 })
 
-$('#browse-details').addEventListener('toggle', () => {
-  if ($('#browse-details').open) {
-    const offset = browseProject === projectKey() ? browseOffset : 0
-    void loadBrowsePage({ offset })
-  } else browseRequest += 1
+$('#load-browse').addEventListener('click', () => {
+  showPage($('#browse-details'), $('#load-browse'))
+  void loadBrowsePage({ offset: browseProject === projectKey() ? browseOffset : 0 })
 })
 $('#browse-prev').addEventListener('click', () => {
   void loadBrowsePage({ offset: Math.max(0, browseOffset - BROWSE_LIMIT) })
@@ -368,14 +370,103 @@ $('#browse-next').addEventListener('click', () => {
 })
 
 $('#refresh').addEventListener('click', () => { void refresh() })
-projectSelect.addEventListener('change', () => {
-  projectGeneration += 1
-  clearProjectViews()
-  void refresh()
+const stack = []
+const drafts = new Map()
+const editor = $('#original-user-message')
+let projects = []
+let archiveRequest = 0
+let current = $('#home')
+
+function showPage(page, trigger, title = trigger.textContent) {
+  stack.push({ page: current, title: $('h1').textContent, trigger, top: window.scrollY })
+  current.hidden = true
+  current = page
+  page.hidden = false
+  $('h1').textContent = title
+  $('#refresh').hidden = true
+  $('#back').hidden = false
+  window.scrollTo(0, 0)
+  $('#back').focus()
+}
+
+function back() {
+  const entry = stack.pop()
+  if (!entry) return
+  if (current === $('#archive')) archiveRequest++
+  if (current === $('#browse-details')) browseRequest++
+  current.hidden = true
+  current = entry.page
+  current.hidden = false
+  $('h1').textContent = entry.title
+  $('#refresh').hidden = stack.length > 0
+  $('#back').hidden = !stack.length
+  window.scrollTo(0, entry.top)
+  entry.trigger.focus({ preventScroll: true })
+}
+
+function drill(root, title) {
+  const trigger = element('button', 'link', title)
+  const row = element('article', 'row')
+  trigger.addEventListener('click', () => {
+    $('#detail').replaceChildren(row)
+    showPage($('#detail'), trigger)
+  })
+  root.append(trigger)
+  return row
+}
+
+function selectProject(key) {
+  if (key !== projectKey()) {
+    if (projectKey()) drafts.set(projectKey(), editor.value)
+    editor.value = drafts.get(key) || ''
+    $('#query').value = ''
+    projectGeneration++
+    clearProjectViews()
+  }
+  projectButton.value = key
+  $('#project span').textContent = key || '暂无项目'
+  for (const button of document.querySelectorAll('#home .group button, form button')) {
+    if (button !== $('#load-rules') && button !== $('#remember-form button')) button.disabled = !key
+  }
+  editor.disabled = !key
+}
+
+function renderProjects() {
+  const query = $('#project-query').value.trim().toLowerCase()
+  const list = $('#project-list')
+  list.replaceChildren()
+  for (const key of projects.filter(key => key.toLowerCase().includes(query))) {
+    const option = element('button', 'link', key)
+    option.setAttribute('aria-pressed', String(key === projectKey()))
+    option.addEventListener('click', () => {
+      back()
+      selectProject(key)
+      void refresh()
+    })
+    list.append(option)
+  }
+  if (!list.childElementCount) list.textContent = '没有匹配的项目。'
+}
+
+$('#back').addEventListener('click', back)
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.isComposing && stack.length) {
+    event.preventDefault()
+    back()
+  }
 })
+projectButton.addEventListener('click', () => {
+  $('#project-query').value = ''
+  renderProjects()
+  showPage($('#projects'), projectButton, '选择项目')
+  $('#project-query').focus()
+})
+$('#project-query').addEventListener('input', renderProjects)
+selectProject('')
 void refresh()
 setInterval(() => {
   const key = projectKey()
   const generation = projectGeneration
+  if (stack.length) return
   void loadReports({ offset: 0 }).catch(error => { if (isCurrentProject(key, generation)) setNotice(error.message, true) })
 }, 15_000)

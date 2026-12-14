@@ -18,18 +18,15 @@
       const [topic, setTopic] = React.useState('')
       const [queryInput, setQueryInput] = React.useState('')
       const [query, setQuery] = React.useState('')
-      const [filtersOpen, setFiltersOpen] = React.useState(false)
-      const filterId = React.useId()
       const [page, setPage] = React.useState(0)
       const [pageSize, setPageSize] = React.useState(10)
       const [view, setView] = React.useState('activity')
       const [healthTarget, setHealthTarget] = React.useState(null)
       const focusHealthTarget = React.useCallback(node => {
         if (!node) return
-        if (node.tagName === 'DETAILS') node.open = true
-        const control = node.querySelector(':scope > summary') ?? node
-        control.scrollIntoView({ block: 'nearest' })
-        control.focus({ preventScroll: true })
+        node.scrollIntoView({ block:'nearest' })
+        node.focus({ preventScroll:true })
+        if (node.classList.contains('dm-link')) node.click()
         setHealthTarget(null)
       }, [])
       const [library, setLibrary] = React.useState(null)
@@ -42,11 +39,14 @@
       const [error, setError] = React.useState('')
       const [notice, setNotice] = React.useState('')
       const [busy, setBusy] = React.useState('')
+      const historyRequest = React.useRef(0)
+      const settingsGuard = React.useRef(null)
+      const [stale, setStale] = React.useState(false)
+      const [sessionStale, setSessionStale] = React.useState(false)
       const [editing, setEditing] = React.useState(null)
       const [editError, setEditError] = React.useState('')
       const [confirmingId, setConfirmingId] = React.useState('')
-      const [purgingId, setPurgingId] = React.useState('')
-      const [selected, setSelected] = React.useState([])
+      const [selection, setSelected] = React.useState([])
       const [historyRecord, setHistoryRecord] = React.useState(null)
       const [historyData, setHistoryData] = React.useState(null)
       const [historyError, setHistoryError] = React.useState('')
@@ -63,6 +63,20 @@
       projectSelectionRef.current = projectSelection
       const activeSessionId = React.useRef(sessionId)
       activeSessionId.current = sessionId
+      const pageKey = JSON.stringify([sessionId,scope,projectSelection.key,page,pageSize,query,status,kind,topic])
+      const activePage = React.useRef(pageKey)
+      activePage.current = pageKey
+      React.useEffect(()=>{
+        setSelected([])
+        setConfirmingId('')
+        historyRequest.current++
+        setHistoryRecord(null)
+        setHistoryData(null)
+        setEditing(null)
+        setBulkTagOpen(false)
+        setTopicSuggestOpen(false)
+        setBulkTagValue('')
+      },[pageKey,view])
       const data = dataState !== null && dataState.scope === scope && dataState.sessionId === sessionId ? dataState : null
 
       React.useEffect(() => {
@@ -108,7 +122,7 @@
             ? (requestedSelection.sessionId === requestedSessionId ? requestedSelection.key : null) ??
               stats?.currentProjectKey ?? stats?.browseableProjectKeys?.[0]
             : undefined
-          const result = { scope, projectKey: selectedProjectKey ?? null, sessionId: requestedSessionId, stats,
+          const result = { pageKey, scope, projectKey: selectedProjectKey ?? null, sessionId: requestedSessionId, stats,
             activity: null, profile: null, list: null }
           if (requestedDataset === 'activity') {
             result.activity = await call('activity', { scope, projectKey: selectedProjectKey, days: 371 })
@@ -121,7 +135,7 @@
             })
             result.projectKey = result.list?.projectKey ?? result.projectKey
           }
-          if (isCurrent()) setData(result)
+          if (isCurrent()) { setStale(false); setData(result) }
         } catch (failure) {
           if (isCurrent()) setError(messageOf(failure))
         } finally {
@@ -140,10 +154,11 @@
         try {
           const stats = await call('stats', { sessionId: requestedSessionId, sessionOnly: true })
           if (request !== sessionRequestGeneration.current) return
+          setSessionStale(false)
           setSessionPanel({ sessionId: requestedSessionId, usage: stats?.contextUsage,
             policy: stats?.sessionPolicy, report: stats?.lastRecall ?? null, injectEnabled: stats?.injectEnabled })
         } catch {
-          // The next sample retries. Keep the last valid reading visible.
+          if (request === sessionRequestGeneration.current) setSessionStale(true)
         }
       }, [call, sessionId])
 
@@ -168,18 +183,22 @@
           if (refreshing) return
           refreshing = true
           try {
-            const stats = await call('stats', { scope })
-            if (!disposed) setData(current => current?.stats && current.scope === scope
-              ? { ...current, stats: { ...current.stats,
-                capture: stats?.capture, captureTimings: stats?.captureTimings,
-                idleMaintenance: stats?.idleMaintenance, captureStorage: stats?.captureStorage, captureStorageState: stats?.captureStorageState } }
-              : current)
+            const generation=loadGeneration.current
+            const stats=await call('stats',{scope,sessionId})
+            if (disposed || generation!==loadGeneration.current) return
+            const projectKey=scope==='project' ?
+              (projectSelection.sessionId===sessionId ? projectSelection.key : null) ?? stats.currentProjectKey ?? stats.browseableProjectKeys?.[0] : undefined
+            const activity=stats.health?.status==='unavailable'?null:await call('activity',{scope,projectKey,days:371})
+            if (disposed || generation!==loadGeneration.current) return
+            setData({scope,sessionId,stats,activity,projectKey:projectKey??null,list:null,profile:null})
+            setError('')
+            setStale(false)
           } catch {
-            // A periodic storage read must not clear the existing activity view.
+            if (!disposed) setStale(true)
           } finally { refreshing = false }
         }, 5000)
         return () => { disposed = true; clearInterval(timer) }
-      }, [view, call, scope])
+      }, [view, call, scope, sessionId, projectSelection])
 
       const reloadAfterRecallChange = React.useCallback(async () => {
         await Promise.all([load(), refreshSessionPanel()])
@@ -200,8 +219,8 @@
 
 
       React.useEffect(() => {
-        const listed = data === null ? null : data.list
-        if (listed === null || typeof listed.total !== 'number' || listed.total === 0) return
+        const listed = data?.pageKey===pageKey ? data.list : null
+        if (listed === null || typeof listed.total !== 'number') return
         if (page > 0 && page * pageSize >= listed.total) {
           setPage(Math.max(0, Math.ceil(listed.total / pageSize) - 1))
         }
@@ -210,16 +229,17 @@
       const runAction = async (key, action, success, showError = setError) => {
         if (call === null || busy !== '') return
         const projectView = projectViewGeneration.current
+        const targetPage = pageKey
         setBusy(key)
         showError('')
         try {
           const result = await action(call)
-          if (projectView !== projectViewGeneration.current) return
+          if (projectView !== projectViewGeneration.current || targetPage !== activePage.current) return
           if (typeof success === 'function') success(result)
           else if (success) setNotice(t(success))
           await load()
         } catch (failure) {
-          if (projectView === projectViewGeneration.current) showError(messageOf(failure))
+          if (projectView === projectViewGeneration.current && targetPage===activePage.current) showError(messageOf(failure))
         } finally {
           setBusy('')
         }
@@ -227,6 +247,7 @@
 
       const targetOf = (record) => ({
         id: record.id,
+        expectedRevision: record.revision,
         scope: record.scope,
         projectKey: record.projectKey === null ? undefined : record.projectKey,
       })
@@ -250,40 +271,37 @@
       const restore = (record) => runAction('restore:' + record.id, (invoke) => invoke('restoreMemory', targetOf(record)), 'notice.restored')
 
       const purge = (record) => {
-        if (purgingId !== record.id) {
-          setPurgingId(record.id)
-          return
-        }
-        setPurgingId('')
+        if (!window.confirm(t('ui.purge'))) return
         void runAction('purge:' + record.id, (invoke) => invoke('purgeMemory', targetOf(record)), 'notice.purged')
       }
 
       const openHistory = async (record) => {
         if (call === null) return
-        const projectView = projectViewGeneration.current
+        const request = ++historyRequest.current
         setHistoryRecord(record)
         setHistoryData(null)
         setHistoryError('')
         setHistoryBusy(true)
         try {
           const history = await call('history', targetOf(record))
-          if (projectView === projectViewGeneration.current) setHistoryData(history)
+          if (request !== historyRequest.current) return
+          if (history.id !== record.id || history.projectKey !== record.projectKey ||
+              history.scope !== record.scope || history.revisions[0]?.revision !== record.revision) throw Error(t('ui.changed'))
+          setHistoryData(history)
         } catch (failure) {
-          if (projectView === projectViewGeneration.current) setHistoryError(messageOf(failure))
+          if (request===historyRequest.current) setHistoryError(messageOf(failure))
         } finally {
-          if (projectView === projectViewGeneration.current) setHistoryBusy(false)
+          if (request===historyRequest.current) setHistoryBusy(false)
         }
       }
 
-      const restoreRevision = (revision) => {
-        if (historyRecord === null) return
-        const projectView = projectViewGeneration.current
-        void runAction('revision:' + revision, (invoke) => invoke('restoreRevision', {
-          ...targetOf(historyRecord),
-          revision,
-        }), 'notice.restored').then(() => {
-          if (projectView === projectViewGeneration.current) setHistoryRecord(null)
-        })
+      const restoreRevision = revision => {
+        if (!historyRecord || historyRecord.id!==historyData?.id || busy || !window.confirm(t('ui.restore',{revision}))) return
+        const request=historyRequest.current
+        void runAction('revision:'+revision,invoke=>invoke('restoreRevision',{...targetOf(historyRecord),revision}),()=>{
+          if(request===historyRequest.current) closeHistory()
+          setNotice(t('notice.restored'))
+        }, setHistoryError)
       }
 
       const toggleSelected = (id) => {
@@ -293,10 +311,12 @@
       }
 
       const bulk = async (action, extra) => {
-        if (!selected.length) return
-        return runAction('bulk:' + action, invoke => invoke('bulkAction', { action, ...topicScope, ids: selected, ...extra }), result => {
+        if (!selected.length || loading || queryInput.trim()!==query || busy) return
+        if (action==='delete' && !window.confirm(t('ui.delete',{count:selected.length}))) return
+        const expectedRevisions = Object.fromEntries(items.filter(r=>selected.includes(r.id)).map(r=>[r.id,r.revision]))
+        return runAction('bulk:' + action, invoke => invoke('bulkAction', { action, ...topicScope, ids: selected, expectedRevisions, ...extra }), result => {
           if (result.rolledBack === true) {
-            setNotice(t('notice.bulkRolledBack', { failed: String(result.failedCount) }))
+            setNotice(t('notice.bulkRolledBack', { failed: String(result.failedCount) })+' '+(result.failed?.[0]?.reason ?? ''))
           } else if (result.failedCount > 0) {
             setNotice(t('notice.bulkPartial', { updated: String(result.updatedCount), failed: String(result.failedCount) }))
           } else {
@@ -349,18 +369,26 @@
         }, setEditError)
       }
 
+      const previousView=React.useRef(view)
+      React.useEffect(()=>{
+        const prev=previousView.current
+        previousView.current=view
+        if (prev!==view && typeof document!=='undefined') document.getElementById('dm-open-'+prev)?.focus()
+      },[view])
       const heading = h('h2', { className: 'dsh-memory-heading' }, t('panel.title'))
-      const header = h('header', { className: 'dsh-memory-header' }, heading)
+      const health = data?.stats?.health?.status
+      const header = h('header', { className: 'dsh-memory-header' }, heading,
+        health ? h('span', {className:'dm-health', 'data-status':health}, t('health.'+health)) : null)
 
       if (transport.status === 'loading') {
 
-      return h('div', { className: 'dsh-memory-root' },
+        return panelRoot(
           header,
           h('p', { className: 'dsh-memory-muted', role: 'status' }, t('list.loading')))
       }
 
       if (transport.status === 'unavailable') {
-        return h('div', { className: 'dsh-memory-root' },
+        return panelRoot(
           header,
           h('div', { className: 'dsh-memory-error-card', role: 'alert' },
             h('h3', { className: 'dsh-memory-error-title' }, t('list.unavailable.title')),
@@ -370,8 +398,9 @@
 
       const stats = data === null ? null : data.stats
       const activeSessionPanel = sessionPanel?.sessionId === sessionId ? sessionPanel : null
-      const listed = data === null ? null : data.list
+      const listed = data?.pageKey===pageKey ? data.list : null
       const items = listed === null ? [] : listed.items
+      const selected = selection.filter(id=>items.some(record=>record.id===id))
       const total = listed === null ? 0 : listed.total
       const kindCounts = listed !== null && listed.kindCounts !== undefined && listed.kindCounts !== null ? listed.kindCounts : {}
       const kindCountsTotal = Object.values(kindCounts).reduce((sum, value) => sum + (Number(value) || 0), 0)
@@ -400,7 +429,6 @@
         setEditing(null)
         setEditError('')
         setConfirmingId('')
-        setPurgingId('')
         setHistoryRecord(null)
         setHistoryData(null)
         setHistoryError('')
@@ -417,25 +445,22 @@
       const hasMemories = stats?.total > 0
       const showMissingProject = !filtering && scope === 'project' && currentProjectKey === null && hasMemories
 
-      const sections = [
-        { key: 'activity', views: ['activity'] },
-        { key: 'memory', views: ['memory', 'library', 'profile'] },
-        { key: 'brief', views: ['brief'] },
-        { key: 'settings', views: ['capture', 'data', 'obsidian'] },
-      ]
-      const section = sections.find(item => item.views.includes(view)) ?? sections[0]
-      const navButtons = (items, label, secondary = false) => h('nav', {
-        className: secondary ? 'dsh-memory-subnav' : 'dsh-memory-view-tabs', 'aria-label': label,
-      }, items.map(item => h('button', {
-        key: item.value, type: 'button', className: 'dsh-memory-view-tab',
-        'aria-current': item.active ? 'page' : undefined,
-        'data-active': item.active ? 'true' : 'false',
-        onClick: () => { setHealthTarget(null); setView(item.value) },
-      }, item.label)))
-      const viewTabs = h('div', { className: 'dsh-memory-navigation' },
-        navButtons(sections.map(item => ({ value: item.views[0], label: t('section.' + item.key), active: item.key === section.key })), t('nav.sections')),
-        section.views.length > 1 ? navButtons(section.views.map(value => ({ value, label: t('view.' + value), active: view === value })), t('section.' + section.key), true) : null)
-      const pageTop = h('div', { className: 'dsh-memory-page-top' }, header, viewTabs)
+      const main = ['brief','library','profile'].includes(view)?'memory':['data','obsidian'].includes(view)?'capture':view
+      const secondary = main!==view
+      const navigate = next => {
+        if (next===view || settingsGuard.current?.()===false) return
+        setHealthTarget(null)
+        setView(next)
+      }
+      const viewTabs = h('div',{className:'dm-seg dm-tabs',role:'tablist','aria-label':t('nav.sections'),onKeyDown:radioKeys},
+        [['activity','activity'],['memory','memory'],['capture','settings']].map(([id,name])=>
+          h('button',{type:'button',key:id,role:'tab','aria-selected':id===main,tabIndex:id===main?0:-1,
+            onClick:()=>navigate(id)}, t('section.'+name))))
+      const pageTop = secondary ? null : h('div',{className:'dsh-memory-page-top'},header,viewTabs)
+      const links = ids=>h('div',{className:'dm-group dm-shortcuts'},ids.map(id=>h('button',{type:'button',key:id,
+        id:'dm-open-'+id, className:'dm-link',onClick:()=>navigate(id)},
+        h('span',null,t(id==='brief'?'section.brief':'view.'+id)),h(Chevron))))
+      const subview = content => panelRoot(h(Page,{t,title:view==='brief'?t('section.brief'):t('view.'+view),onClose:()=>navigate(main)},content))
       const navigateHealth = target => {
         const destination = { extraction: 'activity', semantic: 'activity', capture: 'capture',
           index: 'capture', injection: 'capture', sync: 'obsidian' }[target]
@@ -445,49 +470,53 @@
       }
       const healthRef = target => target === healthTarget ? focusHealthTarget : null
 
-      if (stats?.health?.status === 'unavailable') return h('div', { className: 'dsh-memory-root' }, header, h(HealthStatus, { health: stats.health, t }))
+      if (stats?.health?.status === 'unavailable') return panelRoot(header, h(HealthStatus, { health: stats.health, t }))
 
       if (view === 'brief') {
-        return h('div', { className: 'dsh-memory-root' }, pageTop,
+        return subview(h(React.Fragment,null,
           error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error) : null,
-          h(ProjectBrief, { call, sessionId, t, locale, initialProject: stats?.currentProjectKey, projectKeys: stats?.projectKeys ?? [] }))
+          h(ProjectBrief, { call, sessionId, t, locale, initialProject: stats?.currentProjectKey, projectKeys: stats?.projectKeys ?? [] })))
       }
 
       if (view === 'activity') {
-        return h('div', { className: 'dsh-memory-root' }, pageTop,
-          error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error) : null,
+        return panelRoot(pageTop,
+          error ? h('div',{className:'dsh-memory-pair',role:'alert'},
+            h('p',{className:'dsh-memory-error-text'},error),
+            h('button',{type:'button',className:'dsh-memory-button',onClick:()=>load()},t('list.error.retry'))) : null,
+          loading && !stats ? h('p',{role:'status'},t('list.loading')) : null,
           stats ? h('div', { className: 'dsh-memory-activity-view' },
+            stale || sessionStale ? h('p',{role:'status',className:'dsh-memory-error-text'},t('ui.stale')):null,
             h(MemoryTotals, { stats, t, locale }),
+            h(ActivityHeatmap,{activity:data?.activity,t,locale}),
+
             h('div', { className: 'dsh-memory-activity-overview' },
               h(ContextUsage, { sessionId,
                 sample: activeSessionPanel === null ? null : { sessionId: activeSessionPanel.sessionId, usage: activeSessionPanel.usage },
                 enabled: (activeSessionPanel?.injectEnabled ?? stats.injectEnabled) && activeSessionPanel?.policy?.read !== false, preparing: sessionRunning === true, t, locale }),
               h(MemoryStatus, { key: sessionId, call, sessionId, stats, sample: activeSessionPanel, refresh: refreshSessionPanel,
-                running: sessionRunning, t, locale, onSaved: load })),
+                running: sessionRunning, t, locale, onSaved: load, onRecallChange: reloadAfterRecallChange })),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
-              h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
+              h('div',{className:'dm-group'},h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
               h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
-              activeSessionPanel?.report ? h(RecallReport, { report: activeSessionPanel.report, t, locale, call, onSaved: reloadAfterRecallChange }) : null,
+              activeSessionPanel?.report && activeSessionPanel.policy?.read === false ? h(RecallReport, { key: activeSessionPanel.report.at, report: activeSessionPanel.report, t, locale, call, onSaved: reloadAfterRecallChange }) : null,
               stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null,
-              stats.idleMaintenance ? h(ActivityDisclosure, { title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
-              h(ActivityTrends, { stats, activity: data?.activity, t, locale }))) : null)
+              stats.idleMaintenance ? h(ActivityDisclosure, { t, title: t('idle.title'), value: t('idle.' + stats.idleMaintenance) }) : null,
+              h(ActivityTrends, { stats, activity: data?.activity, t, locale })))) : null)
       }
 
       if (view === 'profile') {
-        return h('div', { className: 'dsh-memory-root' },
-          pageTop,
+        return subview(h(React.Fragment,null,
           notice === '' ? null : h('p', { className: 'dsh-memory-notice', role: 'status' }, notice),
           error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error),
-          h(ProfileView, { profile: data === null ? null : data.profile, t }))
+          loading ? h('p',{role:'status'},t('list.loading')) : h(ProfileView, { profile: data === null ? null : data.profile, t })))
       }
 
       if (view === 'library') {
-        return h('div', { className: 'dsh-memory-root' },
-          pageTop,
+        return subview(h(React.Fragment,null,
           notice === '' ? null : h('p', { className: 'dsh-memory-notice', role: 'status' }, notice),
           error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error),
-          h(KnowledgeLibrary, {
+          h(KnowledgeLibrary, { onConfigure: () => navigate('obsidian'),
             data: library,
             loading: libraryLoading,
             error: libraryError,
@@ -497,16 +526,16 @@
             onChanged: () => {
               setLibraryRefresh((value) => value + 1)
             },
-          }))
+          })))
       }
 
       if (view === 'capture' || view === 'data' || view === 'obsidian') {
-        return h('div', { className: 'dsh-memory-root' },
-          pageTop,
-          notice === '' ? null : h('p', { className: 'dsh-memory-notice', role: 'status' }, notice),
-          error === '' ? null : h('p', { className: 'dsh-memory-error-text', role: 'alert' }, error),
-          h(SettingsCard, { stats, call, t, onSaved: load, group: view, onRebuild: rebuild, rebuilding: busy === 'rebuild',
-            actionBusy: busy !== '', focusRef: healthRef }))
+        const card = h(React.Fragment,null,
+          notice ? h('p',{role:'status',className:'dsh-memory-notice'},notice):null,
+          error ? h('p',{role:'alert',className:'dsh-memory-error-text'},error):null,
+          h(SettingsCard,{stats,call,t,onSaved:load,group:view,onRebuild:rebuild,rebuilding:busy==='rebuild',
+            actionBusy:busy!=='',focusRef:healthRef,guard:settingsGuard,sessionStore:store,key:view}))
+        return secondary ? subview(card) : panelRoot(pageTop,links(['data','obsidian']),card)
       }
 
       const suggestionItems = topicSuggestions !== null && Array.isArray(topicSuggestions.suggestions) ? topicSuggestions.suggestions : []
@@ -547,19 +576,22 @@
           diffNode,
           h('div', { className: 'dsh-memory-history-foot' },
             h('span', { className: 'dsh-memory-row-meta' }, t('history.time', { time: formatTime(revision.updatedAt, locale) })),
-            h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => restoreRevision(revision.revision) }, t('history.restore'))))
+            isCurrent ? null : h('button', { type: 'button', disabled:!!busy, className: 'dsh-memory-button', onClick: () => restoreRevision(revision.revision) }, t('history.restore'))))
       })
-      const closeHistory = () => setHistoryRecord(null)
-      const historyModal = historyRecord === null ? null : h(PanelDialog, { title: t('history.title'), onClose: closeHistory },
+      const closeHistory = () => { historyRequest.current++; setHistoryRecord(null); setHistoryData(null) }
+      const pageFeedback = error ? h('p',{role:'alert',className:'dsh-memory-error-text'},error) :
+        notice ? h('p',{role:'status',className:'dsh-memory-notice'},notice) : null
+      const historyModal = historyRecord === null ? null : h(Page, { t, title: t('history.title'), busy: !!busy, onClose: closeHistory },
         historyBusy
           ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('history.loading'))
           : historyError !== ''
             ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, historyError)
             : h('ul', { className: 'dsh-memory-history' }, revisionRows),
         h('div', { className: 'dsh-memory-modal-actions' },
-          h('button', { type: 'button', className: 'dsh-memory-button', onClick: closeHistory }, t('actions.close'))))
+          h('button', { type: 'button', className: 'dsh-memory-button', onClick: closeHistory, disabled:!!busy }, t('actions.close'))))
       const closeBulkTag = () => { setBulkTagOpen(false); setBulkTagValue('') }
-      const bulkTagModal = bulkTagOpen ? h(PanelDialog, { title: t('bulk.tagTitle'), onClose: closeBulkTag, busy: busy !== '' },
+      const bulkTagModal = bulkTagOpen ? h(Page, { t, title: t('bulk.tagTitle'), onClose: closeBulkTag, busy: busy !== '' },
+        pageFeedback,
         h('input', {
           className: 'dsh-memory-input',
           'aria-label': t('bulk.tagTitle'),
@@ -571,16 +603,16 @@
           h('button', { type: 'button', className: 'dsh-memory-button', onClick: closeBulkTag, disabled: busy !== '' }, t('actions.cancel')),
           h('button', { type: 'button', className: 'dsh-memory-button dsh-memory-button-primary', disabled: bulkTagValue.trim() === '' || busy !== '', onClick: submitBulkTag }, t('bulk.tagApply')))) : null
       const closeTopicSuggestions = () => setTopicSuggestOpen(false)
-      const topicModal = topicSuggestOpen ? h(PanelDialog, { title: t('topic.mergeTitle'), onClose: closeTopicSuggestions },
+      const topicModal = topicSuggestOpen ? h(Page, { t, title: t('topic.mergeTitle'), onClose: closeTopicSuggestions },
+        pageFeedback,
         topicSuggestBusy ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('history.loading')) : suggestionNode,
         h('div', { className: 'dsh-memory-modal-actions' },
           h('button', { type: 'button', className: 'dsh-memory-button', onClick: closeTopicSuggestions }, t('actions.close')))) : null
 
       const topics = Object.keys(topicCounts).filter(key => key !== '__none__').sort()
-      const filterCount = Number(status !== '') + Number(topic !== '')
       const showSelection = error === '' && items.length > 0 && selected.length > 0
       const selectionToolbar = h('div', { className: 'dsh-memory-bulk', 'data-inactive': !showSelection },
-        h('span', { className: 'dsh-memory-bulk-count', role: 'status' }, t('bulk.selected', { count: String(selected.length) })),
+        h('span', { className: 'dsh-memory-bulk-count', role: 'status' }, t('ui.selection', { count: String(selected.length) })),
         h('div', { className: 'dsh-memory-bulk-actions' },
           h('button', {
             type: 'button', className: 'dsh-memory-button',
@@ -600,14 +632,16 @@
             firstSelected?.focus({ preventScroll: true })
           } }, t('bulk.clear')),
           status === 'deleted' ? null : h('div', { className: 'dsh-memory-danger-actions' },
-            h('button', { type: 'button', className: 'dsh-memory-button', 'data-danger': 'true', onClick: () => bulk('delete') }, t('bulk.delete')))))
+            h('button', { type: 'button', className: 'dsh-memory-button', 'data-danger': 'true', disabled: loading || !!busy || queryInput.trim()!==query, onClick: () => bulk('delete') }, t('bulk.delete')))))
 
-      return h('div', { className: 'dsh-memory-root' },
-        pageTop,
+      return panelRoot(pageTop,
+        links(['brief','library','profile']),
         h('div', { className: 'dsh-memory-toolbar' },
           h('div', { className: 'dsh-memory-search-row' },
             h('div', { className: 'dsh-memory-search' },
-              h('span', { className: 'dsh-memory-search-icon', 'aria-hidden': true }),
+              h('svg',{className:'dsh-memory-search-icon',viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',
+                strokeWidth:1.5,strokeLinecap:'round','aria-hidden':true},
+                h('circle',{cx:7,cy:7,r:4.5}),h('path',{d:'M10.5 10.5 14 14'})),
               h('input', {
                 className: 'dsh-memory-input',
                 type: 'search',
@@ -615,12 +649,14 @@
                 placeholder: t('filter.searchPlaceholder'),
                 onChange: event => setQueryInput(event.target.value),
                 'aria-label': t('filter.search'),
-              })),
-            h('button', {
-              type: 'button', className: 'dsh-memory-button dsh-memory-filter-toggle',
-              'aria-expanded': filtersOpen, 'aria-controls': filterId,
-              onClick: () => setFiltersOpen(!filtersOpen),
-            }, t('filter.more'), filterCount > 0 ? ' · ' + filterCount : ''),
+              }),
+              queryInput ? h('button',{className:'dm-search-clear',type:'button','aria-label':t('ui.clearSearch'),
+                onClick:event=>{
+                  event.currentTarget.previousElementSibling.focus()
+                  setQueryInput('')
+                  setQuery('')
+                  setPage(0)
+                }},'×') : null),
             h('button', {
               type: 'button',
               className: 'dsh-memory-button',
@@ -629,8 +665,8 @@
             }, t('actions.refresh'))),
           h('div', { className: 'dsh-memory-scope' },
             h(Field, { label: t('filter.scope') },
-            h(Select, {
-              className: 'dsh-memory-select',
+            h(Choice, { t,
+              chips:true, className: 'dsh-memory-select',
               value: scope,
               onChange: (event) => {
                 projectViewGeneration.current += 1
@@ -646,7 +682,6 @@
                 setSelected([])
                 setEditing(null)
                 setConfirmingId('')
-                setPurgingId('')
                 setHistoryRecord(null)
                 setHistoryData(null)
                 setTopicSuggestOpen(false)
@@ -657,17 +692,17 @@
             h('option', { value: 'project' }, t('filter.scope.project')),
             h('option', { value: 'global' }, t('filter.scope.global')))),
           scope === 'project' && projectOptions.length > 1 ? h(Field, { label: t('filter.project') },
-            h(Select, {
-              className: 'dsh-memory-select dsh-memory-project-select',
+            h(Choice, { t,
+              list:true, className: 'dsh-memory-select dsh-memory-project-select',
               value: currentProjectKey ?? '',
               onChange: event => selectProject(event.target.value),
               'aria-label': t('filter.project'),
               title: currentProjectKey ?? '',
             }, projectOptionsFor(projectOptions, t))) : null),
-          h('div', { className: 'dsh-memory-filter-details', id: filterId, hidden: !filtersOpen },
+          h('div', { className: 'dsh-memory-filter-details' },
             h(Field, { label: t('filter.status') },
-            h(Select, {
-              className: 'dsh-memory-select',
+            h(Choice, { t,
+              chips:true, className: 'dsh-memory-select',
               value: status,
               onChange: (event) => {
                 setStatus(event.target.value)
@@ -676,9 +711,9 @@
               'aria-label': t('filter.status'),
             },
             h('option', { value: '' }, t('filter.status.all')),
-            STATUSES.map((value) => h('option', { key: value, value }, t('status.' + value))))),
+            STATUSES.map((value) => h('option', { key: value, value }, t(value==='deleted'?'ui.trash':'status.' + value))))),
             h(Field, { label: t('filter.topic') },
-              h(Select, { className: 'dsh-memory-select', value: topic,
+              h(Choice, { t, list:true, className: 'dsh-memory-select', value: topic,
                 'aria-label': t('filter.topic'),
                 onChange: event => { setTopic(event.target.value); setPage(0) },
               },
@@ -698,11 +733,11 @@
           }, t('list.error.retry')))),
         data === null ? null : h('div', { className: 'dsh-memory-list-context' },
           h('div', { className: 'dsh-memory-list-head', 'data-inactive': showSelection },
-          h('div', { className: 'dsh-memory-kind-tabs', role: 'tablist', 'aria-label': t('filter.kind') },
+          h('div', { className: 'dsh-memory-kind-tabs', role: 'group', 'aria-label': t('filter.kind') },
+            h('span',{className:'dm-filter-label'},t('filter.kind')),
             h('button', {
               type: 'button',
-              role: 'tab',
-              'aria-selected': kind === '',
+              'aria-pressed': kind === '',
               'data-active': kind === '' ? 'true' : 'false',
               className: 'dsh-memory-kind-tab',
               onClick: () => {
@@ -713,8 +748,7 @@
             KINDS.map((value) => h('button', {
               key: value,
               type: 'button',
-              role: 'tab',
-              'aria-selected': kind === value,
+              'aria-pressed': kind === value,
               'data-active': kind === value ? 'true' : 'false',
               className: 'dsh-memory-kind-tab',
               onClick: () => {
@@ -725,8 +759,8 @@
           kind === '' && total === kindCountsTotal ? null
             : h('span', { className: 'dsh-memory-list-total' }, t('pager.total', { total: String(total) }))),
           selectionToolbar),
-        loading && data === null ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('list.loading')) : null,
-        error !== '' || (loading && data === null) ? null : items.length === 0
+        (loading || data?.pageKey!==pageKey) && listed === null && !error ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('list.loading')) : null,
+        error !== '' || ((loading || data?.pageKey!==pageKey) && listed === null && !error) ? null : items.length === 0
           ? h('div', { className: 'dsh-memory-empty' },
             h('p', { className: 'dsh-memory-empty-title' }, filtering ? t('list.noMatch') : t(hasMemories ? 'list.empty.scope' : 'list.empty.title')),
             filtering || showMissingProject
@@ -738,9 +772,9 @@
           : h('ul', { className: 'dsh-memory-list' },
             items.map((record) => {
               const deleted = record.status === 'deleted'
-              const isConfirming = (deleted ? purgingId : confirmingId) === record.id
+              const isConfirming = !deleted && confirmingId===record.id
               const actionBusy = busy !== ''
-              const deleteLabel = deleted ? (isConfirming ? 'actions.purgeConfirm' : 'actions.purge')
+              const deleteLabel = deleted ? 'actions.purge'
                 : (isConfirming ? 'actions.deleteConfirm' : 'actions.delete')
               const deleteRecord = () => {
                 if (deleted) { void purge(record); return }
@@ -764,11 +798,16 @@
                 Array.isArray(record.tags) && record.tags.length > 0
                   ? h('ul', { className: 'dsh-memory-tags' }, record.tags.map((tag, index) => h('li', { key: tag + ':' + index, className: 'dsh-memory-tag' }, tag)))
                   : null,
-                h('div', { className: 'dsh-memory-row-foot' },
-                  h('span', { className: 'dsh-memory-row-meta' },
+                h(Drill, { t, className: 'dsh-memory-row-foot dsh-memory-disclosure',
+                  onOpen:()=>{setConfirmingId('');setNotice('')}, onExit:()=>setConfirmingId(''), suspended:!!editing||!!historyRecord, busy:actionBusy, title:t('row.manage') },
+                  h('span', { className: 'dsh-memory-disclosure-head' },
+                    h('span', { className: 'dsh-memory-row-meta' },
                     h('span', null, record.recallCount ? t('ins.uses',{count:record.recallCount,time:formatTime(record.lastRecalledAt,locale)}) : t('ins.noUsage')),
                     h('span', null, t('row.updated', { value: formatTime(record.updatedAt, locale) })),
                     h('span', null, t('row.confidence', { value: Number(record.confidence).toFixed(2) }))),
+                    h('span', { className: 'dsh-memory-inspect' }, t('row.manage'))),
+                  h('p',{className:'dsh-memory-history-content'},record.content),
+                  pageFeedback,
                   h('div', { className: 'dsh-memory-row-controls' },
                     h('div', { className: 'dsh-memory-row-actions' },
                       deleted
@@ -825,7 +864,10 @@
                           disabled: actionBusy,
                         }, t('actions.history')),
                       ]),
-                    h('div', { className: 'dsh-memory-row-danger' }, h('button', {
+                    h('div', { className: 'dsh-memory-row-danger dm-group' },
+                      h('strong',null,t('ui.danger')),
+                      isConfirming?h('button',{type:'button',className:'dsh-memory-button',onClick:()=>setConfirmingId('')},t('actions.cancel')):null,
+                      h('button', {
                       type: 'button',
                       className: 'dsh-memory-button',
                       'data-danger': 'true',
@@ -839,7 +881,7 @@
           h('div', { className: 'dsh-memory-pager-actions' },
             h('label', { className: 'dsh-memory-page-size' },
               h('span', null, t('pager.perPageLabel')),
-              h(Select, {
+              h(Choice, { t,
                 className: 'dsh-memory-select dsh-memory-page-select',
                 value: String(pageSize),
                 onChange: (event) => {

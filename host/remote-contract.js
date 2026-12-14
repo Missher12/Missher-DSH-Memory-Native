@@ -519,7 +519,8 @@ export function restoreMemory(backend, raw) {
   const current = backend.store.find(target.id, target.scopes)
   if (current === undefined) throw new PanelInputError('memory not found in the requested scope')
   if (current.status !== 'deleted') throw new PanelInputError('only deleted memories can be restored')
-  const updated = backend.store.update(target.id, { status: 'active' }, target.scopes, { restore: true, requireDeleted: true })
+  const updated = backend.store.update(target.id, { status: 'active' }, target.scopes, { restore: true, requireDeleted: true, expectedRevision: raw.expectedRevision })
+  if (!updated && raw.expectedRevision != null) throw new PanelInputError('这条记忆已修改，请刷新后再确认。')
   if (!updated) throw new PanelInputError('only deleted memories can be restored')
   backend.index.upsert(updated)
   return { record: projectRecord(updated) }
@@ -541,7 +542,8 @@ export function restoreRevision(backend, raw) {
     importance: candidate.importance ?? 0.5,
     pinned: candidate.pinned === true,
     status: 'active',
-  }, target.scopes, { restore: true })
+  }, target.scopes, { restore: true, expectedRevision: input.expectedRevision })
+  if (!updated && input.expectedRevision != null) throw new PanelInputError('这条记忆已修改，请刷新后再确认。')
   if (!updated) throw new PanelInputError('memory not found in the requested scope')
   backend.index.upsert(updated)
   return { record: projectRecord(updated) }
@@ -553,7 +555,7 @@ export function purgeMemory(backend, raw) {
   const current = backend.store.find(target.id, target.scopes)
   if (current === undefined) throw new PanelInputError('memory not found in the requested scope')
   if (current.status !== 'deleted') throw new PanelInputError('only deleted memories can be purged')
-  const purged = backend.store.purge(target.id, target.scopes)
+  const purged = backend.store.purge(target.id, target.scopes, { requireDeleted: true, expectedRevision: raw.expectedRevision })
   if (!purged) throw new PanelInputError('memory could not be purged')
   backend.index.remove(target.id)
   return { purged: true, id: target.id }
@@ -608,6 +610,9 @@ export function bulkAction(backend, raw) {
   const failed = []
   const ids = new Set()
   const patch = current => {
+    if (input.expectedRevisions != null && input.expectedRevisions[current.id] !== current.revision) {
+      throw new PanelInputError('所选记忆已修改，请刷新后再确认。')
+    }
     if (action === 'archive') return { status: 'archived' }
     if (action === 'delete') return { status: 'deleted' }
     if (action === 'tag') return { tags: [...new Set([...(current.tags ?? []), ...tags])] }
@@ -1027,7 +1032,8 @@ export function applyRemove(backend, raw) {
   }
   const current = backend.store.find(target.id, target.scopes)
   if (current === undefined) throw new PanelInputError('memory not found in the requested scope')
-  const removed = backend.store.remove(target.id, target.scopes)
+  const removed = backend.store.remove(target.id, target.scopes, raw.expectedRevision)
+  if (!removed && raw.expectedRevision != null) throw new PanelInputError('这条记忆已修改，请刷新后再确认。')
   if (removed === undefined) throw new PanelInputError('memory not found in the requested scope')
   backend.index.remove(target.id)
   return { id: target.id, status: removed.status, revision: removed.revision }

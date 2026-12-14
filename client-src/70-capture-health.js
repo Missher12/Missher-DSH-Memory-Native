@@ -17,17 +17,13 @@
     function ExtractionStatus({ stats, call, t, onSaved, focusRef }) {
       const [retrying, setRetrying] = React.useState(false)
       const [notice, setNotice] = React.useState('')
+      const [open,setOpen]=React.useState(false)
       const [inspection, setInspection] = React.useState(null)
       const inspectGeneration = React.useRef(0)
       const counts = stats.capture ?? {}
       const states = ['pending', 'running', 'partial', 'failed', 'unknown']
       const inspectStates = ['partial', 'failed', 'pending', 'unknown']
       const captureTasks = review => Array.isArray(review?.tasks) ? review.tasks : []
-      const nextRecovery = (review, unconfirmedOnly = false) => {
-        const eligible = captureTasks(review).filter(task => task.recovery?.eligible === true && !task.continuationTaskIds?.length)
-        if (unconfirmedOnly) return eligible.find(task => task.recovery.requiresConfirmation === true)
-        return inspectStates.map(state => eligible.find(task => task.status === state)).find(Boolean)
-      }
       const queued = states.filter(state => counts[state] > 0)
       const showTasks = queued.some(state => state !== 'running') || stats.health?.issues?.some(code => CAPTURE_HEALTH_ISSUES.includes(code))
       const stopped = Math.min(counts.partial ?? 0, stats.captureStoppedPartial ?? 0)
@@ -47,77 +43,53 @@
           if (generation === inspectGeneration.current) setInspection({ error: messageOf(failure) })
         }
       }
-      const retryCapture = async (unconfirmedOnly = false) => {
-        if (call === null || retrying) return
+      const retryCapture = async task => {
+        if (!call || retrying || !task.recovery.eligible) return
+        const confirmUnknown=task.recovery.requiresConfirmation===true
+        const question=t(confirmUnknown?'settings.captureUnknownConfirm':'ui.retryAsk')
+        if (!window.confirm(t('activity.queue.'+task.status,{count:1})+' · '+task.id+'\n'+question)) return
         setRetrying(true)
         setNotice('')
         try {
-          const status = await call('captureStatus', {})
-          const task = nextRecovery(status, unconfirmedOnly)
-          if (task === undefined) {
-            setNotice(t('settings.captureNothing'))
-            return
-          }
-          const confirmUnknown = task.recovery.requiresConfirmation === true
-          if (confirmUnknown && !window.confirm(t('settings.captureUnknownConfirm'))) return
-          await call('captureRetry', { taskId: task.id, confirmUnknown,
-            ...(Number.isSafeInteger(task.revision) ? { expectedRevision: task.revision } : {}) })
+          await call('captureRetry',{taskId:task.id,confirmUnknown,expectedRevision:task.revision})
           setNotice(t('settings.captureRetried'))
-          onSaved()
-          void inspect()
+          await onSaved()
         } catch (failure) {
-          setNotice(t('settings.captureRetryFailed', { reason: messageOf(failure) }))
+          setNotice(t('settings.captureRetryFailed',{reason:messageOf(failure)}))
         } finally {
+          await inspect()
           setRetrying(false)
         }
       }
-
-      const reasons = new Map()
-      const review = inspection?.status
-      const next = nextRecovery(review)
-      const reviewUnconfirmed = next && next.recovery.requiresConfirmation !== true && nextRecovery(review, true)
-      let shown = 0
-      for (const task of captureTasks(review)) {
-        if (!inspectStates.includes(task.status)) continue
-        const state = task.status === 'partial' && task.recovery?.eligible === false ? 'stopped' : task.status
-        const statusReason = state === 'stopped'
-          ? t('settings.captureStopped', { reason: task.recovery.reason })
-          : task.reason || t('settings.captureNoReason')
-        const diagnostics = [
-          task.resultFailureCode ? t('settings.captureErrorCode', { code: task.resultFailureCode }) : null,
-          Number.isInteger(task.resultHttpStatus) ? 'HTTP ' + task.resultHttpStatus : null,
-          task.resultRequestId ? t('settings.captureRequestId', { id: task.resultRequestId }) : null,
-        ]
-        const reason = [statusReason, ...diagnostics].filter(Boolean).join(' · ')
-        const key = JSON.stringify([state, reason])
-        const group = reasons.get(key) ?? { state, reason, count: 0 }
-        group.count++
-        reasons.set(key, group)
-        shown++
-      }
-      const total = inspectStates.reduce((sum, state) => sum + (review?.counts?.[state] ?? 0), 0)
-      return h('section', { className: 'dsh-memory-extraction-status' },
-        h('div', { className: 'dsh-memory-activity-line' },
-          h(ActivityHeading, { title: t('activity.extraction'), value, warning })),
-        stats.captureBudget?.automaticPaused && counts.pending > 0
-          ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.capturePaused')) : null,
-        showTasks && call ? h('details', { ref: focusRef, className: 'dsh-memory-disclosure dsh-memory-extraction-tasks',
-          onToggle: event => { if (event.currentTarget.open) void inspect() } },
-          h('summary', { className: 'dsh-memory-disclosure-head' }, t('settings.captureInspect')),
-          h('div', { className: 'dsh-memory-activity-details' },
-            inspection === null ? h('p', { className: 'dsh-memory-muted', role: 'status' }, t('settings.loading')) : null,
-            inspection?.error ? h('p', { className: 'dsh-memory-error-text', role: 'alert' }, inspection.error) : null,
-            review && (shown < total || shown === 0) ? h('p', { className: 'dsh-memory-muted' },
-              t(shown < total ? 'settings.captureRecentTasks' : 'settings.captureNoTasks', { shown, total })) : null,
-            reasons.size ? h('ul', { className: 'dsh-memory-activity-issues' }, [...reasons].map(([key, item]) =>
-              h('li', { key }, t('activity.queue.' + item.state, { count: item.count }), ' · ', item.reason))) : null,
-            next ? h('div', { className: 'dsh-memory-detail-actions' },
-              h('p', { className: 'dsh-memory-help' }, t('settings.captureRetryCost')),
-              h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => retryCapture(), disabled: retrying },
-                t('settings.captureRetry')),
-              reviewUnconfirmed ? h('button', { type: 'button', className: 'dsh-memory-button',
-                onClick: () => retryCapture(true), disabled: retrying }, t('settings.captureReviewUnconfirmed')) : null) : null,
-            notice ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null)) : null)
+      const review=inspection?.status
+      const tasks=captureTasks(review).filter(task=>inspectStates.includes(task.status))
+      const total=inspectStates.reduce((sum,state)=>sum+(review?.counts?.[state]??0),0)
+      const [offset,setOffset]=React.useState(0)
+      const start=offset<tasks.length?offset:0
+      const heading=h(ActivityHeading,{title:t('activity.extraction'),value,warning})
+      if (!open && (!showTasks || !call)) return h('div',{className:'dsh-memory-activity-line'},heading)
+      return h(Drill,{t,triggerRef:focusRef,title:t('ui.queue'),open,onChange:setOpen,busy:retrying,
+        onOpen:()=>{setOffset(0);setNotice('');void inspect()}},
+        h('span',{className:'dsh-memory-activity-line'},heading),
+        h('div',{className:'dsh-memory-pair'},value,h('button',{type:'button',className:'dsh-memory-button',disabled:retrying,onClick:inspect},t('actions.refresh'))),
+        stats.captureBudget?.automaticPaused && counts.pending ? h('p',null,t('settings.capturePaused')):null,
+        !inspection?h('p',{role:'status'},t('settings.loading')):null,
+        inspection?.error?h('p',{role:'alert'},inspection.error):null,
+        notice?h('p',{role:'status'},notice):null,
+        review && tasks.length<total ? h('p',null,t('settings.captureRecentTasks',{shown:tasks.length,total})):null,
+        review && !total?h('p',null,t('settings.captureNoTasks')):null,
+        h('ul',{className:'dsh-memory-history'},tasks.slice(start,start+10).map(task=>{
+          const stopped=task.status==='partial'&&!task.recovery?.eligible
+          const state=stopped?'stopped':task.status
+          const canRetry=task.recovery?.eligible===true&&!task.continuationTaskIds?.length
+          const ref=[task.id,task.resultRequestId,task.resultFailureCode,task.resultHttpStatus].filter(Boolean).join(' · ')
+          return h('li',{key:task.id,className:'dsh-memory-history-item'},
+            h('strong',null,t('activity.queue.'+state,{count:1}),' · ',t('ui.task',{part:task.segmentIndex==null?'—':(task.segmentIndex+1)+'/'+task.total,tries:task.attempts})),
+            h('p',null,(stopped?task.recovery?.reason:task.reason)||task.recovery?.reason||t('settings.captureNoReason')),
+            h('p',{className:'dsh-memory-muted'},ref),
+            canRetry?h('div',{className:'dsh-memory-pair'},t('settings.captureRetryCost'),
+              h('button',{type:'button',className:'dsh-memory-button',disabled:retrying,onClick:()=>retryCapture(task)},t('ui.retry'))):null)
+        })), h(InsightPages,{offset:start,size:10,total:tasks.length,setOffset,t}))
     }
 
     function ActivityTrends({ stats, activity, locale, t }) {
@@ -128,12 +100,12 @@
       const [open, setOpen] = React.useState(false)
       const totals = stats.usage?.totals
       const tokens = (totals?.injectTokens ?? 0) + (totals?.extractTokens ?? 0)
-      return h('details', { className: 'dsh-memory-trends-section dsh-memory-disclosure', open, onToggle: event => setOpen(event.currentTarget.open) },
-        h('summary', { className: 'dsh-memory-disclosure-head' },
+      return h(Drill, { t, className: 'dsh-memory-trends-section dsh-memory-disclosure', open,onChange:setOpen,title:t('activity.trends') },
+        h('span', { className: 'dsh-memory-disclosure-head' },
           h('span', { className: 'dsh-memory-section-title' }, t('activity.trends')),
           totals && !open ? h('span', { className: 'dsh-memory-muted' }, t('activity.usageSummary', { tokens: tokens.toLocaleString(locale) })) : null),
         open ? h('div', { className: 'dsh-memory-trends-body' },
-          h(ActivityHeatmap, { activity, t, locale }),
+
           h(TokenTrend, { usage: stats.usage, t }),
           Number.isSafeInteger(calls) || storage || storageNotice ? h('div', { className: 'dsh-memory-trend-facts' },
             Number.isSafeInteger(calls) ? h('span', null, t('settings.captureCallsToday', { used: calls.toLocaleString(locale) })) : null,
@@ -152,6 +124,7 @@
     }
 
     function HealthStatus({ health, t, onNavigate, semanticAvailable }) {
+      const [open,setOpen]=React.useState(false)
       if (!health) return null
       const download = () => {
         const blob = new Blob([JSON.stringify(health, null, 2)], { type: 'application/json' })
@@ -175,11 +148,11 @@
           return h('li', { key: code },
             h('div', { className: 'dsh-memory-health-issue' }, h('span', null, t('health.' + code),
               code === 'corrupt-lines' && health.counts?.corruptLines ? ' ' + t('health.corrupt', { count: health.counts.corruptLines }) : null),
-              action ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => onNavigate(target) },
+              action ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => {setOpen(false);onNavigate(target)} },
                 t('health.action.' + target)) : null))
         })) : null
       return h('section', null,
-        h(ActivityDisclosure, { title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok', initialOpen: health.status === 'attention' },
+        h(ActivityDisclosure, { t, title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok', open,onChange:setOpen },
           unavailable ? null : issues, sections,
           h('div', { className: 'dsh-memory-detail-actions' },
             h('button', { type: 'button', className: 'dsh-memory-button', title: t('health.hint'), onClick: download }, t('health.download')))),
@@ -221,9 +194,9 @@
       }
       const title = t('recall.semantic')
       const value = t('recall.semantic.' + (status?.state ?? 'idle'))
-      if (!call || status?.state === 'disabled') return h(ActivityDisclosure, { title, value })
+      if (!call || status?.state === 'disabled') return h(ActivityDisclosure, { t, title, value })
       const progress = status?.progress
-      return h(ActivityDisclosure, { title, value, warning: !!status?.error || status?.state === 'failed', focusRef },
+      return h(ActivityDisclosure, { t, title, value, warning: !!status?.error || status?.state === 'failed', focusRef },
         progress?.total ? h('p', { className: 'dsh-memory-muted', role: 'status' },
           t('recall.model.progress', { file: progress.asset ?? '', done: String(progress.downloaded ?? 0), total: String(progress.total) })) : null,
         progress?.total ? h('progress', { max: progress.total, value: Math.min(progress.total, progress.downloaded ?? 0), 'aria-label': t('recall.semantic') }) : null,

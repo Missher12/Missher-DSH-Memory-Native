@@ -29,16 +29,29 @@
         statusError?h('p',{className:'dsh-memory-error-text',role:'alert'},statusError):null,
         actionError?h('p',{className:'dsh-memory-error-text',role:'alert'},actionError):null,
         (status?.errors??[]).map((e,i)=>h('p',{key:i,className:'dsh-memory-error-text'},e.file+': '+e.message)),
-        (status?.conflicts??[]).map(c=>h('details',{key:c.key,className:'dsh-memory-sync-conflict'},
-          h('summary',null,c.file+' · '+c.reason),
+        (status?.conflicts??[]).map(c=>h(Drill,{t,key:c.key,className:'dsh-memory-sync-conflict'},
+          h('span',null,c.file+' · '+c.reason),
           h('p',{className:'dsh-memory-muted'},c.copies.join('\n')),
           h('strong',null,'Memory'),h('pre',null,c.memoryText??t('obsidian.deleted')),
           h('strong',null,'Obsidian'),h('pre',null,c.vaultText??t('obsidian.deleted')),
           h('div',{className:'dsh-memory-settings-buttons'},['memory','vault'].map(side=>h('button',{key:side,type:'button',className:'dsh-memory-button',disabled:disabled||busy,onClick:()=>action('obsidianResolve',{key:c.key,token:c.token,side})},t(side==='memory'?'obsidian.keepMemory':'obsidian.keepVault')))))))
     }
 
+    // A host can unmount the settings slot without a navigation event.
+    // Keep pending fields in memory for this transport only, never on disk.
+    const settingsDrafts = new WeakMap()
+    function settingsKeys(group) {
+      if (group==='obsidian') return ['obsidianAuto','obsidianVault','obsidianFolder']
+      if (group==='capture') return ['capture','inject','budget','retention','maintenance']
+      return []
+    }
+
     function SettingsCard(props) {
       const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, focusRef, group = 'capture' } = props
+      const { guard, sessionStore } = props
+      const savedDrafts = settingsDrafts.get(sessionStore) ?? {}
+      if (!settingsDrafts.has(sessionStore)) settingsDrafts.set(sessionStore,savedDrafts)
+      const [sharing,setSharing] = React.useState(null)
       const [currentDraft, setDraft] = React.useState({
         capture: true, inject: true, budget: '360', retention: '90', maintenance: true,
         obsidianVault: '', obsidianAuto: false, obsidianFolder: 'DSH Memory',
@@ -53,6 +66,19 @@
       const [fieldErrors, setFieldErrors] = React.useState({})
       const [sharingUrl, setSharingUrl] = React.useState('')
       const fileRef = React.useRef(null)
+      React.useEffect(()=>{
+        if (!call || group!=='data' || busy) return
+        let alive=true
+        const poll=()=>call('localSharing',{action:'status'}).then(result=>{
+          if (!alive) return
+          setSharing(result)
+          if (!result.running) setSharingUrl('')
+        }).catch(()=>{if(alive)setSharing(null)})
+        void poll()
+        const timer=setInterval(poll,5000)
+        return ()=>{alive=false;clearInterval(timer)}
+      }, [call,group,busy])
+
 
       function applyDraft(nextBaseline, nextDraft) {
         baselineRef.current = nextBaseline
@@ -81,7 +107,8 @@
         const previous = baselineRef.current
         const currentDraft = draftRef.current
         if (previous === null || currentDraft === null) {
-          applyDraft(next, next)
+          const prior=savedDrafts[group]
+          applyDraft({...next,...prior?.baseline},{...next,...prior?.draft})
           return
         }
         const nextBaseline = { ...previous }
@@ -103,6 +130,7 @@
         return left === right
       }
       const updateDraft = (key, value) => {
+        setNotice('')
         const current = draftRef.current ?? currentDraft
         draftRef.current = { ...current, [key]: value }
         setDraft(draftRef.current)
@@ -110,11 +138,30 @@
         if (field) setFieldErrors(previous => ({ ...previous, [field]: '' }))
       }
       const repairing = stats?.settingsIssue?.code === 'settings-invalid'
-      const pageKeys = group === 'obsidian'
-        ? ['obsidianAuto', 'obsidianVault', 'obsidianFolder']
-        : group === 'capture' ? Object.keys(currentDraft) : []
+      const pageKeys = settingsKeys(group)
       const dirtyFields = baseline === null ? [] : pageKeys.filter(key => !fieldEqual(key, currentDraft[key], baseline[key]))
       const dirty = dirtyFields.length > 0 || repairing
+      const discard = () => {
+        if (!baseline || busy) return
+        delete savedDrafts[group]
+        applyDraft(baseline,baseline)
+        setFieldErrors({})
+        setNotice('')
+      }
+      React.useLayoutEffect(()=>{
+        if (baseline) {
+          const pick=src=>Object.fromEntries(dirtyFields.map(k=>[k,src[k]]))
+          if (dirtyFields.length) savedDrafts[group]={baseline:pick(baseline),draft:pick(currentDraft)}
+          else delete savedDrafts[group]
+        }
+        guard.current=()=>{
+          if (busy) return false
+          if (dirtyFields.length && !window.confirm(t('ui.ask'))) return false
+          delete savedDrafts[group]
+          return true
+        }
+        return ()=>{guard.current=null}
+      })
       const snapshot = () => ({ ...(draftRef.current ?? currentDraft) })
       const budgetValue = budget.trim() === '' ? NaN : Number(budget)
       const retentionValue = retention.trim() === '' ? NaN : Number(retention)
@@ -168,6 +215,7 @@
             nextBaseline[key] = value
             if (fieldEqual(key, nextDraft[key], submitted[key])) nextDraft[key] = value
           }
+          delete savedDrafts[group]
           applyDraft(nextBaseline, nextDraft)
           setNotice(t('settings.saved'))
           onSaved()
@@ -272,13 +320,18 @@
           'aria-label': label,
           'aria-describedby': description,
           ref: focusRef?.(focusTarget),
-          onClick: () => onChange(!checked),
+          disabled:busy, onClick: () => onChange(!checked),
         }, h('span', { className: 'dsh-memory-switch-knob' })))
-      const numberRow = (label, value, unit, min, max, hint, error, onChange) => h(SettingRow, { label, hint, error },
-        description => h('span', { className: 'dsh-memory-number' },
-          h('input', { type: 'number', min, max, step: 1, value, 'aria-label': label,
-            'aria-describedby': description, 'aria-invalid': Boolean(error), onChange }),
-          h('span', { 'aria-hidden': true }, unit)))
+      const numberRow = (label, value, unit, min, max, hint, error, onChange) => {
+        const step=delta=>onChange({target:{value:String(Math.max(min,Math.min(max,Math.trunc(Number(value)||0)+delta)))}})
+        return h(SettingRow,{label,hint,error},description=>h('div',{className:'dm-step'},
+          h('button',{type:'button',disabled:busy||Number(value)<=min,'aria-label':t('ui.reduce')+label,onClick:()=>step(-1)},'−'),
+          h('span',null,h('input',{type:'text',inputMode:'numeric',value,disabled:busy,style:{width:Math.max(1,value.length)+'ch'},
+            'aria-label':label,'aria-describedby':description,'aria-invalid':Boolean(error),
+            onKeyDown:e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();step(e.key==='ArrowUp'?1:-1)}},
+            onChange:e=>{if(/^[0-9]{0,6}$/.test(e.target.value)) onChange(e)}}),unit),
+          h('button',{type:'button',disabled:busy||Number(value)>=max,'aria-label':t('ui.increase')+label,onClick:()=>step(1)},'+')))
+      }
       const textRow = (label, value, placeholder, error, maxLength, onChange) => h(SettingRow, { label, error },
         description => h('input', {
           className: 'dsh-memory-settings-input',
@@ -286,7 +339,7 @@
           value,
           title: value || undefined,
           placeholder,
-          maxLength,
+          maxLength,disabled:busy,
           'aria-label': label,
           'aria-describedby': description,
           'aria-invalid': Boolean(error),
@@ -294,12 +347,12 @@
         }))
       const groupSection = (title, ...content) => h('section', { className: 'dsh-memory-settings-group' },
         h('h3', { className: 'dsh-memory-settings-group-title', ref: title === 'sync' ? focusRef?.('sync') : null,
-          tabIndex: title === 'sync' ? -1 : undefined }, t('settings.group.' + title)), ...content)
-      const button = (label, onClick) => h('button', {
+          tabIndex: title === 'sync' ? -1 : undefined }, t('settings.group.' + title)), h('div',{className:'dm-group'},...content))
+      const button = (label, onClick, disabled = false) => h('button', {
         type: 'button',
         className: 'dsh-memory-button',
         onClick,
-        disabled: busy,
+        disabled: busy || disabled,
       }, label)
       const feedbackAt = area => notice !== '' && noticeArea === area
         ? h('p', { className: 'dsh-memory-settings-notice', role: 'status' }, notice) : null
@@ -331,9 +384,9 @@
             button(t('data.backupCompatible'), () => backupNow('compatible'))),
           feedbackAt('backup')),
         groupSection('sharing',
-          h(SettingRow, { label: t('data.localSharing'), hint: sharingUrl
-            ? h('a', { href: sharingUrl, target: '_blank', rel: 'noopener noreferrer' }, t('data.sharingLink')) : null },
-            button(t('data.openSharing'), openLocalSharing), button(t('data.stopSharing'), stopLocalSharing)),
+          h(SettingRow, { label: t('data.localSharing'), hint: h(React.Fragment,null,sharing?t(sharing.running?'ui.shared':'ui.stopped'):t('ui.noUpdate'),
+            sharingUrl?h('a',{href:sharingUrl,target:'_blank',rel:'noopener noreferrer'},' · '+t('data.sharingLink')):null) },
+            button(t('data.openSharing'), openLocalSharing), button(t('data.stopSharing'), stopLocalSharing, sharing?.running===false && !sharingUrl)),
           feedbackAt('sharing')))
       const obsidianSettings = h(React.Fragment, null,
         groupSection('obsidian',
@@ -343,17 +396,18 @@
             event => updateDraft('obsidianFolder', event.target.value)),
           switchRow(t('obsidian.auto'), obsidianAuto, value => updateDraft('obsidianAuto', value), t('obsidian.autoHint'))),
         groupSection('sync',
-          h(ObsidianSyncStatus, { call, t, disabled: busy || dirty }),
-          h('details', { className: 'dsh-memory-manual-sync dsh-memory-disclosure' },
-            h('summary', { className: 'dsh-memory-disclosure-head' }, t('sync.manual')),
-            ['memories', 'notes'].map(kind => h(SettingRow, { key: kind, label: t('sync.' + kind) },
+          !baseline?.obsidianVault ? h('p',{className:'dsh-memory-muted'},t('ui.notSynced')) : h(ObsidianSyncStatus, { call, t, disabled: busy || dirty }),
+          h(Drill, { t, busy, title:t('sync.manual'), className: 'dsh-memory-manual-sync dsh-memory-disclosure' },
+            h('span', { className: 'dsh-memory-disclosure-head' }, t('sync.manual')),
+            dirty || !baseline?.obsidianVault ? h('p',{className:'dsh-memory-muted'},t(dirty?'ui.saveFirst':'ui.notSynced')):null,
+            h('div',{className:'dm-group'},['memories', 'notes'].map(kind => h(SettingRow, { key: kind, label: t('sync.' + kind) },
               ['export', 'import'].map(direction => h('button', {
                 key: direction, type: 'button', className: 'dsh-memory-button',
                 'aria-label': t('data.' + direction) + ' · ' + t('sync.' + kind),
                 disabled: !call || busy || dirty || !baselineRef.current?.obsidianVault,
                 onClick: () => transfer(kind, direction),
               }, t('data.' + direction)))))),
-          feedbackAt('sync')))
+            feedbackAt('sync'))))
       const content = group === 'capture' ? behavior : group === 'data' ? dataSettings : obsidianSettings
       return h('section', { className: 'dsh-memory-settings', 'aria-label': t('view.' + group) },
         stats?.settingsIssue ? h('p', { className: 'dsh-memory-error', role: 'alert' }, stats.settingsIssue.message) : null,
@@ -363,7 +417,8 @@
           ? h('p', { className: 'dsh-memory-error', role: 'alert' }, stats.maintenance.backupError.message) : null,
         baseline === null ? null : content,
         baseline === null || group === 'data' ? null : h('div', { className: 'dsh-memory-settings-foot' },
-          feedbackAt(group) ?? (dirty ? h('span', { className: 'dsh-memory-settings-state' }, t('settings.state.dirty')) : null),
+          feedbackAt(group) ?? h('span',{className:'dsh-memory-settings-state'},t(dirty?'settings.state.dirty':'ui.saveScope')),
+          dirtyFields.length?h('button',{type:'button',className:'dsh-memory-button',disabled:busy,onClick:discard},t('ui.discard')):null,
           h('button', {
             type: 'button', className: 'dsh-memory-button dsh-memory-button-primary', onClick: save,
             disabled: busy || actionBusy || !dirty || !canSave,

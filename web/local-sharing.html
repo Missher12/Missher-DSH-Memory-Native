@@ -10,72 +10,58 @@
   <body>
     <main>
       <header>
-        <div>
-          <h1>DSH Memory</h1>
-        </div>
+        <button id="back" type="button" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5"/></svg>返回</button>
+        <h1>DSH Memory</h1>
         <button id="refresh" type="button">刷新</button>
       </header>
-
       <div id="notice" role="status" aria-live="polite">正在连接本机记忆服务…</div>
-
-      <section class="settings-row">
-        <label for="project">项目</label>
-        <select id="project" disabled></select>
+      <div id="home">
+        <section class="group">
+          <button id="project" class="link" type="button" disabled>项目<span></span></button>
+          <button id="load-browse" class="link" type="button">浏览记忆</button>
+          <button id="load-brief" class="link" type="button">项目档案与场景</button>
+          <button id="load-rules" class="link" type="button">长期规则</button>
+        </section>
+        <section>
+          <h2>查找记忆与原文</h2>
+          <form id="search-form">
+            <label class="visually-hidden" for="query">查找内容</label>
+            <input id="query" type="search" placeholder="输入项目、时间、原因或原文关键词" maxlength="1000" required>
+            <button type="submit">查找</button>
+          </form>
+          <div id="results" class="list" aria-live="polite"></div>
+        </section>
+        <section>
+          <h2><label for="original-user-message">明确记住</label></h2>
+          <form id="remember-form">
+            <textarea id="original-user-message" rows="4" maxlength="20000" placeholder="记住：……" required></textarea>
+            <button type="submit">保存原话</button>
+          </form>
+        </section>
+        <section>
+          <h2>最近召回</h2>
+          <div id="reports" class="list muted">正在读取…</div>
+          <button id="more-reports" type="button" hidden>继续查看</button>
+        </section>
+      </div>
+      <section id="projects" hidden>
+        <input type="search" id="project-query" aria-label="搜索项目" placeholder="搜索项目">
+        <div id="project-list" class="list group"></div>
       </section>
-
-      <section>
-        <h2>最近召回</h2>
-        <div id="reports" class="list muted">正在读取…</div>
-        <button id="more-reports" type="button" class="secondary" hidden>继续查看</button>
+      <section id="browse-details" hidden>
+        <div id="browse" class="list"></div>
+        <div id="browse-pager" class="pager" hidden>
+          <button id="browse-prev" type="button">上一页</button>
+          <span id="browse-page" class="muted"></span>
+          <button id="browse-next" type="button">下一页</button>
+        </div>
       </section>
-
-      <section>
-        <h2>查找记忆与原文</h2>
-        <form id="search-form">
-          <label class="visually-hidden" for="query">查找内容</label>
-          <input id="query" type="search" placeholder="输入项目、时间、原因或原文关键词" maxlength="1000" required>
-          <button type="submit">查找</button>
-        </form>
-        <div id="results" class="list" aria-live="polite"></div>
+      <section id="archive" hidden>
+        <div id="brief" class="list"></div>
+        <div id="scenes" class="list"></div>
       </section>
-
-      <section>
-        <details id="browse-details">
-          <summary>浏览记忆</summary>
-          <div id="browse" class="list muted">展开后读取当前页。</div>
-          <div id="browse-pager" class="pager" hidden>
-            <button id="browse-prev" type="button" class="secondary">上一页</button>
-            <span id="browse-page" class="muted"></span>
-            <button id="browse-next" type="button" class="secondary">下一页</button>
-          </div>
-        </details>
-      </section>
-
-      <section>
-        <h2>明确记住</h2>
-        <form id="remember-form">
-          <label class="visually-hidden" for="original-user-message">完整原话</label>
-          <textarea id="original-user-message" rows="4" maxlength="20000" placeholder="记住：……" required></textarea>
-          <button type="submit">保存原话</button>
-        </form>
-      </section>
-
-      <section>
-        <details id="archive-details">
-          <summary>项目档案与场景</summary>
-          <button id="load-brief" type="button" class="secondary">查看当前项目</button>
-          <div id="brief" class="list"></div>
-          <div id="scenes" class="list"></div>
-        </details>
-      </section>
-
-      <section>
-        <details id="rules-details">
-          <summary>长期规则</summary>
-          <button id="load-rules" type="button" class="secondary">查看长期规则</button>
-          <div id="rules" class="list"></div>
-        </details>
-      </section>
+      <section id="rules" class="list" hidden></section>
+      <section id="detail" hidden></section>
     </main>
   </body>
 </html>

@@ -138,7 +138,21 @@ export function createPanelBackend(options) {
       (!input.origin || input.origin===item.origin))
     if (reason==='conflict') matches.sort((a,b)=>a.conflictGroup-b.conflictGroup)
     const items=[], quotes=new Map()
-    for (const row of matches.slice(offset,offset+12)) {
+    // Adopting a conclusion needs every revision in its group. Never send
+    // a partial group, including when a refresh moves the page boundary.
+    let start = offset, end = Math.min(offset + 12, matches.length)
+    let previousOffset=Math.max(0,offset-12)
+    if (reason === 'conflict' && start < matches.length) {
+      start=0
+      do {
+        end=Math.min(start+12,matches.length)
+        while (end < matches.length && matches[end-1].conflictGroup === matches[end].conflictGroup) end++
+        if (offset < end) break
+        previousOffset=start
+        start=end
+      } while (start < matches.length)
+    }
+    for (const row of matches.slice(start,end)) {
       const record=backend.store.find(row.id,[{scope:row.scope,projectKey:row.projectKey}])
       if (!record || record.revision!==row.revision || record.status==='deleted') continue
       if (row.scope==='project' && !quotes.has(row.projectKey)) {
@@ -149,7 +163,8 @@ export function createPanelBackend(options) {
         original:original ? { excerpt:original.excerpt, sessionId:original.sessionId } : null,
         origin:record.quoted?'quoted':['user','assistant'].includes(record.evidenceRole)?record.evidenceRole:'unknown'})
     }
-    return {...summary,items,total:matches.length,offset}
+    if (reason === 'conflict' && items.length !== Math.max(0,end-start)) throw new PanelInputError('分组已变化，请刷新后重试。')
+    return {...summary,items,total:matches.length,offset:start,previousOffset,pageSize:end-start}
   }
   backend.stats = (input) => {
     const sessionId = typeof input?.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : undefined

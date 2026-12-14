@@ -1,6 +1,6 @@
 {
   "name": "@missher/dsh-memory",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "description": "Local-first long-term memory for DeepSeek Harness: automatic capture, context injection and a native management panel.",
   "type": "module",
