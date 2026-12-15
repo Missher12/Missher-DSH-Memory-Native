@@ -1,8 +1,12 @@
 # DSH Memory
 
+**已支持最新版 DSH（0.3.0-rc.2）** · [下载 Memory 2.0.3 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.3/dsh-memory-2.0.3.tgz)
+
+DSH 0.3.0-rc.2 是[官方预发布版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)。在 Intel Mac 的隔离 Web 宿主中验证了设置界面、记忆写入、跨会话召回、项目隔离和热更新。生成模型使用本地固定应答，未验证其他平台的桌面端。
+
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-最新原生正式版 **2.0.2** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.2)
+最新原生正式版 **2.0.3** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.3)
 
 本 `main` 分支保留 1.0.0 源码与下方历史说明；下载最新源码请使用上方开发分支。
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
