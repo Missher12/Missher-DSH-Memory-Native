@@ -52,7 +52,7 @@
 
     function colorLevel(value, maximum) {
       if (value <= 0 || maximum <= 0) return 0
-      return Math.min(5, Math.max(1, Math.ceil((5 * value) / maximum)))
+      return Math.min(4, Math.max(1, Math.ceil((4 * value) / maximum)))
     }
 
     function logarithmicRows(value, maximum) {
@@ -156,17 +156,81 @@
     }
 
     function PalettePicker({ color, onColor, t }) {
-      const custom = !PALETTE_PRESETS.some(item=>item.value===color)
-      return h('div',{className:'dm-seg dm-palette','aria-label':t('activity.colorMenu'),role:'radiogroup',onKeyDown:radioKeys},
-        PALETTE_PRESETS.map(({value,key})=>h('button',{key,type:'button',role:'radio',
-          'aria-label':t('activity.'+key),title:t('activity.'+key),'aria-checked':value===color,
-          tabIndex:value===color || (custom && !value) ? 0 : -1,onClick:()=>onColor(value)},
-          h('i',{style:{background:value||'var(--memory-accent)'}}))),
-        h('span',{className:'dm-divider'}),
-        h('label',{className:'dm-custom','data-selected':custom,title:t('activity.customColor')},
-          custom?h('i',{style:{background:color}}):'+',
-          h('input',{type:'color','aria-label':t('activity.customColor'),value:color||PALETTE_PRESETS[2].value,
-            onChange:event=>onColor(event.target.value)})))
+      const [open, setOpen] = React.useState(false)
+      const root = React.useRef(null)
+      const trigger = React.useRef(null)
+      const picker = React.useRef(null)
+      const restore = React.useRef(false)
+      const current = PALETTE_PRESETS.find(item => item.value === color)
+      const close = (focus = true) => {
+        restore.current = focus
+        setOpen(false)
+      }
+      const choose = value => {
+        onColor(value)
+        close()
+      }
+      React.useLayoutEffect(() => {
+        if (!open) {
+          if (restore.current) trigger.current?.focus({ preventScroll: true })
+          restore.current = false
+          return
+        }
+        const panel = root.current
+        const input = picker.current
+        const outside = event => {
+          // The host first focuses its dialog on a blank pointer press.
+          // Wait for the click to distinguish blank space from a control.
+          if (panel.contains(event.target) || (event.type === 'focusin' && event.target.contains(panel))) return
+          close(event.type === 'click' && !event.target.closest?.('a,button,input,textarea,[tabindex="0"],[contenteditable=true]'))
+        }
+        const escape = event => {
+          if (event.key !== 'Escape' || event.isComposing) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          close()
+        }
+        // Native colour pickers stream input events while dragging. Close only on commit.
+        const commit = () => close()
+        input.addEventListener('change', commit)
+        window.addEventListener('keydown', escape, true)
+        window.addEventListener('click', outside, true)
+        window.addEventListener('focusin', outside, true)
+        panel.querySelector('[aria-checked=true],input')?.focus({ preventScroll: true })
+        return () => {
+          input.removeEventListener('change', commit)
+          window.removeEventListener('keydown', escape, true)
+          window.removeEventListener('click', outside, true)
+          window.removeEventListener('focusin', outside, true)
+        }
+      }, [open])
+      const move = event => {
+        const items = [...event.currentTarget.querySelectorAll('button,input')]
+        const index = items.indexOf(event.target)
+        const last = items.length - 1
+        const next = { ArrowLeft:index-1, ArrowRight:index+1, ArrowUp:index-1, ArrowDown:index+1, Home:0, End:last }[event.key]
+        if (next == null || index < 0) return
+        event.preventDefault()
+        items[(next + items.length) % items.length].focus({ preventScroll: true })
+      }
+      const icon = path => h('svg', { width:16, height:16, viewBox:'0 0 16 16', 'aria-hidden':true },
+        h('path',{ d:path, stroke:'currentColor', strokeWidth:1.5, strokeLinecap:'round' }))
+      const label = t('activity.colorMenu')
+      return h('div', { className:'dm-color', ref:root },
+        h('button', { className:'dm-color-trigger', type:'button', ref:trigger, hidden:open, 'aria-expanded':open,
+          title:current ? t('activity.'+current.key) : color, onClick:()=>setOpen(true) },
+          h('span', { className:'dm-bars', 'aria-hidden':true }, h('i'),h('i'),h('i')), label),
+        open ? h('div',{className:'dm-seg dm-palette',role:'radiogroup','aria-label':label,onKeyDown:move},
+          PALETTE_PRESETS.map(({value,key})=>h('button',{key,type:'button',role:'radio',
+            'aria-label':t('activity.'+key),title:t('activity.'+key),'aria-checked':value===color,
+            tabIndex:value===color ? 0 : -1,onClick:()=>choose(value)},
+            h('i',{style:{background:value||'var(--memory-accent)'}}))),
+          h('span',{className:'dm-divider','aria-hidden':true}),
+          h('label',{className:'dm-custom','data-selected':!current,title:t('activity.customColor')},
+            icon('M3 8h10M8 3v10'),
+            h('input',{ref:picker,type:'color','aria-label':t('activity.customColor'),value:color||PALETTE_PRESETS[2].value,
+              onChange:event=>onColor(event.target.value)})),
+          h('button',{type:'button','aria-label':t('actions.close'),onClick:()=>close()},icon('M4 4l8 8M12 4l-8 8'))) : null)
     }
 
     function ActivityHeatmap(props) {
@@ -196,15 +260,12 @@
         const sunday = new Date(firstCell.key + 'T00:00:00')
         labels.push({ week, text: monthShort(sunday, locale) })
       }
-      const currentPalette = PALETTE_PRESETS.find(item => item.value === color)
       const summary = t('ui.recent', { scope: activity?.scope === 'global' ? t('filter.scope.global') :
         activity?.projectKey ? projectName(activity.projectKey, t) : t('filter.scope.project') })
       const describe = (column, cell) => column.tip ?? t('activity.cell', { date: cell.key, count: String(cell.count) })
       return h('section', { className: 'dsh-memory-activity', 'aria-label': t('activity.title'), style: { '--dsh-memory-particle-color': color || 'var(--memory-accent)' } },
-        h('div', { className: 'dsh-memory-activity-head' },
-          h('div', { className: 'dsh-memory-activity-title' },
-            h('h3', null, t('activity.title')),
-            h('span',{className:'dsh-memory-muted'},currentPalette ? t('activity.'+currentPalette.key) : color)),
+        h('div', { className: 'dsh-memory-activity-head', 'data-wide-labels': t('activity.title').length > 6 },
+          h('h3', { className:'dsh-memory-activity-title' }, t('activity.title')),
           h(PalettePicker, { color, onColor: (next) => { setColor(next); writePalette(next) }, t }),
           h('div', { className: 'dm-seg dm-period',onKeyDown:radioKeys, role: 'radiogroup', 'aria-label': t('activity.title') },
             HEAT_MODES.map((item) => h('button', {
@@ -233,7 +294,7 @@
             h('div',{className:'dm-heat-caption'},
               h('span',{className:'dsh-memory-muted'},hovered || summary),
               h('span',{className:'dm-legend','aria-hidden':true},t('activity.less'),
-                [0,1,2,3,4,5].map(level=>h('i',{className:'dsh-memory-heat-cell', key:level,'data-level':level})),
+                [0,1,2,3,4].map(level=>h('i',{className:'dsh-memory-heat-cell', key:level,'data-level':level})),
                 t('activity.more')))))
     }
 
@@ -414,7 +475,7 @@
               h(Choice, { t, className:'dsh-memory-select', 'aria-label':t('brief.scope'), value:result.rules.choices[item.id],
                 onChange:event=>share(item,event.target.value), disabled:loading },
                 (result.rules.repository ? ['private','children','repository'] : ['private','children']).map(mode =>
-                  h('option', {key:mode,value:mode}, t('brief.'+mode))))) : null,
+                  h('option', {key:mode,value:mode,title:t('brief.'+mode)}, t('choice.'+mode))))) : null,
             h(Drill, { t, className: 'dsh-memory-brief-sources dsh-memory-brief-entry' },
               h('span', null,
                 h('span', { className: 'dsh-memory-brief-meta' },

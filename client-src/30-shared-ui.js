@@ -270,7 +270,7 @@
       const long = list || (!chips && options.length>5)
       const matches=options.filter(item=>!long || [item.label,item.title].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
       const buttons=h('div',{className:long?'dm-choices':chips?'dm-chips':'dm-seg',role:'radiogroup','aria-label':label,onKeyDown:long?undefined:radioKeys},
-        matches.map(item=>h('button',{key:item.value,type:'button',role:'radio',title:item.title,
+        matches.map(item=>h('button',{key:item.value,type:'button',role:'radio',title:item.title,'aria-label':!long?item.title:undefined,
           tabIndex:long || !selected || item===selected ? 0 : -1,disabled:disabled||item.disabled,
           'aria-checked':item===selected,onClick:()=>pick(item)},item.label,long&&item===selected?' ✓':'')))
       if (!long) return buttons

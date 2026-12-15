@@ -116,7 +116,7 @@
           h(Field, { label: t('library.recallScope'), hint: t('library.scopeHint') },
             h(Choice, { t, className: 'dsh-memory-select', value: draft.scope, 'aria-label': t('library.recallScope'),
               onChange: event => setDraft({ ...draft, scope: event.target.value, projectKey: event.target.value === 'project' ? draft.projectKey : '' }) },
-              ['unbound','project','global'].map(scope => h('option', { key: scope, value: scope }, t('library.scope.' + scope))))),
+              ['unbound','project','global'].map(scope => h('option', { key: scope, value: scope, title:t('library.scope.' + scope) }, t('choice.' + scope))))),
           draft.scope === 'project' ? h(Field, { label: t('brief.project') },
             h(Choice, { t, list:true, className: 'dsh-memory-select', value: draft.projectKey, 'aria-label': t('brief.project'),
               onChange: event => setDraft({ ...draft, projectKey: event.target.value }) },

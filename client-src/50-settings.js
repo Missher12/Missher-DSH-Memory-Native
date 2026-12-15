@@ -322,15 +322,17 @@
           ref: focusRef?.(focusTarget),
           disabled:busy, onClick: () => onChange(!checked),
         }, h('span', { className: 'dsh-memory-switch-knob' })))
+      const stepIcon = plus => h('svg',{width:16,height:16,viewBox:'0 0 16 16','aria-hidden':true,focusable:'false'},
+        h('path',{d:plus?'M4.5 8h7M8 4.5v7':'M4.5 8h7',stroke:'currentColor',strokeWidth:1.25,strokeLinecap:'round'}))
       const numberRow = (label, value, unit, min, max, hint, error, onChange) => {
         const step=delta=>onChange({target:{value:String(Math.max(min,Math.min(max,Math.trunc(Number(value)||0)+delta)))}})
         return h(SettingRow,{label,hint,error},description=>h('div',{className:'dm-step'},
-          h('button',{type:'button',disabled:busy||Number(value)<=min,'aria-label':t('ui.reduce')+label,onClick:()=>step(-1)},'−'),
+          h('button',{type:'button',disabled:busy||Number(value)<=min,'aria-label':t('ui.reduce')+label,onClick:()=>step(-1)},stepIcon(false)),
           h('span',null,h('input',{type:'text',inputMode:'numeric',value,disabled:busy,style:{width:Math.max(1,value.length)+'ch'},
             'aria-label':label,'aria-describedby':description,'aria-invalid':Boolean(error),
             onKeyDown:e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();step(e.key==='ArrowUp'?1:-1)}},
-            onChange:e=>{if(/^[0-9]{0,6}$/.test(e.target.value)) onChange(e)}}),unit),
-          h('button',{type:'button',disabled:busy||Number(value)>=max,'aria-label':t('ui.increase')+label,onClick:()=>step(1)},'+')))
+            onChange:e=>{if(/^[0-9]{0,6}$/.test(e.target.value)) onChange(e)}}),h('span',{className:'dm-step-unit',lang:unit==='Token'?'en':undefined},unit)),
+          h('button',{type:'button',disabled:busy||Number(value)>=max,'aria-label':t('ui.increase')+label,onClick:()=>step(1)},stepIcon(true))))
       }
       const textRow = (label, value, placeholder, error, maxLength, onChange) => h(SettingRow, { label, error },
         description => h('input', {

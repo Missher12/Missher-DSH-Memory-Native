@@ -1,6 +1,12 @@
     const DICTIONARIES = { en: {}, zh: {} }
     // Keep each label and its translation together under a single key.
     for (const [key, [en, zh]] of Object.entries({
+      "choice.unbound": ["Off", "不引用"],
+      "choice.project": ["Project", "指定项目"],
+      "choice.global": ["Global", "全局"],
+      "choice.private": ["Here", "本项目"],
+      "choice.children": ["Subdirs", "含子目录"],
+      "choice.repository": ["Repo", "同仓库"],
       "ui.back": ["Back", "返回"],
       "ui.discard": ["Discard changes", "放弃修改"],
       "ui.ask": ["Discard unsaved changes and continue?", "放弃未保存的更改并继续？"],

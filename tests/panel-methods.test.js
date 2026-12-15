@@ -303,6 +303,23 @@ test('the mounted panel owns its CSS across overlapping upgrades and late dispos
       const sheets=panel.children.filter(node=>node?.tag==='style')
       assert.equal(sheets.length,1,order)
       const css=sheets[0].children[0]
+      assert.equal(sheets[0].props['data-dsh-memory-style'], 'panel')
+      // A stale sheet after a hot update leaves tabs and the colour picker unstyled.
+      assert.match(css, /\.dm-color-trigger\s*\{[^}]*height:\s*var\(--sz-24\)/)
+      assert.match(css, /\.dm-step\s*\{[^}]*grid-template-columns:\s*var\(--sz-24\)\s+minmax\(72px,\s*1fr\)\s+var\(--sz-24\)/)
+      assert.ok(css.includes('.dm-step-unit'))
+      if (status === 'ready') {
+        const tabs = panel.children.find(node => node?.props?.className === 'dsh-memory-page-top')
+          .children.find(node => node?.props?.role === 'tablist')
+        assert.ok(tabs.props.className.split(' ').includes('dm-seg'))
+        const items = Array.from(tabs.children.flat())
+        assert.equal(items.length, 3)
+        assert.equal(items.filter(item => item.props['aria-selected']).length, 1)
+        for (const item of items) {
+          assert.equal(item.props.role, 'tab')
+          assert.equal(item.props.tabIndex, item.props['aria-selected'] ? 0 : -1)
+        }
+      }
       for (const token of ['.dm-seg','.dm-palette i','.dm-custom input','.dm-group','.dsh-memory-activity-totals']) {
         assert.ok(css.includes(token),token)
       }

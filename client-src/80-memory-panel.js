@@ -735,6 +735,7 @@
           h('div', { className: 'dsh-memory-list-head', 'data-inactive': showSelection },
           h('div', { className: 'dsh-memory-kind-tabs', role: 'group', 'aria-label': t('filter.kind') },
             h('span',{className:'dm-filter-label'},t('filter.kind')),
+            h('div',{className:'dm-chips'},
             h('button', {
               type: 'button',
               'aria-pressed': kind === '',
@@ -755,7 +756,7 @@
                 setKind(value)
                 setPage(0)
               },
-            }, t('kind.' + value), h('span', { className: 'dsh-memory-kind-count' }, String(kindCounts[value] ?? 0))))),
+            }, t('kind.' + value), h('span', { className: 'dsh-memory-kind-count' }, String(kindCounts[value] ?? 0)))))),
           kind === '' && total === kindCountsTotal ? null
             : h('span', { className: 'dsh-memory-list-total' }, t('pager.total', { total: String(total) }))),
           selectionToolbar),
@@ -865,6 +866,9 @@
                         }, t('actions.history')),
                       ]),
                     h('div', { className: 'dsh-memory-row-danger dm-group' },
+                      h('span',{className:'dm-danger-icon','aria-hidden':true},
+                        h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeWidth:1.4,strokeLinecap:'round',strokeLinejoin:'round'},
+                          h('path',{d:'M2 4h12M6 4V2h4v2M4 4l.6 10h6.8L12 4M7 7v4M9 7v4'}))),
                       h('strong',null,t('ui.danger')),
                       isConfirming?h('button',{type:'button',className:'dsh-memory-button',onClick:()=>setConfirmingId('')},t('actions.cancel')):null,
                       h('button', {

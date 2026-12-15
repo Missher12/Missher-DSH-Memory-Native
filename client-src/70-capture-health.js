@@ -102,7 +102,7 @@
       const tokens = (totals?.injectTokens ?? 0) + (totals?.extractTokens ?? 0)
       return h(Drill, { t, className: 'dsh-memory-trends-section dsh-memory-disclosure', open,onChange:setOpen,title:t('activity.trends') },
         h('span', { className: 'dsh-memory-disclosure-head' },
-          h('span', { className: 'dsh-memory-section-title' }, t('activity.trends')),
+          h('span', { className: 'dsh-memory-activity-label' }, t('activity.trends')),
           totals && !open ? h('span', { className: 'dsh-memory-muted' }, t('activity.usageSummary', { tokens: tokens.toLocaleString(locale) })) : null),
         open ? h('div', { className: 'dsh-memory-trends-body' },
 

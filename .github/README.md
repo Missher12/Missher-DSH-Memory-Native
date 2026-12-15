@@ -2,12 +2,15 @@
 
 <h1>DSH Memory · 本地长期记忆</h1>
 
+<p><strong>已支持最新版 DSH（0.3.0-rc.2）</strong> · <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.3/dsh-memory-2.0.3.tgz">下载 Memory 2.0.3 安装包</a></p>
+<p>DSH 0.3.0-rc.2 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2">官方预发布版</a>。在 Intel Mac 的隔离 Web 宿主中验证了设置界面、记忆写入、跨会话召回、项目隔离和热更新。生成模型使用本地固定应答，未验证其他平台的桌面端。</p>
+
 <p><img src="../docs/images/cover-v2.png" alt="Memory Native · 长期记忆（品牌插画）" width="100%"></p>
 
 <p>把值得记住的内容留在本地，在需要时带回对话。</p>
 
 <p>
-  <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v1.10.5"><img src="https://img.shields.io/badge/%E6%AD%A3%E5%BC%8F%E7%89%88-1.10.5-4D6BFE?style=flat-square" alt="原生正式版: 1.10.5"></a>
+  <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.3"><img src="https://img.shields.io/badge/%E6%AD%A3%E5%BC%8F%E7%89%88-2.0.3-4D6BFE?style=flat-square" alt="原生正式版: 2.0.3"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Memory-Native"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87-4D6BFE?style=flat-square" alt="文档: 中文"></a>
 </p>
 
@@ -18,7 +21,7 @@
 ---
 
 <!-- current-source -->
-开发版 **1.11.1** · [维护分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式版下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest)
+正式版 **2.0.3** · [维护分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式版下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest)
 <!-- /current-source -->
 
 ## 功能一览
@@ -139,7 +142,7 @@ Memory 侧重事实、偏好、决定、来源和知识；MSE 侧重长期纠正
 
 ## 升级与数据
 
-当前原生正式版为 1.10.5，维护源码位于 codex/memory-evidence-navigation；main 保留稳定版本源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
+当前原生正式版为 2.0.3，维护源码位于 codex/memory-evidence-navigation；main 保留 1.0.0 历史源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
 <!-- /readme-expansion -->
 
 ## 详细文档
