@@ -1,12 +1,14 @@
 # DSH Memory
 
-**已支持最新版 DSH（0.3.0-rc.2）** · [下载 Memory 2.0.3 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.3/dsh-memory-2.0.3.tgz)
+**支持 DSH（0.3.0-rc.4）** · [下载 Memory 2.0.4 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.4/dsh-memory-2.0.4.tgz)
 
-DSH 0.3.0-rc.2 是[官方预发布版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)。在 Intel Mac 的隔离 Web 宿主中验证了设置界面、记忆写入、跨会话召回、项目隔离和热更新。生成模型使用本地固定应答，未验证其他平台的桌面端。
+DSH 0.3.0-rc.4 是[官方预发布版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)。在 Intel Mac 的隔离 Web 宿主中验证了记忆写入、跨会话召回、项目隔离、批量更新、设置页搜索和索引重建。生成模型使用本地固定应答，未验证其他平台的桌面端。
+
+2.0.4 优化已有 Rust/WASM 词法索引的中日韩文字建索引过程。大量更新触发倒排表清理后，符合条件的查询仍可使用 Rust 评分。性能收益主要集中在建索引和批量更新后的高命中查询，实际耗时取决于数据与设备。记忆文件、派生缓存格式和设置界面保持兼容。
 
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-[Memory 2.0.3 正式版](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.3)
+[Memory 2.0.4 正式版](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.4)
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
 
 [仓库](https://github.com/Missher12/Missher-DSH-Memory-Native) · [Releases 下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases) · [设计文档](docs/design.md) · [验证记录](docs/verification.md)
@@ -123,7 +125,7 @@ DSH 0.3.0-rc.2 是[官方预发布版](https://github.com/deepseek-ai/deepseek-h
 
 ## 安装
 
-Memory 2.0.3 沿用对 DSH 0.3.0-rc.1 和 0.2.2-rc.5 的兼容支持，本次复测集中在 0.3.0-rc.2。活动页可查看趋势和用量。当前范围没有记录时，记忆列表会提示全库总数。
+Memory 2.0.4 沿用对 DSH 0.3.0-rc.2、0.3.0-rc.1 和 0.2.2-rc.5 的兼容支持，本次复测集中在 0.3.0-rc.4。活动页可查看趋势和用量。当前范围没有记录时，记忆列表会提示全库总数。
 
 1. 从 [Release](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest) 下载插件的 `.tgz` 安装包。试用版可直接用收到的 `.tgz`。
 2. 在 DSH **插件 → 添加插件** 中选择文件，安装并启用。更新同一个插件时会沿用已有配置和记忆。

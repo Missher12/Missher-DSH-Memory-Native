@@ -294,7 +294,44 @@ export class MemoryIndex {
     return record !== undefined
   }
 
+  // Removing stale slots must not demote an accelerated index to JS-only
+  // scoring. Reuse live document frequencies and preserve the encounter
+  // order of both the original table and subsequent revisions.
+  #compactPackedPostings() {
+    const docs = this.#packedDocs
+    const offsets = new Uint32Array(this.#df.length + 1)
+    for (let i = 0; i < this.#df.length; i++) offsets[i + 1] = offsets[i] + this.#df[i]
+    const cursor = offsets.slice(0, -1)
+    const count = offsets.at(-1)
+    const slots = this.#slots.length <= 65536 ? new Uint16Array(count) : new Uint32Array(count)
+    const freqs = new Uint16Array(count)
+    const base = docs.offsets.length - 1
+    for (let slot = 0; slot < this.#slots.length; slot++) {
+      if (this.#slots[slot] === null) continue
+      const terms = slot < base ? docs.terms : this.#docTerms[slot]
+      const values = slot < base ? docs.freqs : this.#docFreqs[slot]
+      const end = slot < base ? docs.offsets[slot + 1] : terms.length
+      for (let j = slot < base ? docs.offsets[slot] : 0; j < end; j++) {
+        const at = cursor[terms[j]]++
+        // A legacy frequency that wrapped to zero needs the JS scorer.
+        if (values[j] === 0) return null
+        slots[at] = slot
+        freqs[at] = values[j]
+      }
+    }
+    return { offsets, slots, freqs }
+  }
+
   #rebuildPostings() {
+    if (this.#accelerateRebuild && this.#packedPostings && !this.#encodeTerm) {
+      const packed = this.#compactPackedPostings()
+      if (packed) {
+        this.#packedPostings = packed
+        this.#postings.clear()
+        this.#stalePostings = 0
+        return
+      }
+    }
     this.#postings.clear()
     this.#packedPostings = null
     for (let slot = 0; slot < this.#slots.length; slot += 1) {

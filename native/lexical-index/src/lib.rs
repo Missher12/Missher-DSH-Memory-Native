@@ -13,7 +13,13 @@ struct Term {
     document_frequency: u32,
 }
 
+// First-level dictionary for recurring BMP unigrams and bigrams. A collision
+// only evicts an entry: the full key must match before we reuse its term ID.
+const CJK_CACHE_BITS: u32 = 12;
+
 struct Builder {
+    cjk: Vec<(u32, usize)>,
+    cjk_ids: HashMap<u32, usize>,
     ids: HashMap<Box<[u8]>, usize>,
     terms: Vec<Term>,
     names: Vec<u8>,
@@ -29,7 +35,9 @@ impl Builder {
         let mut offsets = Vec::with_capacity(documents + 1);
         offsets.push(0);
         Self {
+            cjk: vec![(0, 0); 1 << CJK_CACHE_BITS],
             ids: HashMap::new(),
+            cjk_ids: HashMap::new(),
             terms: Vec::new(),
             names: Vec::new(),
             lengths: Vec::with_capacity(documents),
@@ -40,17 +48,42 @@ impl Builder {
         }
     }
 
-    fn add_token(&mut self, bytes: &[u8], slot: usize) {
-        let id = if let Some(&id) = self.ids.get(bytes) {
+    fn register(&mut self, bytes: &[u8]) -> usize {
+        let id = self.terms.len();
+        self.terms.push(Term::default());
+        self.names.extend_from_slice(bytes);
+        self.names.push(0);
+        id
+    }
+
+    fn term_id(&mut self, bytes: &[u8]) -> usize {
+        if let Some(&id) = self.ids.get(bytes) {
             id
         } else {
-            let id = self.terms.len();
+            let id = self.register(bytes);
             self.ids.insert(bytes.into(), id);
-            self.terms.push(Term::default());
-            self.names.extend_from_slice(bytes);
-            self.names.push(0);
             id
-        };
+        }
+    }
+
+    fn add_cjk(&mut self, key: u32, bytes: &[u8], slot: usize) {
+        // All supported CJK code points fit in 16 bits and none is zero.
+        let at = (key.wrapping_mul(0x9e37_79b9) >> (32 - CJK_CACHE_BITS)) as usize;
+        let (cached, mut id) = self.cjk[at];
+        if cached != key {
+            id = if let Some(&known) = self.cjk_ids.get(&key) {
+                known
+            } else {
+                let next = self.register(bytes);
+                self.cjk_ids.insert(key, next);
+                next
+            };
+            self.cjk[at] = (key, id);
+        }
+        self.add_term(id, slot);
+    }
+
+    fn add_term(&mut self, id: usize, slot: usize) {
         let term = &mut self.terms[id];
         if term.last_slot == Some(slot) {
             self.document_frequencies[term.last_entry] += 1;
@@ -73,21 +106,25 @@ impl Builder {
             let mut end = start + ch.len_utf8();
             if is_cjk(ch) {
                 // Match the JS order: unigrams in a run, then adjacent bigrams.
-                self.add_token(&bytes[start..end], slot);
+                self.add_cjk(ch as u32, &bytes[start..end], slot);
                 while let Some((at, c)) = characters.next_if(|&(_, c)| is_cjk(c)) {
                     end = at + c.len_utf8();
-                    self.add_token(&bytes[at..end], slot);
+                    self.add_cjk(c as u32, &bytes[at..end], slot);
                 }
                 let mut previous = start;
+                let mut first = ch as u32;
                 for (at, c) in text[start..end].char_indices().skip(1) {
-                    self.add_token(&bytes[previous..start + at + c.len_utf8()], slot);
+                    let key = (first << 16) | c as u32;
+                    self.add_cjk(key, &bytes[previous..start + at + c.len_utf8()], slot);
+                    first = c as u32;
                     previous = start + at;
                 }
             } else if is_word(ch) {
                 while let Some((at, _)) = characters.next_if(|&(_, c)| is_word(c)) {
                     end = at + 1;
                 }
-                self.add_token(&bytes[start..end], slot);
+                let id = self.term_id(&bytes[start..end]);
+                self.add_term(id, slot);
             }
         }
         self.lengths.push(self.total_length - before);
@@ -96,6 +133,8 @@ impl Builder {
 
     fn finish(self) -> PackedIndex {
         let Self {
+            cjk,
+            cjk_ids,
             terms,
             names,
             lengths,
@@ -105,7 +144,7 @@ impl Builder {
             total_length,
             ids,
         } = self;
-        drop(ids);
+        drop((ids, cjk, cjk_ids));
         let mut posting_offsets = Vec::with_capacity(terms.len() + 1);
         let mut term_document_frequencies = Vec::with_capacity(terms.len());
         posting_offsets.push(0);
