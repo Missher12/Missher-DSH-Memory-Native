@@ -34,7 +34,7 @@ import { authorityAppend, authorityIdentity, clearAuthorityIntent, prepareAuthor
 import { isValidProjectKey, scopePaths } from './paths.js'
 import { buildRecord, isValidMemoryId, nextRevision } from './records.js'
 import { newestRows } from './lexical-rebuild.js'
-import { CACHE_FILE, hotRecord, rememberAuthority } from './cache-records.js'
+import { CACHE_FILE, contentBucket, hotRecord, rememberAuthority } from './cache-records.js'
 import { atomicWritePrivate, syncDirectory, truncateFile, withFileLock, writeAll } from './persistence.js'
 import { createCompleteBackup } from './backup.js'
 import { validateImport } from './import-validation.js'
@@ -238,13 +238,15 @@ export class MemoryStore {
   #backupInFlight = null
   #purgedIds = new Set()
   #purgedIdsStamp
+  #rejectCorrupt
 
   /**
-   * @param {{ root: string, clock?: () => number, onRecallRevoke?: Function }} options
+   * @param {{ root: string, clock?: () => number, onRecallRevoke?: Function, rejectCorrupt?: boolean }} options
    */
   constructor(options = {}) {
     if (typeof options.root !== 'string' || options.root === '') throw new Error('MemoryStore requires an absolute root')
     this.#root = options.root
+    this.#rejectCorrupt = options.rejectCorrupt === true
     this.#clock = typeof options.clock === 'function' ? options.clock : () => Date.now()
     this.#onRecallRevoke = options.onRecallRevoke ?? null
     this.#meta = { schemaVersion: SCHEMA_VERSION, updatedAt: null }
@@ -341,6 +343,7 @@ export class MemoryStore {
     if (state !== undefined) return state
     const paths = scopePaths(this.#root, scope, projectKey)
     const parsed = readJsonl(paths.file, this.#root)
+    if (parsed.corrupt && this.#rejectCorrupt) throw new Error('cannot cache damaged authority')
     const latest = latestRevisions(parsed.records)
     state = {
       key,
@@ -389,6 +392,40 @@ export class MemoryStore {
     const view = this.#view(state)
     if (view.rows || !state.records.shortlist) return this.orderedView('project', projectKey)
     return view.excerpts ??= { revision:view.revision, rows:state.records.shortlist(true, undefined, this.#orderMetrics) }
+  }
+
+  // A capture key may have moved scopes. Tombstones and capture keys must
+  // survive pruning, including those in a different project.
+  *captureChecks(hashes) {
+    const buckets = new Set(hashes.map(contentBucket))
+    for (const key of [null,...this.listProjects()]) {
+      const { records } = this.#state(key === null ? 'global' : 'project',key)
+      yield* records.captureRows?.(buckets) ?? records.values()
+    }
+  }
+
+  similarRecords({scope, projectKey, kind, topic}) {
+    const match = (status, k, t) => (status === 'active' || status === 'candidate') &&
+      k === kind && (topic === null || t === null || topic === t)
+    const { records } = this.#state(scope,projectKey)
+    if (records.shortlist) return records.shortlist(false, undefined, this.#orderMetrics, match)
+    return this.orderedView(scope,projectKey).rows.filter(r => match(r.status,r.kind,r.topic))
+  }
+
+  /** Scope revisions invalidate this view just like the ordering and excerpts. */
+  captureView(scope, projectKey) {
+    const state = this.#state(scope, projectKey), view = this.#view(state)
+    if (!view.capture) {
+      const linked = [], deleted = []
+      for (const row of state.records.captureRows?.() ?? state.records.values()) {
+        const { status } = hotRecord(row)
+        if (status === 'deleted') deleted.push(row)
+        else if ((status === 'active' || status === 'candidate') &&
+            (row.captureTaskId || row.sourceRefs?.length)) linked.push(row)
+      }
+      view.capture = { deleted, linked:newestRows(linked, row => hotRecord(row).updatedAt ?? 0, this.#orderMetrics) }
+    }
+    return view.capture
   }
 
   /** All loaded revisions of one scope, newest first. */

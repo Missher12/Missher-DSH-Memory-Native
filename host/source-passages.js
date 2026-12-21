@@ -16,7 +16,7 @@ import { estimateTokens } from './recall.js'
 import { MemoryIndex } from './search.js'
 import { readSourceCache, readSourceCacheAsync, sameSourceCacheDirectories, sourceCacheAuthority, SOURCE_PASSAGE_DESCRIPTOR,
   writeSourceCache } from './source-passage-cache.js'
-import { analyzeUserMessageControls, explicitRememberText } from './user-controls.js'
+import { analyzeUserMessageControls, explicitRememberText, sessionBodyOffset } from './user-controls.js'
 import { sourceSentenceBreaks, sourceSentences } from './sentences.js'
 import { sourceAvailableAt, sourceTimeReference } from './source-time.js'
 
@@ -68,11 +68,14 @@ export function sourceStatementExcerpt(sentence, allowQuestionTail = true) {
 }
 
 const hasStatement = text => sourceSentences(text).some(sentence => sourceStatementExcerpt(sentence) !== null)
-const permitted = source => source?.role === 'user' && source.sourceKind === 'user' &&
-  typeof source.text === 'string' && !looksSensitive(source.text) &&
-  hasStatement(explicitRememberText(source.text) ?? source.text) &&
-  !analyzeUserMessageControls(source.text).noSaveDirective &&
-  !/^\s*(?:>|```|引用(?:示例|内容)?[:：]|虚构(?:测试|验收)?(?:材料|资料))/u.test(source.text)
+function permitted(source) {
+  if (source?.role !== 'user' || source.sourceKind !== 'user' ||
+      typeof source.text !== 'string' || looksSensitive(source.text)) return false
+  const text = source.text.slice(sessionBodyOffset(source.text))
+  return hasStatement(explicitRememberText(text) ?? text) &&
+    !analyzeUserMessageControls(source.text).noSaveDirective &&
+    !/^\s*(?:>|```|引用(?:示例|内容)?[:：]|虚构(?:测试|验收)?(?:材料|资料))/u.test(text)
+}
 
 export function canGrantSourceRecall(root, source, projectKey) {
   return isValidProjectKey(projectKey) && source?.projectKey === projectKey &&
@@ -116,6 +119,7 @@ export function readGrantedSource(root, sourceId, projectKey, allowBlocked = fal
 }
 
 function sourcePassage(source, from, to, sourceHash, timing) {
+  if (from === 0) from = sessionBodyOffset(source.text)
   const content = source.text.slice(from, to)
   const contentHash = from === 0 && to === source.text.length ? sourceHash : hash(content)
   return { id: `source:${source.id}:${from}:${to}`, kind: 'source', scope: 'project', projectKey: source.projectKey, status: 'active',

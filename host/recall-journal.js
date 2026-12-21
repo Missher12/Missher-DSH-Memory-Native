@@ -9,6 +9,11 @@ const ID_PATTERN = /^recall_[a-f0-9]{32}$/u
 const FILE_PATTERN = /^recall\/selection\/(recall_[a-f0-9]{32})\.json$/u
 const TEMP_PATTERN = /^(recall_[a-f0-9]{32})\.json\.(\d+)\.[a-f0-9-]{36}\.tmp$/u
 const STATES = new Set(['requested', 'completed', 'failed', 'unknown', 'not-sent'])
+const RECEIPT_CODES = new Set(['receipt-unknown', 'receipt-unreadable', 'receipt-unsaved', 'stream-idle',
+  'interrupted', 'cancelled', 'output-truncated', 'partial-evidence', 'invalid-output'])
+// A file represents a single batch. Reconstruct summaries solely from the
+// receipts for this turn; never let nested data supply another batch.
+const TRANSIENT_FIELDS = ['slotKeys', 'resultText', 'selectionKeys', 'batches', 'omitted', 'deferredSlots']
 const SAFE_REASONS = new Set([
   'recall receipt is unreadable',
   '模型选择输出未完整结束；不会自动重试',
@@ -38,14 +43,17 @@ export function recallSelectionBatchId(turnId, index) {
   return 'recall_' + createHash('sha256').update(turnId + '\0batch\0' + index).digest('hex').slice(0, 32)
 }
 
-const unreadable = id => ({ id, callState: 'unknown', state: 'unknown', unreadable: true, reason: 'recall receipt is unreadable' })
+const unreadable = id => ({ id, callState: 'unknown', state: 'unknown', unreadable: true,
+  reasonCode:'receipt-unreadable', reason: 'recall receipt is unreadable' })
 const encode = task => Buffer.from(JSON.stringify(task) + '\n', 'utf8')
 
 function removeReceiptText(task) {
   const unsafeReason = task.reason != null && !SAFE_REASONS.has(task.reason)
-  if (!Object.hasOwn(task, 'slotKeys') && !Object.hasOwn(task, 'resultText') &&
-      !Object.hasOwn(task, 'selectionKeys') && !unsafeReason) return task
-  const { slotKeys: _questions, resultText: _result, selectionKeys: _legacyProofs, ...ledger } = task
+  const unsafeCode = task.reasonCode != null && !RECEIPT_CODES.has(task.reasonCode)
+  if (!unsafeReason && !unsafeCode && !TRANSIENT_FIELDS.some(key => Object.hasOwn(task, key))) return task
+  const ledger = { ...task }
+  for (const key of TRANSIENT_FIELDS) delete ledger[key]
+  if (unsafeCode) delete ledger.reasonCode
   if (unsafeReason) {
     ledger.reason = task.callState === 'unknown' ? '模型选择回执未知；不会自动重试'
       : task.state === 'failed' || task.callState === 'failed' ? '模型已结束但选择输出不可用；不会自动重试' : null
@@ -71,10 +79,24 @@ export function sanitizeRecallSelectionBytes(bytes, id) {
   return clean === raw ? bytes : encode(clean)
 }
 
+// Never traverse a redirected parent, including when no file yet exists.
+function selectionDirectory(root, create = false) {
+  const recall = join(root,'recall'), directory = join(recall,'selection')
+  for (const path of [recall,directory]) {
+    if (create) {
+      try { mkdirSync(path,{mode:0o700}) }
+      catch (error) { if (error?.code !== 'EEXIST') throw error }
+    }
+    if (!lstatSync(path).isDirectory()) throw new Error('invalid receipt directory')
+  }
+  return directory
+}
+
 /** A corrupt receipt fails closed: it must never authorize another paid call. */
 export function readRecallSelection(root, id) {
   const file = pathOf(root, id)
   try {
+    selectionDirectory(root)
     const info = lstatSync(file)
     const task = info.isFile() && info.size <= MAX_RECALL_SELECTION_BYTES ? parseReceipt(readFileSync(file), id) : null
     return task ? removeReceiptText(task) : unreadable(id)
@@ -84,28 +106,32 @@ export function readRecallSelection(root, id) {
 }
 
 /** Read durable selection reservations; an unreadable file remains reserved today. */
-export function readRecallSelections(root, unknownDay = null) {
-  const dir = join(root, 'recall', 'selection')
+export function* selectionReceipts(root, unknownDay = null, { strict = false } = {}) {
   let names
-  try { names = readdirSync(dir) } catch { return [] }
-  const receipts = []
+  try {
+    names = readdirSync(selectionDirectory(root))
+  } catch (error) {
+    if (strict && error?.code !== 'ENOENT') throw error
+    return
+  }
   for (const name of names) {
     const id = recallSelectionFileId('recall/selection/' + name)
     if (!id) continue
     const task = readRecallSelection(root, id)
     if (!task) continue
-    receipts.push(task.unreadable
+    yield task.unreadable
       ? { ...task, budgetReservation: { day: unknownDay, calls: 1, state: 'reserved' } }
-      : task)
+      : task
   }
-  return receipts
 }
+
+export function readRecallSelections(...args) { return [...selectionReceipts(...args)] }
 
 /** A call is claimed once under the same lock as migration and backup publication. */
 export function writeRecallSelection(root, task, { createOnly = false } = {}) {
   const file = pathOf(root, task?.id)
   return withFileLock(join(root, '.write.lock'), () => {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    selectionDirectory(root,true)
     if (createOnly && (readRecallSelection(root, task.id) ||
         readdirSync(dirname(file)).some(name => TEMP_PATTERN.exec(name)?.[1] === task.id))) return false
     const bytes = encode(removeReceiptText(task))

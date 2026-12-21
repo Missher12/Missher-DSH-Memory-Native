@@ -12,6 +12,8 @@ import { projectIdentity } from '../host/paths.js'
 import { MemoryIndex } from '../host/search.js'
 import { MemoryStore } from '../host/store.js'
 import { SourcePassageIndex, forgetSourcePassage } from '../host/source-passages.js'
+import { analyzeUserMessageControls } from '../host/user-controls.js'
+import { recallQueryPlan } from '../host/recall.js'
 
 const NOW = 1_700_000_000_000
 
@@ -66,6 +68,63 @@ function feed(capture, session, userText, assistantText = '好的，我记下了
   capture.observe(session, { type: 'assistant/message', data: { message: { role: 'assistant', source: { kind: 'assistant' }, content: [{ type: 'text', text: assistantText }] } } })
   capture.observe(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
 }
+
+test('standalone session RPC markers cannot add a lookup or invent a timeout', () => {
+  for (const query of ['本项目的青苔归档保留期限是多少天？','这个服务的超时是多少秒？','What is the archive retention period?']) {
+    for (const prefix of ['DSH-00000000\n','DSH-ff0dbad0\r\n','DSH-68ecbfd6\n']) {
+      assert.deepEqual(analyzeUserMessageControls(prefix+query),analyzeUserMessageControls(query))
+      assert.deepEqual(recallQueryPlan(prefix+query).map(p=>p.query),recallQueryPlan(query).map(p=>p.query))
+    }
+  }
+  for (const text of ['DSH-12345678','项目代号是 DSH-12345678。','DSH-12345678\n这个编号代表什么？',
+    'DSH-12345678\n请记住上面的代号。','DSH-12345678\n用 DSH-12345678 作为项目代号。']) {
+    assert.ok(analyzeUserMessageControls(text).questionText.includes('DSH-12345678'))
+  }
+})
+
+for (const legacy of [false,true]) test('RPC envelope leaves the native source intact but not the project decision or passage, legacy='+legacy,async t=>{
+  const marker='DSH-abbaf013'
+  const quote='我们已决定，本项目的青苔归档保留期限定为 5872 天。这条约定仅适用于当前项目，长期生效。'
+  const text=marker+'\n'+quote+'请只回复收到。'
+  let prompt
+  const {root,store,capture,session}=setup(t,{config:{capture:{minTurnChars:200}},reply:req=>{
+    prompt=req.messages.at(-1).content[0].text
+    const sourceId=prompt.match(/\[(src_[a-f0-9]+)\]/u)?.[1]
+    return JSON.stringify({complete:true,memories:[{kind:'decision',scope:'project',op:'ADD',
+      content:'本项目'+(legacy?'（代号 '+marker+'）':'')+'的青苔归档保留期限定为 5872 天，仅适用于当前项目且长期生效。',
+      tags:legacy?[marker,'归档']:['归档'],confidence:.95,evidence:[sourceId],quotes:[{sourceId,text:quote}]}]})
+  }})
+  feed(capture,session,text,'收到')
+  await capture.flush()
+  const [row]=store.listAll()
+  assert.ok(!prompt.includes(marker))
+  assert.equal(row.status,'active')
+  assert.equal(row.content,quote)
+  assert.deepEqual(row.tags,['归档'])
+  const [ref]=row.sourceRefs
+  assert.equal(readSource(root,ref.sourceId).text,text)
+  assert.equal(text.slice(ref.from,ref.to),quote)
+  const passages=new SourcePassageIndex(root)
+  t.after(()=>passages.clear())
+  const [hit]=passages.search('青苔归档',{projectKey:row.projectKey,now:NOW})
+  assert.ok(hit&&!hit.record.content.includes(marker))
+  const span=hit.record.sourceRefs[0]
+  assert.equal(hit.record.content,text.slice(span.from,span.to))
+})
+
+test('a transport label cannot confirm a changed value, another id or a hypothetical decision', async t=>{
+  for(const [lead,number,label] of [['我们已决定','6421','DSH-deadbeef'],['我们已决定','1314','DSH-cafed00d'],['假设我们已决定','1314','DSH-deadbeef']]){
+    const quote=lead+'，本项目的青苔归档保留期限定为 1314 天。'
+    const {capture,session,store}=setup(t,{reply:req=>{
+      const sourceId=req.messages.at(-1).content[0].text.match(/\[(src_[a-f0-9]+)\]/u)[1]
+      return JSON.stringify({complete:true,memories:[{scope:'project',kind:'decision',op:'ADD',confidence:.99,
+        content:'本项目（代号 '+label+'）的青苔归档保留期限定为 '+number+' 天。',evidence:[sourceId],quotes:[{sourceId,text:quote}]}]})
+    }})
+    feed(capture,session,'DSH-deadbeef\n'+quote,'收到')
+    await capture.flush()
+    assert.ok(store.listAll().every(r=>r.status!=='active'))
+  }
+})
 
 const REPLY = JSON.stringify({ memories: [
   { op: 'ADD', kind: 'fact', scope: 'project', content: '该仓库使用 pnpm 并要求 Node 22 以上', tags: ['pnpm'], confidence: 0.9, importance: 0.7 },

@@ -15,12 +15,15 @@
  */
 
 import { captureTimings } from './memory-insights.js'
+import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import { MAX_MEMORIES_PER_PASS, buildExtractionPrompt, parseExtraction } from './extract.js'
 import {
   CAPTURE_DIR,
   SOURCE_DIR,
+  captureAuthority,
   captureResultUnconfirmed,
+  claimCaptureTask,
   discardTurnSources,
   captureLedgerVersion,
   captureStorageStatus,
@@ -31,6 +34,7 @@ import {
   countCaptureTasks,
   readCapturePanelJournals,
   readCaptureTasks,
+  readCaptureTaskJournal,
   readTurnIntakes,
   NO_SAVE_REASON,
   recoverCaptureTasks,
@@ -49,22 +53,83 @@ import {
 import { isValidProjectKey, projectIdentity } from './paths.js'
 import { estimateTokens } from './recall.js'
 import { looksSensitive } from './records.js'
-import { analyzeUserMessageControls, explicitRememberText, isBareRemember } from './user-controls.js'
+import { analyzeUserMessageControls, explicitRememberText, isBareRemember, sessionBodyOffset } from './user-controls.js'
 import { grantSourceRecall, hasSourceRecallGrant } from './source-passages.js'
 import { readRecallSelection, readRecallSelections, recallSelectionBatchId, recallSelectionId, writeRecallSelection } from './recall-journal.js'
-import { parseRecallSelectionResponse, planRecallSelectionBatches, recallSelectionKey, recallSelectionSlotDigest } from './recall-selection.js'
-import { modelWindowFor } from './context-budget.js'
+import { parseRecallSelectionResponse, planRecallSelectionBatches, recallSelectionKey, recallSelectionSlotDigest,
+  skippedSelection } from './recall-selection.js'
+import { modelWindowFor, modelInfoFor, requestContextOf } from './context-budget.js'
 import { MAX_CONTINUATION_DEPTH, MAX_COMPLETION_ROUNDS,
   emptyCapacityResult, requestOutputCapacity, dayKey, receiptDay, combineSignals, automaticBudget,
-  graphemeAt, normalizeUsage, splitRanges } from './capture-budget.js'
+  graphemeAt, normalizeUsage, sentenceCut, splitRanges } from './capture-budget.js'
 import { EXPLICIT_MEMORY_PATTERN, isOrdinaryDecision, memoryOptOut, sourceLabel, isDirectUserSource, isModelEvidenceSource, sourceIdLine } from './capture-evidence.js'
 import { CaptureApplyCoordinator } from './capture-apply.js'
 import { CaptureSourceFootprint } from './capture-source-footprint.js'
+import { ReceiptReview } from './recovery.js'
 import { sourceEventTime } from './source-time.js'
 
 const SENSITIVE_REASON = '本轮含疑似凭据，未保存原文或请求提炼'
 const LOW_EFFORT_ORDER = ['off', 'none', 'minimal', 'low']
 const MODEL_FINISHES = new Set(['stop', 'max-tokens', 'length', 'tool-calls'])
+const TRANSIENT_IO = new Set(['EBUSY', 'EMFILE', 'ENFILE', 'EAGAIN', 'EINTR', 'ETXTBSY', 'memory-lock-in-use'])
+const RECOVERABLE_IO = new Set([...TRANSIENT_IO, 'EACCES', 'ENOSPC', 'EDQUOT', 'EROFS', 'EPERM'])
+
+// Only for idempotent local changes. Never pass a model or network operation.
+async function localWrite(operation, recovered, code = 'receipt-saved') {
+  try { return operation() } catch (error) {
+    if (!TRANSIENT_IO.has(error?.code)) throw error
+    await delay(80)
+    const result = operation()
+    if (result !== null && result !== false) recovered(code)
+    return result
+  }
+}
+
+// Break a stalled stream even when the adapter ignores the abort signal.
+// There is no overall timeout or output cap. Idle means no generated content.
+async function* watchStream(stream, signal, timerController, idleMs) {
+  const iterator = stream[Symbol.asyncIterator]?.() ?? stream[Symbol.iterator]()
+  const idle = Object.assign(new Error('model stream idle'), { code: 'STREAM_IDLE' })
+  let end = false, finished = false, deadline = performance.now() + idleMs
+  let timer = setTimeout(() => timerController.abort(idle), idleMs)
+  try {
+    for (;;) {
+      if (performance.now() >= deadline) timerController.abort(idle)
+      signal.throwIfAborted()
+      let stop
+      const stopped = new Promise((_, reject) => {
+        stop = () => reject(signal.reason)
+        signal.addEventListener('abort', stop, { once: true })
+      })
+      let row
+      try { row = await Promise.race([stopped, iterator.next()]) }
+      finally { signal.removeEventListener('abort', stop) }
+      if (row.done) { end = true; return }
+      const chunk = row.value
+      if (!finished && chunk.type === 'finish' && MODEL_FINISHES.has(chunk.reason?.kind)) {
+        // Collect late accounting, but a wedged cleanup cannot discard a confirmed answer.
+        finished = true
+        clearTimeout(timer)
+        const grace = Math.min(idleMs, 3000)
+        deadline = performance.now() + grace
+        timer = setTimeout(() => timerController.abort(idle), grace)
+      } else if (!finished && ['text-delta', 'reasoning-delta'].includes(chunk.type) && chunk.text) {
+        deadline = performance.now() + idleMs
+        timer.refresh()
+      }
+      yield chunk
+    }
+  } finally {
+    clearTimeout(timer)
+    if (!end) void Promise.resolve().then(() => iterator.return?.()).catch(() => {})
+  }
+}
+
+function matchesSourceRange(task, source, ref) {
+  return source.sessionId === task.sessionId && (!source.projectKey || source.projectKey === task.projectKey) &&
+    Number.isSafeInteger(ref.from) && Number.isSafeInteger(ref.to) && ref.from >= 0 &&
+    ref.to > ref.from && ref.to <= source.text.length
+}
 
 function summarizeRecallBatches(batches, batchCount) {
   const first = batches[0]
@@ -83,14 +148,15 @@ function summarizeRecallBatches(batches, batchCount) {
   const usageKnown = Object.keys(usage).length > 0
   const someUsageMissing = usageKnown && batches.some(batch => batch.callState !== 'not-sent' && batch.usage == null)
   return { ...first, batches, state, callState: anyCompleted ? 'completed' : unknown ? 'unknown' : 'not-sent',
+    reasonCode: batches.find(batch => batch.reasonCode)?.reasonCode ?? (batches.length < batchCount ? 'batch-interrupted' : null),
     promptTokens: batches.reduce((total, batch) => total + (batch.callState === 'not-sent' ? 0 : batch.promptTokens ?? 0), 0),
-    usage: usageKnown ? usage : null,
+    usage: usageKnown ? usage : null, ...(someUsageMissing ? { someUsageMissing:true } : {}),
     reason: [complete ? null : statusReason, someUsageMissing ? '显示的 Token 仅包含已确认用量的批次' : null].filter(Boolean).join('。') || null }
 }
 
 function readRecallBatchGroup(root, turnId, previous, slotCount) {
   const first = !previous || previous.callState === 'requested'
-    ? { ...previous, state: 'unknown', callState: 'unknown',
+    ? { ...previous, state: 'unknown', callState: 'unknown', reasonCode:'receipt-unknown',
       reason: '上次选择请求已发送但没有可用回执；不会自动重试' }
     : { ...previous, state: previous.state ?? previous.callState }
   const batchCount = Number.isSafeInteger(first.batchCount) ? Math.max(1, Math.min(slotCount, first.batchCount)) : 1
@@ -104,7 +170,7 @@ function readRecallBatchGroup(root, turnId, previous, slotCount) {
 
 function continuationRanges(task, entries, root) {
   return (task.depth ?? 0) >= MAX_CONTINUATION_DEPTH ? null :
-    splitRanges(entries, entry => entry.source?.text ?? readSource(root, entry.sourceId)?.text)
+    splitRanges(entries, entry => entry.source?.text ?? readSource(root, entry.sourceId)?.text, task.segment?.aligned === true)
 }
 
 function completionDepth(task, byId) {
@@ -206,7 +272,7 @@ function previousUserInput(observation, event, command) {
   return admitted
 }
 
-export function segmentSources(root, sources, maxChars) {
+export function segmentSources(root, sources, maxChars, align = true) {
   const limit = Math.max(1000, Number.isInteger(maxChars) ? maxChars : 8000)
   const segments = []
   let current = []
@@ -223,12 +289,16 @@ export function segmentSources(root, sources, maxChars) {
     if (source === null) continue
     let offset = 0
     while (offset < source.text.length) {
+      if (align && size && limit - size - 64 < Math.min(500, source.text.length - offset)) flush()
       const room = Math.max(500, limit - size - 64)
       let end = Math.min(source.text.length, offset + room)
-      // Prefer a newline boundary to keep an entry readable, without dropping text.
       if (end < source.text.length) {
-        const newline = source.text.lastIndexOf('\n', end)
-        if (newline > offset + 100) end = newline + 1
+        if (align) end = sentenceCut(source.text, end, offset + 1, end)
+        else {
+          // A partially journaled turn must reproduce its pre-upgrade ranges.
+          const newline = source.text.lastIndexOf('\n', end)
+          if (newline > offset + 100) end = newline + 1
+        }
         const cluster = graphemeAt(source.text, end)
         if (cluster && cluster.index < end) {
           if (cluster.index > offset) end = cluster.index
@@ -268,6 +338,10 @@ export class CapturePipeline {
   #logger
   #onExtraction
   #onUsage
+  #streamIdleMs
+  #review = new ReceiptReview()
+  #startupWrites = new Map()
+  #recovered
   #applyCoordinator
   #sourceFootprint
   #panelSnapshot = null
@@ -284,6 +358,7 @@ export class CapturePipeline {
   #callsToday = 0
   #day = ''
   #disposed = false
+  #activeClaim = null
   #abort = new AbortController()
 
   constructor(options) {
@@ -296,6 +371,8 @@ export class CapturePipeline {
     this.#clock = typeof options.clock === 'function' ? options.clock : () => Date.now()
     this.#onWrite = typeof options.onWrite === 'function' ? options.onWrite : () => {}
     this.#logger = options.logger
+    this.#streamIdleMs = options.streamIdleMs ?? 180_000
+    this.#recovered = options.onRecovery ?? (() => {})
     this.#onExtraction = typeof options.onExtraction === 'function' ? options.onExtraction : () => {}
     this.#onUsage = typeof options.onUsage === 'function' ? options.onUsage : () => {}
     this.#applyCoordinator = new CaptureApplyCoordinator({ store: this.#store, index: this.#index,
@@ -306,13 +383,19 @@ export class CapturePipeline {
       recoverCaptureTasks(root)
       const reconciled = reconcileReplacements(root, this.#store, this.#clock())
       for (const record of reconciled) this.#index.upsert(record)
+      if (reconciled.length) this.#recovered('replacement-restored', reconciled.length)
       const today = dayKey(this.#clock())
       this.#day = today
       const extractionCalls = readCaptureTasks(root).reduce((total, task) => {
+        if (task.status === 'failed' && task.localWriteFailed && !task.localRepair) {
+          this.#startupWrites.set(task.id, task.revision)
+        }
         const usage = automaticBudget(task)
         return total + (usage.day === today ? usage.calls : 0)
       }, 0)
-      const recallCalls = readRecallSelections(root, today).reduce((total, task) => {
+      const receipts = readRecallSelections(root, today)
+      this.#review = new ReceiptReview(receipts, this.#clock)
+      const recallCalls = receipts.reduce((total, task) => {
         const reservation = task.budgetReservation
         const day = receiptDay(reservation?.day ?? task.automaticCallDay ?? null, reservation?.at ?? task.requestedAt, reservation?.calendar)
         const calls = Number.isInteger(reservation?.calls) ? reservation.calls :
@@ -339,10 +422,8 @@ export class CapturePipeline {
     const root = this.#store?.root
     const sessionId = typeof input.session?.id === 'string' ? input.session.id : ''
     const id = recallSelectionId(sessionId, input.turnKey)
-    if (typeof root !== 'string' || id === null || looksSensitive(input.query) ||
-        analyzeUserMessageControls(input.query).noSaveDirective) {
-      return { state: 'not-sent', callState: 'not-sent', usage: null, resultText: '' }
-    }
+    if (typeof root !== 'string' || !root || id === null) return skippedSelection('missing-identity')
+    if (looksSensitive(input.query) || analyzeUserMessageControls(input.query).noSaveDirective) return skippedSelection('privacy')
     const inflight = this.#selectionCalls.get(id)
     if (inflight) return inflight
     const request = this.#selectRecallTurn(root, id, input)
@@ -362,28 +443,26 @@ export class CapturePipeline {
     const canContinue = () => !this.#disposed && !input.signal?.aborted && input.canContinue?.() !== false
     const candidates = Array.isArray(input.candidates) ? input.candidates : []
 
-    if (this.#config.capture.automatic === false) {
-      return { state: 'not-sent', callState: 'not-sent', route: null, usage: null, reason: '自动模型调用已暂停' }
-    }
-    if (!slots.length || !candidates.length || !canContinue()) {
-      return { state: 'not-sent', callState: 'not-sent', route: null, usage: null, resultText: '' }
-    }
+    if (!canContinue()) return skippedSelection('cancelled')
+    if (!slots.length) return skippedSelection('no-questions')
+    if (!candidates.length) return skippedSelection('no-candidates')
+    if (this.#config.capture.automatic === false) return skippedSelection('automatic-paused')
 
     let route
     try { route = await this.#resolveRecallRoute(input.session, input.modelSelection) } catch { route = undefined }
     const llm = this.#getLlm()
-    if (!canContinue() || route === undefined || typeof llm?.stream !== 'function') {
-      return { state: 'not-sent', callState: 'not-sent', route: null, usage: null, resultText: '' }
-    }
+    if (!canContinue()) return skippedSelection('cancelled')
+    if (route === undefined) return skippedSelection('route-unavailable')
+    if (typeof llm?.stream !== 'function') return skippedSelection('service-unavailable')
     const configured = this.#config.extraction.maxInputTokens
-    const window = await modelWindowFor(this.#ctx, route, input.session?.requestContext?.(), input.signal)
+    const window = await modelWindowFor(this.#ctx, route, requestContextOf(input.session), combineSignals(this.#abort.signal, input.signal))
     const promptLimit = window === null ? configured : Math.min(configured, window - Math.ceil(window / 4))
-    const { batches, deferredSlots } = planRecallSelectionBatches({
+    const { batches, deferredSlots, omitted } = planRecallSelectionBatches({
       query: input.query, slots, candidates, maxInputTokens: promptLimit,
     })
-    if (!batches.length || !canContinue()) {
-      return { state: 'not-sent', callState: 'not-sent', route, usage: null, resultText: '', deferredSlots }
-    }
+    if (!canContinue()) return skippedSelection('cancelled')
+    if (!batches.length) return skippedSelection(omitted.find(row => row.slot === deferredSlots[0])?.code ??
+      omitted[0]?.code ?? 'no-candidates', { route, deferredSlots, omitted })
     const recordsById = new Map(candidates.filter(Boolean).map(item => {
       const record = item.record ?? item
       return [record.id, record]
@@ -403,8 +482,10 @@ export class CapturePipeline {
       receipts.push(result)
       if (result.callState === 'not-sent') break
     }
-    return receipts.length ? summarizeRecallBatches(receipts, batches.length)
-      : { state: 'not-sent', callState: 'not-sent', route, usage: null, deferredSlots }
+    if (!receipts.length) return skippedSelection('cancelled', { route })
+    const summary = summarizeRecallBatches(receipts, batches.length)
+    if (!omitted.length) return summary
+    return { ...summary, omitted, deferredSlots }
   }
 
   async #selectRecallBatch(root, id, route, built, recordsById, signal, canContinue, selectionRange) {
@@ -422,19 +503,20 @@ export class CapturePipeline {
         this.#releaseCall(reservation)
         return { reused: true }
       }
-    } catch (error) {
+      this.#review.observe(requested)
+    } catch {
       this.#releaseCall(reservation)
-      return { state: 'not-sent', callState: 'not-sent', route, usage: null, resultText: '',
-        promptTokens: built.promptTokens, reason: `选择回执无法保存，未发送请求：${error instanceof Error ? error.message : String(error)}` }
+      return skippedSelection('journal-unavailable', { route, promptTokens: built.promptTokens })
     }
     const cancelBeforeSend = () => {
       this.#releaseCall(reservation)
       const receipt = {
         ...requested, state: 'not-sent', callState: 'not-sent', completedAt: this.#clock(), usage: null,
         budgetReservation: { ...requested.budgetReservation, state: 'released', calls: 0 },
-        reason: '请求发送前，本轮已取消',
+        reasonCode: 'cancelled', reason: '请求发送前，本轮已取消',
       }
       writeRecallSelection(root, receipt)
+      this.#review.observe(receipt)
       return receipt
     }
     if (!canContinue()) return cancelBeforeSend()
@@ -477,9 +559,24 @@ export class CapturePipeline {
     const completedAt = confirmed ? this.#clock() : null
     const receipt = {
       ...requested, state, callState: confirmed ? 'completed' : 'unknown', selectionRefs, finishKind, usage, completedAt, reason,
+      ...(!confirmed ? { reasonCode: failure?.failureDiagnostics?.resultFailureCode === 'STREAM_IDLE'
+        ? 'stream-idle' : signal?.aborted ? 'interrupted' : 'receipt-unknown' } : {}),
+      ...(confirmed && state !== 'completed' ? { reasonCode: ['length','max-tokens'].includes(finishKind)
+        ? 'output-truncated' : state === 'partial' ? 'partial-evidence' : 'invalid-output' } : {}),
+      ...(parsed.repaired ? { repaired: true } : {}),
       budgetReservation: confirmed ? this.#settledReservation(reservation, usage) : requested.budgetReservation,
     }
-    writeRecallSelection(root, receipt)
+    try { await localWrite(() => writeRecallSelection(root, receipt), this.#recovered) }
+    catch {
+      // Reservation stays in place even if the final receipt cannot be made durable.
+      const unknown = { ...requested, state:'unknown', callState:'unknown', reasonCode:'receipt-unsaved',
+        reason:'已发送补查，但本地回执未能确认保存。请先核对，不会自动重发' }
+      this.#review.observe(unknown)
+      return unknown
+    }
+    this.#review.observe(receipt)
+    if (parsed.repaired && state === 'completed') this.#recovered('json-repaired')
+    if (state === 'partial' && selectionRefs.length) this.#recovered('partial-saved', selectionRefs.length)
     this.#recordUsage({ at: completedAt ?? this.#clock(), promptTokens: built.promptTokens, usage, outcome: state })
     return receipt
   }
@@ -605,6 +702,8 @@ export class CapturePipeline {
     this.#disposed = true
     this.#sourceFootprint?.dispose()
     this.#abort.abort()
+    this.#activeClaim?.()
+    this.#activeClaim = null
     this.#buffers.clear()
   }
 
@@ -619,6 +718,7 @@ export class CapturePipeline {
   async resume() {
     if (this.#resuming !== null) return this.#resuming
     this.#resuming = (async () => {
+      this.#recoverLocalResults()
       await this.#processPendingIntakes()
       await this.#drain()
     })()
@@ -628,6 +728,31 @@ export class CapturePipeline {
       this.#resuming = null
     }
   }
+
+  // Only recover a mechanically fixable response or a known local write
+  // failure from a previous boot. Never promote a guess to a paid request.
+  #recoverLocalResults() {
+    const root = this.#store?.root
+    if (this.#disposed || !root || !this.#config.capture.enabled || !this.#config.capture.automatic) return
+    const journal = readCaptureTaskJournal(root)
+    if (journal.corrupt) return
+    for (const row of journal.rows) {
+      const retryWrite = row.localWriteFailed && this.#startupWrites.get(row.id) === row.revision
+      if (row.status !== 'failed' || row.callState !== 'completed' || row.resultFinishKind !== 'stop' ||
+          row.localRepair || row.revokedOnRestore || row.resultTruncated || !(row.resultParseFailed || retryWrite) ||
+          typeof row.resultText !== 'string' || row.continuationTaskIds?.length ||
+          !row.segment?.entries?.length || !this.#allowsTask(row)) continue
+      let parsed
+      try { parsed = parseExtraction(row.resultText, row.requestMaxItems) } catch { continue }
+      if (!(parsed.repaired || retryWrite) || parsed.complete !== true || !parsed.items.length) continue
+      updateCaptureTask(root, row.id, {status:'pending', localRepair:true, replay:true, resultParseFailed:false,
+        reason:retryWrite ? '已保留完整回执，等待核对原文并恢复本地写入' : '已在本地修复回执格式，等待核对原文'},
+      {expectedRevision:row.revision ?? 1})
+    }
+  }
+
+  receiptStatus() { return this.#review.summary() }
+  inspectReceipts(eligible, unchanged) { return this.#review.inspect(this.#store, eligible, unchanged) }
 
   /** Panel/status view: task counts without exposing source text. */
   status({ includeTasks = true } = {}) {
@@ -706,6 +831,7 @@ export class CapturePipeline {
         recoveryOf: task.recoveryOf ?? null,
         recovery: {
           eligible: plan.kind !== 'blocked',
+          ...(plan.kind === 'replay' && task.callState === 'completed' ? { localOnly:true } : {}),
           requiresConfirmation: plan.kind === 'confirm',
           reason: plan.reason ?? null,
         },
@@ -727,8 +853,10 @@ export class CapturePipeline {
       summary: {
         timings: captureTimings(allTasks),
         counts: countCaptureTasks(allTasks), stoppedPartial,
-        routeUnavailable: tasks.filter(task => task.status === 'pending' && task.reason === '模型路由暂不可用').length,
-        health: { corruptTasks }, degraded: corruptTasks > 0 || intakes.corrupt > 0,
+        routeUnavailable: allTasks.filter(task => task.status === 'pending' && task.reason === '模型路由暂不可用').length,
+        reviewCount: allTasks.filter(task => task.status === 'failed' || task.status === 'unknown' ||
+          task.status === 'partial' && !task.continuationTaskIds?.length && partialPlans.get(task.id)?.kind !== 'blocked').length,
+        health: { corruptTasks }, degraded: !readable || corruptTasks > 0 || intakes.corrupt > 0,
         storageState: footprint?.state ?? 'unavailable', storage,
         intakes: {
           total: intakes.intakes.length,
@@ -763,7 +891,9 @@ export class CapturePipeline {
     if (this.#disposed) return { ok: false, reason: '插件正在重新加载，请稍后再试' }
     const root = this.#store?.root
     if (typeof root !== 'string') return { ok: false, reason: 'storage unavailable' }
-    const allTasks = readCaptureTasks(root)
+    const ledger = readCaptureTaskJournal(root)
+    if (ledger.corrupt) return {ok:false,reason:'任务日志有损坏，请先核对备份，未安排恢复'}
+    const allTasks = ledger.rows
     const byId = new Map(allTasks.map(task => [task.id, task]))
     const task = byId.get(taskId)
     if (task === undefined) return { ok: false, reason: 'task not found' }
@@ -773,6 +903,18 @@ export class CapturePipeline {
     const capacityFor = requestOutputCapacity(allTasks)
     let plan = this.#recoveryPlan(task, byId, capacityFor)
     if (plan.kind === 'blocked') return { ok: false, reason: plan.reason }
+    if (options.localOnly) {
+      if (plan.kind !== 'replay' || task.callState !== 'completed' || options.singleRequest) {
+        return {ok:false,reason:'没有可本地恢复的完成回执，未发起模型请求'}
+      }
+      const pending = updateCaptureTask(root,task.id,{
+        status:'pending', localRepair:true, manual:true, replay:true, replayUnavailableSourceId:undefined,
+        waitReason:null, resumeAt:null, retryAt:this.#clock(), reason:'等待核对原文，仅在本地恢复',
+      },{expectedRevision:task.revision ?? 1})
+      if (!pending) return {ok:false,reason:'任务状态已变化，请重新查看'}
+      this.#scheduleDrain(task.id)
+      return {ok:true,id:task.id,replay:true,localOnly:true}
+    }
     const singleRequest = options.singleRequest === true
     if (singleRequest) {
       const outputTokenLimit = options.maxOutputTokens
@@ -869,7 +1011,7 @@ export class CapturePipeline {
     let parentRevision = task.revision ?? 1
     if ((task.automaticCallDay === undefined || task.automaticCallAt === undefined) && previousBudget.calls > 0) {
       const updated = updateCaptureTask(root, taskId, { automaticCallDay: previousBudget.day, automaticCalls: previousBudget.calls,
-        automaticCallAt: task.automaticCallAt ?? task.lastCallAt }, singleRequest ? { expectedRevision: parentRevision } : undefined)
+        automaticCallAt: task.automaticCallAt ?? task.lastCallAt }, { expectedRevision: parentRevision })
       if (updated === null) return { ok: false, reason: '任务状态已变化，请重新查看' }
       parentRevision = updated.revision
     }
@@ -908,7 +1050,7 @@ export class CapturePipeline {
       return { ok: true, id: taskId, [plan.kind === 'split' ? 'continuation' : 'completion']: true, continuationTaskIds }
     }
     const replay = plan.kind === 'replay'
-    updateCaptureTask(root, taskId, {
+    const updated = updateCaptureTask(root, taskId, {
       status: 'pending',
       callState: replay ? 'completed' : 'not-sent',
       reason: replay ? 'local replay of the saved result' : 'manual retry requested',
@@ -918,10 +1060,12 @@ export class CapturePipeline {
       resumeAt: null,
       completion: task.completion === true || (replay && (task.status === 'partial' || task.partial === true)),
       ...(!replay
-        ? { resultText: undefined, resultTruncated: undefined, resultUsage: undefined, resultParseFailed: undefined,
-            resultFinishKind: undefined, resultFailureCode: undefined, resultHttpStatus: undefined, resultRequestId: undefined, replay: false }
+        ? { resultText: undefined, resultTruncated: undefined, resultUsage: undefined, resultParseFailed: undefined, localRepair:undefined,
+            resultFinishKind: undefined, resultFailureCode: undefined, resultHttpStatus: undefined, resultRequestId: undefined,
+            localWriteFailed:undefined, replay: false }
         : { replay: true, replayUnavailableSourceId: undefined }),
-    })
+    }, {expectedRevision:parentRevision})
+    if (!updated) return {ok:false,reason:'任务状态已变化，请重新查看'}
     return { ok: true, id: taskId, ...(replay ? { replay: true } : {}) }
   }
 
@@ -938,10 +1082,10 @@ export class CapturePipeline {
       }
     }
     this.#store.refreshScope('global', null)
-    let records = this.#store.list('global', null)
+    let records = this.#store.captureView('global', null).linked
     if (isValidProjectKey(task.projectKey)) {
       this.#store.refreshScope('project', task.projectKey)
-      records = records.concat(this.#store.list('project', task.projectKey))
+      records = records.concat(this.#store.captureView('project', task.projectKey).linked)
     }
     const saved = new Set()
     for (const record of records) {
@@ -983,7 +1127,7 @@ export class CapturePipeline {
         completion: true,
         outputTokenLimit: task.outputTokenLimit,
         appliedContents,
-        segment: { index: 0, total: 1, entries: ranges },
+        segment: { index: 0, total: 1, entries: ranges, aligned: task.segment?.aligned === true },
         sourceIds,
         status: 'pending',
         callState: 'not-sent',
@@ -1095,7 +1239,12 @@ export class CapturePipeline {
     if (sourceRecords.length === 0) return
     if (privacy) discardTurnSources(root, sourceRecords.map(source => source.id))
     else if (!completed) return
+    // Keep every authorized source for provenance, but count only dialogue
+    // toward minTurnChars. DSH also emits tools, skills and injected memory as
+    // user-role messages; these cannot qualify a short turn for a paid call.
     const chars = sourceRecords.reduce((sum, source) => sum + source.text.length, 0)
+    const dialogueChars = sourceRecords.reduce((sum, source) =>
+      isDirectUserSource(source) || source.role === 'assistant' ? sum + source.text.length : sum, 0)
     const explicit = sourceRecords.some((source) => source.role === 'user' && source.sourceKind === 'user' && EXPLICIT_MEMORY_PATTERN.test(source.text))
     const userSources = sourceRecords.filter(isDirectUserSource)
     const bareOnly = userSources.length > 0 && userSources.every(source => isBareRemember(source.text))
@@ -1105,7 +1254,7 @@ export class CapturePipeline {
     let skipped = privacy
     if (!skipped && !this.#config.capture.enabled) skipped = 'capture disabled'
     if (!skipped && bareOnly) skipped = '仅包含记住指令，原文按来源处理'
-    if (!skipped && chars < this.#config.capture.minTurnChars && !explicit && !sourceRecords.some(isOrdinaryDecision)) {
+    if (!skipped && dialogueChars < this.#config.capture.minTurnChars && !explicit && !userSources.some(isOrdinaryDecision)) {
       skipped = 'turn shorter than capture.minTurnChars'
     }
     const intake = writeTurnIntake(root, {
@@ -1115,6 +1264,9 @@ export class CapturePipeline {
       cwd,
       sourceIds: sourceRecords.map((source) => source.id),
       chars,
+      // Freeze the layout before scheduling. A restart or a settings change
+      // must never shift the unprocessed tail over an existing paid range.
+      segmentChars: this.#segmentChars(),
       explicit,
       route: this.#routeFromSession(session),
       status: skipped === null ? 'pending' : 'skipped',
@@ -1160,11 +1312,16 @@ export class CapturePipeline {
   async #processPendingIntakes() {
     const root = this.#store?.root
     if (typeof root !== 'string') return
-    const { intakes } = readTurnIntakes(root)
+    const { intakes, corrupt } = readTurnIntakes(root, {strict:true})
+    if (corrupt) return
     for (const intake of intakes) {
       if (intake.status !== 'pending') continue
       await this.#processIntake(intake)
     }
+  }
+
+  #segmentChars() {
+    return Math.max(4000, Math.min(16000, Math.round((this.#config.extraction.maxInputTokens ?? 12000) * 1.33)))
   }
 
   async #processIntake(intake) {
@@ -1172,9 +1329,13 @@ export class CapturePipeline {
     if (!this.#config.capture.enabled) return
     const root = this.#store?.root
     if (typeof root !== 'string') return
+    if (!this.#allowsTask(intake)) {
+      updateTurnIntake(root, intake.id, {status:'skipped', reason:'当前会话已停止写入，跳过旧消息'})
+      return
+    }
     const sources = intake.sourceIds.map((id) => ({ sourceId: id }))
-    const maxChars = Math.max(4000, Math.min(16000, Math.round((this.#config.extraction.maxInputTokens ?? 12000) * 1.33)))
-    const segments = segmentSources(root, sources, maxChars)
+    const aligned = Number.isSafeInteger(intake.segmentChars) && intake.segmentChars >= 4000 && intake.segmentChars <= 16000
+    const segments = segmentSources(root, sources, aligned ? intake.segmentChars : this.#segmentChars(), aligned)
     if (segments.length === 0) {
       updateTurnIntake(root, intake.id, { status: 'failed', reason: '来源原文无法回读' })
       return
@@ -1195,6 +1356,7 @@ export class CapturePipeline {
         turnKey: intake.id,
         segment: {
           index,
+          aligned,
           total: segments.length,
           entries: entries.map((entry) => ({ sourceId: entry.sourceId, from: entry.from, to: entry.to })),
         },
@@ -1222,20 +1384,30 @@ export class CapturePipeline {
     const root = this.#store?.root
     if (typeof root !== 'string') return
     this.#draining = (async () => {
+      // A damaged final revision could conceal the reservation of a paid
+      // request. In that case an older pending revision is not authorization.
+      let ledger = readCaptureTaskJournal(root)
+      if (ledger.corrupt) return
       this.#settleAll(root)
       const processed = new Set()
       const waitingForOutput = new Set()
       for (;;) {
         if (this.#disposed) return
-        const pending = readCaptureTasks(root).filter(entry => entry.status === 'pending' && !processed.has(entry.id) &&
+        if (processed.size) ledger = readCaptureTaskJournal(root)
+        if (ledger.corrupt) return
+        const pending = ledger.rows.filter(entry => entry.status === 'pending' && !processed.has(entry.id) &&
           (onlyTaskId === undefined ? !this.#singleRequests.has(entry.id) : entry.id === onlyTaskId))
+          .sort((a,b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
         // A requested capacity recovery can unblock the other pending jobs in
         // this drain, so run it before revisiting the route that stalled.
         const task = pending.find(entry => entry.manual === true && entry.recoveryOf) ?? pending[0]
         if (task === undefined) break
         processed.add(task.id)
+        const release = claimCaptureTask(root, task.id)
+        if (!release) continue
+        this.#activeClaim = release
         try {
-          const outcome = await this.#processTask(task)
+          const outcome = await this.#processTask(task, ledger.rows)
           if (outcome === 'waiting-for-output') waitingForOutput.add(task.id)
           if (outcome === 'received-output' && waitingForOutput.size > 0) {
             const latest = readCaptureTasks(root)
@@ -1250,14 +1422,22 @@ export class CapturePipeline {
         } catch (error) {
           if (this.#disposed) return
           // A journal write or unexpected error must not escape into the turn.
-          this.#logger?.warn?.(`[dsh-memory] capture task ${task.id} failed: ${error instanceof Error ? error.message : String(error)}`)
+          this.#logger?.warn?.('[dsh-memory] capture task failed, journal retained for review')
           try {
-            updateCaptureTask(root, task.id, {
-              status: 'failed',
-              reason: `任务处理异常：${error instanceof Error ? error.message : String(error)}；请检查后重试`,
-            })
+            const current = readCaptureTasks(root).find(row => row.id === task.id)
+            if (current && ['running','pending'].includes(current.status)) {
+              const unknown = captureResultUnconfirmed(current)
+              updateCaptureTask(root, task.id, unknown ? { status:'unknown', callState:'unknown', reason:UNKNOWN_EXTRACTION_REASON }
+                : { status:'failed', reason:'本地处理未完成，已保留原有记录，请核对后再恢复' },
+              {expectedRevision:current.revision ?? 1})
+            }
           } catch {
             // The journal itself may be unavailable; keep the turn alive.
+          }
+        } finally {
+          if (this.#activeClaim === release) {
+            this.#activeClaim = null
+            release()
           }
         }
       }
@@ -1277,7 +1457,11 @@ export class CapturePipeline {
     })
   }
 
-  async #processTask(task) {
+  #allowsTask(task) {
+    return this.#canWrite(task.sessionId) && this.#allowsHistory(task.sessionId, task.createdAt)
+  }
+
+  async #processTask(task, rows) {
     const root = this.#store?.root
     if (typeof root !== 'string') return
     if (!this.#config.capture.enabled) return
@@ -1287,12 +1471,28 @@ export class CapturePipeline {
         reason: '已有请求但没有可核验的完成回执，不自动重发' })
       return
     }
-    const taskSourceIds = new Set(task.sourceIds ?? task.segment?.entries?.map(ref => ref.sourceId) ?? [])
-    const intakes = readTurnIntakes(root).intakes
-    const intake = intakes.find(entry => entry.id === task.turnKey)
-    const denied = intakes.some(entry => [NO_SAVE_REASON, SENSITIVE_REASON].includes(entry.reason) &&
-      (entry === intake || entry.sourceIds?.some(id => taskSourceIds.has(id))))
-    if (denied || [...(intake?.sourceIds ?? taskSourceIds)].some(id => {
+    const { intakes, corrupt } = readTurnIntakes(root, { strict:true })
+    if (corrupt) {
+      updatePending({ status:'failed', reason:'原文授权记录损坏，暂停提炼和回执重放' })
+      return
+    }
+    const authority = captureAuthority(task, rows, intakes)
+    if (!authority) {
+      updatePending({ status:'skipped', reason:'提炼任务与原文授权不一致，未发送请求或重放回执' })
+      return
+    }
+    if (!this.#allowsTask(authority)) {
+      updatePending({ status:'skipped', reason:'当前会话已停止写入，未重发或应用历史请求' })
+      return
+    }
+    if ((task.callState === 'completed' || task.localRepair) && typeof task.resultText !== 'string') {
+      updatePending({ status:'unknown', callState:'unknown', reason:'缺少本地完成回执，未重发请求' })
+      return
+    }
+    const taskSourceIds = new Set(task.sourceIds ?? task.segment.entries.map(ref => ref.sourceId))
+    const denied = intakes.some(entry => (entry.noSave || [NO_SAVE_REASON, SENSITIVE_REASON].includes(entry.reason)) &&
+      (entry === authority || entry.sourceIds?.some(id => taskSourceIds.has(id))))
+    if (denied || [...new Set([...(authority.sourceIds ?? []), ...taskSourceIds])].some(id => {
       const source = readSource(root, id)
       return source && (looksSensitive(source.text) ||
         isDirectUserSource(source) && analyzeUserMessageControls(source.text).noSaveDirective)
@@ -1302,7 +1502,8 @@ export class CapturePipeline {
       return
     }
     if (typeof task.resultText === 'string') {
-      await this.#replayStoredResult(task)
+      const claim = updatePending({status:'running',callState:'completed'})
+      if (claim) await this.#replayStoredResult(claim, authority)
       return
     }
     if (this.#config.capture.automatic === false && !task.explicit && !task.manual) {
@@ -1337,6 +1538,10 @@ export class CapturePipeline {
       const source = readSource(root, ref.sourceId)
       if (source === null) {
         updatePending({ status: 'failed', callState: 'not-sent', reason: '来源原文无法回读，未发送模型请求' })
+        return
+      }
+      if (!matchesSourceRange(task,source,ref)) {
+        updatePending({ status:'skipped', callState:'not-sent', reason:'提炼任务与原文范围不一致，未发送请求' })
         return
       }
       entries.push({ ...ref, source })
@@ -1374,8 +1579,10 @@ export class CapturePipeline {
       if (Object.entries(patch).some(([key, value]) => (task[key] ?? null) !== value)) updatePending(patch)
       return 'waiting-for-output'
     }
+    const modelText = ({source, from, to}) => source.text.slice(
+      isDirectUserSource(source) ? Math.max(from, sessionBodyOffset(source.text)) : from, to)
     const transcript = modelEntries.map((entry) => {
-      const text = entry.source.text.slice(entry.from, entry.to)
+      const text = modelText(entry)
       const stamp = typeof entry.source.at === 'number' && Number.isFinite(entry.source.at)
         ? new Date(entry.source.at).toISOString()
         : '时间未知'
@@ -1391,19 +1598,23 @@ export class CapturePipeline {
         sourceId: entry.source.id,
         role: entry.source.role,
         sourceKind: entry.source.sourceKind,
-        text: entry.source.text.slice(0, 600),
+        text: modelText({ source:entry.source, from:0, to:600 }),
       })
     }
     const context = [...contextBySource.values()]
     const lastUser = [...modelEntries].reverse().find((entry) => isDirectUserSource(entry.source))
-    const lastUserText = lastUser === undefined ? '' : lastUser.source.text.slice(lastUser.from, lastUser.to)
+    const lastUserText = lastUser === undefined ? '' : modelText(lastUser)
     const identity = { key: task.projectKey }
     const sourceIds = new Set(modelEntries.map((entry) => entry.source.id))
-    const sameSource = this.#store.listAll()
-      .filter((record) => (record.status === 'active' || record.status === 'candidate') &&
-        (record.scope === 'global' || record.projectKey === identity.key) &&
-        (Array.isArray(record.sourceRefs) ? record.sourceRefs : []).some((ref) => sourceIds.has(ref.sourceId)))
-      .slice(0, 6)
+    const sameSource = []
+    for (const projectKey of [null, identity.key]) {
+      const scope = projectKey === null ? 'global' : 'project'
+      for (const record of this.#store.captureView(scope, projectKey).linked) {
+        if (sameSource.length >= 6) break
+        if (record.scope !== scope || scope !== 'global' && record.projectKey !== identity.key) continue
+        if (record.sourceRefs?.some(ref => sourceIds.has(ref.sourceId))) sameSource.push(record)
+      }
+    }
     const searched = this.#index.search(lastUserText, {
       statuses: ['active', 'candidate'],
       projectKey: identity.key,
@@ -1440,6 +1651,10 @@ export class CapturePipeline {
       return
     }
     const promptTokens = estimateTokens(prompt)
+    if (!this.#allowsTask(authority)) {
+      updatePending({status:'skipped', reason:'本次提炼的写入授权已撤回，未发送请求'})
+      return
+    }
     const automaticReservation = !explicit && task.manual !== true
       ? this.#trackAutomaticCall(promptTokens, maxTokens)
       : null
@@ -1469,6 +1684,7 @@ export class CapturePipeline {
         this.#releaseCall(automaticReservation)
         return
       }
+      task = claim
     } catch (error) {
       this.#releaseCall(automaticReservation)
       throw error
@@ -1533,10 +1749,19 @@ export class CapturePipeline {
       })
       return
     }
-    if (this.#disposed) return
+    // A revoked session keeps its billing state only, never a new copy of text.
+    if (!this.#allowsTask(authority)) {
+      await localWrite(() => updatePending({ status:'skipped', callState:'completed',
+        reason:'写入授权已撤回，只保留请求状态，不写入新记忆',
+        resultFinishKind:result.finishKind, resultUsage:result.usage ?? null,
+        ...(automaticReservation === null ? {} : {
+          budgetReservation:this.#settledReservation(automaticReservation, normalizeUsage(result.usage)) }),
+      }), this.#recovered)
+      return
+    }
     // Persist the paid result before any parse/apply step. If the process dies
     // here, recovery replays this text locally instead of calling the model.
-    updateCaptureTask(root, task.id, {
+    const stored = await localWrite(() => updatePending({
       callState: 'completed',
       reason: null,
       resultReceivedAt: this.#clock(),
@@ -1550,15 +1775,17 @@ export class CapturePipeline {
       ...(automaticReservation === null ? {} : {
         budgetReservation: this.#settledReservation(automaticReservation, normalizeUsage(result.usage)),
       }),
-    })
-    await this.#applyStoredResult({ ...task, requestMaxItems: maxItems }, result.text, {
+    }), this.#recovered)
+    if (!stored || this.#disposed) return
+    await this.#applyStoredResult(stored, result.text, {
+      authority,
       truncated: result.truncated === true,
       usage: result.usage ?? null,
     }, entries, { promptTokens, transcriptChars: transcript.length, calls: 1 })
     return 'received-output'
   }
 
-  async #replayStoredResult(task) {
+  async #replayStoredResult(task, authority) {
     const root = this.#store?.root
     if (typeof root !== 'string') return
     const entries = []
@@ -1567,6 +1794,10 @@ export class CapturePipeline {
       if (source === null) {
         updateCaptureTask(root, task.id, { status: 'failed', callState: 'completed', replayUnavailableSourceId: ref.sourceId,
           reason: '已保存结果的来源原文不可读，保留原回执' })
+        return
+      }
+      if (!matchesSourceRange(task,source,ref)) {
+        updateCaptureTask(root,task.id,{status:'skipped',callState:'completed',reason:'回执与原文范围不一致，未写入记忆'})
         return
       }
       entries.push({ ...ref, source })
@@ -1578,6 +1809,7 @@ export class CapturePipeline {
       return
     }
     await this.#applyStoredResult(task, task.resultText, {
+      authority,
       truncated: task.resultTruncated === true,
       usage: task.resultUsage ?? null,
     }, entries, {
@@ -1591,13 +1823,18 @@ export class CapturePipeline {
   async #applyStoredResult(task, resultText, meta, entries, info) {
     const root = this.#store?.root
     if (typeof root !== 'string') return
+    if (!this.#allowsTask(meta.authority)) {
+      updateCaptureTask(root, task.id, { status:'skipped', callState:'completed', resultText:undefined,
+        reason:'写入授权已撤回，只保留请求状态，不写入新记忆' })
+      return
+    }
     if (entries.some(entry => !canReadSource(root, entry.source.id))) {
       updateCaptureTask(root, task.id, { status: 'skipped', callState: 'completed',
         reason: '原文已撤销检索授权，保留已付费结果但不再写入记忆',
         result: { items: 0, applied: 0, rejected: 0, truncated: false } })
       return
     }
-    const report = (partial, items, applied, rejected) => this.#onExtraction({
+    const report = (partial, items, applied, rejected, status = partial ? 'partial' : 'done') => this.#onExtraction({
       at: this.#clock(),
       taskId: task.id,
       promptTokens: info.promptTokens,
@@ -1611,7 +1848,7 @@ export class CapturePipeline {
       rejected,
       usage: meta.usage ?? null,
       replayed: info.replayed === true,
-      status: partial ? 'partial' : 'done',
+      status,
     })
     let parsed, parsedAt
     try {
@@ -1624,7 +1861,7 @@ export class CapturePipeline {
         // covered range instead of failing the whole extraction.
         let continuationTaskIds = []
         const appliedContents = this.#appliedContents(task)
-        if (task.singleRequest !== true) {
+        if (task.singleRequest !== true && !task.localRepair) {
           continuationTaskIds = this.#scheduleContinuations({ ...task, appliedContents }, entries)
           if (continuationTaskIds.length === 0) continuationTaskIds = this.#scheduleCompletion(task, entries, appliedContents)
         }
@@ -1649,8 +1886,9 @@ export class CapturePipeline {
         status: 'failed',
         callState: 'completed',
         resultParseFailed: true,
-        reason: `模型已返回但结果无法解析：${error instanceof Error ? error.message : String(error)}；不会自动重试`,
+        reason: '模型已返回但结果无法解析，已保留原始回执，不会自动重试',
       })
+      report(false, 0, 0, 0, 'failed')
       return
     }
     const scopeInfo = {
@@ -1664,23 +1902,33 @@ export class CapturePipeline {
     let applied = 0
     let rejected = 0
     try {
-      const appliedResult = this.#applyCoordinator.apply(parsed.items, scopeInfo)
+      const appliedResult = await localWrite(() => {
+        if (this.#disposed) throw new Error('disposed')
+        if (!this.#allowsTask(meta.authority)) throw Object.assign(new Error('write revoked'), {code:'source-revoked'})
+        return this.#applyCoordinator.apply(parsed.items, scopeInfo)
+      }, this.#recovered, 'local-write')
       applied = appliedResult.applied
       rejected = appliedResult.rejected
     } catch (error) {
+      if (this.#disposed) return
       updateCaptureTask(root, task.id, {
         status: error?.code === 'source-revoked' ? 'skipped' : 'failed',
         callState: 'completed',
+        localWriteFailed:RECOVERABLE_IO.has(error?.code),
         reason: error?.code === 'source-revoked' ? '写入前原文已遗忘，保留已付费回执，不再写入'
-          : `写入失败：${error instanceof Error ? error.message : String(error)}；旧记录保持有效，不会自动重试`,
+          : error?.code === 'ENOSPC' ? '磁盘空间不足，已保留回执。释放空间后可本地恢复'
+          : error?.code === 'EACCES' ? '写入权限不足，已保留回执。修正权限后可本地恢复'
+          : '本地写入未完成，未替换的旧记录保持有效，已保留回执供本地恢复',
       })
+      if (error?.code !== 'source-revoked') report(false, parsed.items.length, applied, rejected, 'failed')
       return
     }
+    if (this.#disposed) return
     // Older response formats may omit the marker of complete coverage.
     const unresolved = meta.truncated === true || parsed.complete === false ||
       (parsed.complete === undefined && parsed.items.length >= MAX_MEMORIES_PER_PASS)
     const appliedContents = this.#appliedContents(task)
-    const mayContinue = unresolved && task.singleRequest !== true
+    const mayContinue = unresolved && task.singleRequest !== true && !task.localRepair
     let continuationTaskIds = mayContinue ? this.#scheduleContinuations({ ...task, appliedContents }, entries) : []
     if (mayContinue && continuationTaskIds.length === 0) {
       const noProgress = applied === 0 && task.completionOf !== undefined
@@ -1699,6 +1947,7 @@ export class CapturePipeline {
             : '输出未完整且已到有界补全上限/无法拆分；保留真实 partial 状态'
         : null,
       result: { items: parsed.items.length, applied, rejected, truncated: partial, complete: parsed.complete ?? null },
+      localWriteFailed:undefined,
       sourceGrants: [...(task.sourceGrants ?? []), ...scopeInfo.grants],
       ...(info.calls === 1 ? { parsedAt } : {}),
       appliedContents,
@@ -1708,6 +1957,9 @@ export class CapturePipeline {
       completedAt: this.#clock(),
     })
     report(partial, parsed.items.length, applied, rejected)
+    if (parsed.repaired && !partial && rejected === 0) this.#recovered('json-repaired')
+    if (info.replayed && !partial && !rejected) this.#recovered('local-replay')
+    if (partial && applied) this.#recovered('partial-saved', applied)
     if (applied > 0) {
       this.#logger?.info?.(`[dsh-memory] captured ${applied} memory item(s) for ${task.projectKey}`)
       this.#onWrite()
@@ -1769,7 +2021,7 @@ export class CapturePipeline {
         depth: (task.depth ?? 0) + 1,
         appliedContents: Array.isArray(task.appliedContents) ? [...task.appliedContents] : [],
         outputTokenLimit: task.outputTokenLimit,
-        segment: { index, total: halves.length, entries: ranges },
+        segment: { index, total: halves.length, entries: ranges, aligned: task.segment?.aligned === true },
         sourceIds,
         status: 'pending',
         callState: 'not-sent',
@@ -1786,10 +2038,12 @@ export class CapturePipeline {
 
   #deletedSourceIds() {
     const ids = new Set()
-    for (const record of this.#store.listAll({ includeDeleted: true })) {
-      if (record.status !== 'deleted') continue
-      for (const ref of Array.isArray(record.sourceRefs) ? record.sourceRefs : []) {
-        if (typeof ref.sourceId === 'string') ids.add(ref.sourceId)
+    for (const key of [null, ...this.#store.listProjects()]) {
+      const scope = key === null ? 'global' : 'project'
+      for (const record of this.#store.captureView(scope, key).deleted) {
+        for (const ref of Array.isArray(record.sourceRefs) ? record.sourceRefs : []) {
+          if (typeof ref.sourceId === 'string') ids.add(ref.sourceId)
+        }
       }
     }
     return ids
@@ -1906,7 +2160,7 @@ export class CapturePipeline {
     if (typeof configured === 'string' && configured !== '') return { reasoningEffort: configured }
     const llm = this.#getLlm()
     try {
-      const info = await llm.resolveModelInfo(provider, model, this.#abort.signal)
+      const info = await modelInfoFor(llm, { provider, model }, this.#abort.signal)
       const offered = new Set((info?.reasoning?.efforts ?? []).map((effort) => effort.id))
       const picked = LOW_EFFORT_ORDER.find((id) => offered.has(id))
       return picked === undefined ? {} : { reasoningEffort: picked }
@@ -1917,7 +2171,8 @@ export class CapturePipeline {
 
   async #collect(route, prompt, { maxTokens, signal: requestSignal } = {}) {
     const llm = this.#getLlm()
-    const signal = combineSignals(this.#abort.signal, requestSignal)
+    const controller = new AbortController()
+    const signal = combineSignals(this.#abort.signal, requestSignal, controller.signal)
     if (signal?.aborted === true) {
       const error = new Error('request aborted before provider call')
       error.name = 'AbortError'
@@ -1930,14 +2185,15 @@ export class CapturePipeline {
     let usage = null
     let reasoningChars = 0
     try {
-      for await (const chunk of llm.stream({
+      const stream = llm.stream({
         provider: route.provider,
         model: route.model,
         ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
         messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
         ...(maxTokens === undefined ? {} : { maxTokens }),
         signal,
-      })) {
+      })
+      for await (const chunk of watchStream(stream, signal, controller, this.#streamIdleMs)) {
         // DSH may emit a second finish for a failure in adapter cleanup. Keep
         // the model's first terminal result and continue reading accounting.
         if (!MODEL_FINISHES.has(finish?.kind)) {

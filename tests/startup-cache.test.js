@@ -33,7 +33,8 @@ import { buildRecord } from '../host/records.js'
 import { computeActivity, computeProfile, computeStats, knowledgeGraph } from '../host/remote-contract.js'
 import { createPanelBackend } from '../host/remote.js'
 import { deriveProfile } from '../host/profile.js'
-import { packRecords } from '../host/cache-records.js'
+import zlib from 'node:zlib'
+import { packRecords, unpackRecords, rememberAuthority } from '../host/cache-records.js'
 import { packCacheParts, unpackCache } from '../host/cache-binary.js'
 
 const packCache = data => Buffer.concat(packCacheParts(data))
@@ -512,4 +513,168 @@ test('a temporary filesystem error during scheduled cache refresh does not escap
   unlinkSync(projects)
   renameSync(moved, projects)
   assert.equal(search(runtime, 'KAPPA').hits[0].record.id, 'a')
+})
+
+async function waitForCache(predicate) {
+  const deadline = performance.now() + 45_000
+  do {
+    if (predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 15))
+  } while (performance.now() < deadline)
+  assert.fail('background cache publication did not finish')
+}
+
+function startLargeChange(t) {
+  const root = createFixture(t)
+  const runtime = openMemoryRuntime({ root, clock: () => fixedNow })
+  t.after(() => runtime.dispose())
+  const batch = Array.from({ length: 8200 }, (_, i) => buildRecord({
+    ...scopeA[0], kind: i===0 ? 'preference' : 'fact', content: 'CARGO fixture berth ' + i, confidence: .94,
+  }, { id:'bulk-' + i, now: fixedNow }).record)
+  assert.equal(runtime.store.appendBatch(batch).length, batch.length)
+  return {root, runtime, cache: join(root,'derived-index-v1.bin')}
+}
+
+test('large scheduled cache rebuilds leave the host available and reopen with exact scopes, graph and profile', async t => {
+  const {root, runtime, cache} = startLargeChange(t)
+  const original = fs.statSync(cache, {bigint:true}).ino
+  assert.equal(runtime.metrics.backgroundBuilds, 0)
+  await waitForCache(() => runtime.metrics.backgroundBuilds === 1)
+  assert.equal(runtime.metrics.backgroundWrites, 0)
+  assert.equal(runtime.store.find('bulk-0',scopeA).content,'CARGO fixture berth 0')
+  assert.equal(runtime.store.find('bulk-0',scopeB),undefined)
+  assert.equal((await runtime.inspectIndex()).state,'ready')
+  await waitForCache(() => runtime.metrics.backgroundWrites === 1)
+  assert.notEqual(fs.statSync(cache, {bigint:true}).ino, original)
+  const next = openMemoryRuntime({ root, clock: () => fixedNow })
+  t.after(() => next.dispose())
+  assert.equal(next.metrics.cacheHit, true)
+  assert.equal(next.metrics.replayedRevisions, 0)
+  assert.deepEqual(next.profile(10),runtime.profile(10))
+  assert.equal(runtime.graph().records[0],runtime.store.find(runtime.graph().records[0].id,[...scopeA,...scopeB,...globalScope]))
+  assert.deepEqual(next.graph().records.map(r => r.id),runtime.graph().records.map(r => r.id))
+  assert.equal(next.store.find('bulk-8199',scopeA).content,'CARGO fixture berth 8199')
+  assert.equal(next.store.find('bulk-8199',scopeB),undefined)
+  assert.equal(next.index.size,runtime.index.size)
+  assert.equal((await next.inspectIndex()).state,'ready')
+})
+
+test('an in-flight large cache cannot publish after forgetting, a second writer or disposal',async t=>{
+  const {root,runtime,cache} = startLargeChange(t)
+  assert.equal(runtime.metrics.backgroundBuilds,0)
+  await waitForCache(()=>runtime.metrics.backgroundBuilds===1)
+  assert.equal(runtime.metrics.backgroundWrites,0)
+  const other=new MemoryStore({root,clock:()=>fixedNow}).open()
+  assert.equal(other.purge('bulk-8199',scopeA),true)
+  assert.equal(existsSync(cache),false)
+  await waitForCache(()=>runtime.metrics.backgroundDiscards===1)
+  assert.equal(existsSync(cache),false)
+  assert.equal(runtime.metrics.backgroundWrites,0)
+  runtime.synchronize()
+  assert.equal(runtime.store.find('bulk-8199',scopeA),undefined)
+  runtime.store.update('a',{content:'DELTA restored after deletion'},scopeA)
+  await waitForCache(()=>runtime.metrics.backgroundBuilds===2)
+  runtime.dispose()
+  await waitForCache(()=>runtime.metrics.backgroundDiscards===2)
+  assert.equal(existsSync(cache),false)
+  assert.equal(runtime.metrics.backgroundWrites,0)
+  assert.equal(fs.readdirSync(root).some(k=>k.includes('derived-index-v1.bin.')),false)
+  const next=openMemoryRuntime({root,clock:()=>fixedNow})
+  t.after(()=>next.dispose())
+  assert.equal(next.store.find('bulk-8199',scopeA),undefined)
+  assert.equal(next.store.find('a',scopeA).content,'DELTA restored after deletion')
+})
+
+test('a cancelled cache write releases its lock, leaves the old file intact and never quarantines corrupt authority',async t=>{
+  const { buildBackgroundCache } = await import('../host/startup.js')
+  const { fileStamp } = await import('../host/store.js')
+  const root = createFixture(t), cache = join(root,'derived-index-v1.bin')
+  openMemoryRuntime({root,clock:()=>fixedNow}).dispose()
+  const original = readFileSync(cache), previous = fileStamp(cache)
+  const {stamp} = JSON.parse(original.subarray(4,4+original.readUInt32BE(0)).toString('utf8'))
+  const phase = new Int32Array(new SharedArrayBuffer(4))
+  const params = {root,stamp,previous,phase,now:fixedNow}
+  const writev = fs.writevSync
+  const hook=t.mock.method(fs,'writevSync',function(fd,parts) {
+    assert.equal(Atomics.load(phase,0),1)
+    assert.equal(existsSync(join(root,'.write.lock')),true)
+    const count=writev(fd,parts)
+    Atomics.store(phase,0,2)
+    return count
+  })
+  syncBuiltinESMExports()
+  try { assert.equal(buildBackgroundCache(params),undefined) }
+  finally { hook.mock.restore(); syncBuiltinESMExports() }
+  assert.equal(hook.mock.callCount(),1)
+  assert.equal(fileStamp(cache),previous)
+  assert.deepEqual(readFileSync(cache),original)
+  assert.equal(existsSync(join(root,'.write.lock')),false)
+  assert.equal(fs.readdirSync(root).some(name=>name.endsWith('.tmp')), false)
+  const authority=join(root,'global','memories.jsonl')
+  fs.appendFileSync(authority,'{"truncated":\n')
+  stamp.find(([scope])=>scope==='global')[1]=fileStamp(authority)
+  const before=fs.readdirSync(root,{recursive:true}).sort()
+  Atomics.store(phase,0,0)
+  assert.throws(()=>buildBackgroundCache(params),/damaged authority/u)
+  assert.deepEqual(fs.readdirSync(root,{recursive:true}).sort(),before)
+  assert.equal(fileStamp(cache),previous)
+})
+
+// Four independently readable bodies per compressed block, in storage order.
+function interleavedBodies(count) {
+  const records = new Map()
+  const pad = 'x'.repeat(32000)
+  for (let i=0; i<count*4; i++) {
+    const row = { id:String(i), revision:1, content:pad + i }
+    rememberAuthority(row, JSON.stringify(row))
+    records.set(row.id,row)
+  }
+  const packed = packRecords(new Map([['global',{records}]]), {slots:[]}, {records:[]})
+  assert.equal(packed.records.blockOffsets.length,count+1)
+  const view = unpackRecords(packed).scopes.get('global').records
+  return (column, stride = 1) => {
+    for (let i=0; i<count; i++) {
+      const id = String(4*((i*stride)%count)+column)
+      const row = view.get(id)
+      assert.equal(row.content,pad+id)
+      assert.equal(row.id,id)
+      assert.equal(row.revision,1)
+    }
+  }
+}
+
+function countInflations(t) {
+  let calls = 0
+  const original = zlib.inflateRawSync
+  const hook = t.mock.method(zlib,'inflateRawSync',(...args)=>{ calls++; return original(...args) })
+  syncBuiltinESMExports()
+  t.after(()=>{hook.mock.restore();syncBuiltinESMExports()})
+  return ()=>calls
+}
+
+test('property: interleaved cached bodies preserve identity, reuse blocks and cool down after inactivity', async t => {
+  const blocks = 89
+  const read = interleavedBodies(blocks)
+  const calls = countInflations(t)
+  read(0)
+  assert.equal(calls(),blocks)
+  read(1,3)
+  const warm = calls()
+  assert.ok(warm>blocks && warm<blocks*1.5)
+  read(2,17)
+  assert.equal(calls(),warm)
+  await new Promise(resolve=>setTimeout(resolve,1700))
+  read(3,47)
+  assert.ok(calls()>warm)
+})
+
+test('a large scattered scan evicts old blocks even while the reader is busy', t => {
+  const read = interleavedBodies(541)
+  const calls = countInflations(t)
+  read(0)
+  read(1,13)
+  const second = calls()
+  read(2,29)
+  assert.ok(calls()>second)
+  assert.ok(calls()-second<541/2)
 })

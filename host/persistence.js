@@ -1,4 +1,5 @@
 /** Small local persistence primitives shared by settings, authority and backups. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { closeSync, ftruncateSync, fsync, fsyncSync, fstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -124,7 +125,16 @@ export function acquireFileLock(file, waitMs = 3000) {
   }
 }
 
+// Automatic reconciliation can defer to the next pass. Limit that policy to
+// this writer in this async call chain. A watcher created here can outlive it.
+const deferredWriter = new AsyncLocalStorage()
+export async function deferOnBusyWriter(file, operation) {
+  const scope = { file }
+  try { return await deferredWriter.run(scope, operation) }
+  finally { scope.file = null }
+}
+
 export function withFileLock(file, callback) {
-  const release = acquireFileLock(file)
+  const release = acquireFileLock(file, deferredWriter.getStore()?.file === file ? 0 : undefined)
   try { return callback() } finally { release() }
 }

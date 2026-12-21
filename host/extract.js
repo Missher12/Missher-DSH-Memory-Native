@@ -88,6 +88,37 @@ export function buildExtractionPrompt(input) {
   return sections.join('\n')
 }
 
+// A provider can emit trailing separators even with a normal stop. Only
+// remove those separators, never change strings, invent values or close a
+// truncated structure. All normal schema and authority checks still apply.
+export function parseModelJSON(text) {
+  try { return { value: JSON.parse(text), repaired: false } } catch (error) {
+    let string = false, start = 0, previous = ''
+    const parts = []
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i]
+      if (string) {
+        if (c === '\\') i++
+        else if (c === '"') { string = false; previous = c }
+        continue
+      }
+      if (c === '"') { string = true; continue }
+      if (c === ',' && previous && !'[{: ,'.includes(previous)) {
+        let j = i + 1
+        while (j < text.length && /\s/u.test(text[j])) j++
+        if (text[j] === ']' || text[j] === '}') {
+          parts.push(text.slice(start, i))
+          start = i + 1
+        }
+      }
+      if (!/\s/u.test(c)) previous = c
+    }
+    if (!parts.length) throw error
+    parts.push(text.slice(start))
+    return { value: JSON.parse(parts.join('')), repaired: true }
+  }
+}
+
 /** Recover only fully parsed objects from a model's truncated JSON array. */
 export function recoverJsonArrayObjects(text, open, maxItems) {
   const items = []
@@ -141,9 +172,11 @@ export function parseExtraction(raw, requestMaxItems) {
   const start = text.indexOf('{')
   const end = text.lastIndexOf('}')
   if (start < 0 || end <= start) throw new Error('extraction response contains no JSON object')
-  let parsed
+  let parsed, repaired = false
   try {
-    parsed = JSON.parse(text.slice(start, end + 1))
+    const result = parseModelJSON(text.slice(start, end + 1))
+    parsed = result.value
+    repaired = result.repaired
   } catch {
     const salvaged = salvageMemories(text, maxItems)
     if (salvaged === null) throw new Error('extraction response is not valid JSON')
@@ -181,6 +214,7 @@ export function parseExtraction(raw, requestMaxItems) {
   }
   return {
     items,
+    ...(repaired ? { repaired: true } : {}),
     skipReason: typeof parsed.skipReason === 'string' ? parsed.skipReason : '',
     complete: parsed.memories.length > maxItems ? false
       : parsed.complete === true ? true : parsed.complete === false ? false : undefined,

@@ -53,6 +53,7 @@ export class SemanticRecallIndex {
   #error = null
   #options
   #retryAt = 0
+  #recovering = false
   #preparedChunks = 0
 
   constructor(root, options = {}) {
@@ -61,6 +62,20 @@ export class SemanticRecallIndex {
     this.#options = options
     this.#engineFactory = () => options.engine ?? new LocalEmbedding(options)
     this.#engine = this.#engineFactory()
+  }
+
+  #fail(error) {
+    if (this.#disposed || error?.name === 'AbortError') return
+    this.#error = 'model-preparation-failed'
+    this.#retryAt = Date.now() + (this.#options.retryDelayMs ?? 60_000)
+    this.#recovering = true
+  }
+
+  #restored() {
+    if (!this.#disposed && this.#recovering && !this.#error && this.status().state === 'ready') {
+      this.#recovering = false
+      this.#options.onRecovery?.('semantic-restored')
+    }
   }
 
   status() {
@@ -102,8 +117,7 @@ export class SemanticRecallIndex {
       await this.#runPreparation(action, sourceDir, generation)
     })().catch(error => {
       if (generation === this.#prepareGeneration && !this.#disposed && error?.name !== 'AbortError') {
-        this.#error = error instanceof Error ? error.message : '本地语义模型准备失败'
-        this.#retryAt = Date.now() + 60000
+        this.#fail(error)
       }
     }).finally(() => { if (generation === this.#prepareGeneration) { this.#preparing = null; this.#prepareAction = null } })
     this.#preparing = task
@@ -159,7 +173,7 @@ export class SemanticRecallIndex {
   async #append(scope, rows) {
     if (this.#disposed || rows.length === 0) return
     const data = rows.map(row => JSON.stringify(row) + '\n').join('')
-    scope.persistTail = scope.persistTail.then(async () => {
+    scope.persistTail = scope.persistTail.catch(() => {}).then(async () => {
       if (this.#disposed) return
       await mkdir(join(scope.file, '..'), { recursive: true, mode: 0o700 })
       await appendFile(scope.file, data, { mode: 0o600 })
@@ -174,7 +188,7 @@ export class SemanticRecallIndex {
     await this.#append(scope, keys.map(key => ({ key, deleted: true })))
     if (scope.tombstones < 256 || this.#disposed) return
     const compacted = [...scope.vectors].map(([key, vector]) => ({ key, vector: encode(vector) }))
-    scope.persistTail = scope.persistTail.then(async () => {
+    scope.persistTail = scope.persistTail.catch(() => {}).then(async () => {
       if (this.#disposed) return
       await mkdir(join(scope.file, '..'), { recursive: true, mode: 0o700 })
       const temporary = scope.file + '.' + process.pid + '.tmp'
@@ -333,7 +347,11 @@ export class SemanticRecallIndex {
         if (!work.batch) continue
         const { scope, projectKey, batch } = work
         let vectors
-        try { vectors = await this.#engine.embed(batch.map(([, entry]) => entry.text), 'passage') }
+        try {
+          const output = await this.#engine.embed(batch.map(([, entry]) => entry.text), 'passage')
+          vectors = batch.map((_, i) => decode(encode(output[i])))
+          if (vectors.some(vector => !vector)) throw new Error('本地语义模型返回无效向量')
+        }
         catch (error) {
           for (const [key, entry] of batch) if (scope.entries.get(key) === entry && !scope.vectors.has(key)) this.#enqueue(scope, key, entry)
           throw error
@@ -346,12 +364,19 @@ export class SemanticRecallIndex {
             if (scope.entries.get(key) === entry) this.#removeRecord(scope, entry.record.id, retired)
             continue
           }
-          const vector = decode(encode(vectors[i]))
-          if (!vector) throw new Error('本地语义模型返回无效向量')
+          const vector = vectors[i]
           scope.vectors.set(key, vector)
           rows.push({ key, vector: encode(vector) })
         }
-        await this.#append(scope, rows)
+        try { await this.#append(scope, rows) }
+        catch (error) {
+          for (const [key, entry] of batch) {
+            if (scope.entries.get(key) !== entry) continue
+            scope.vectors.delete(key)
+            this.#enqueue(scope, key, entry)
+          }
+          throw error
+        }
         for (const [key, entry] of batch) {
           if (scope.entries.get(key) !== entry || !this.#live(entry.record, projectKey)) {
             if (scope.vectors.delete(key)) retired.push(key)
@@ -361,8 +386,8 @@ export class SemanticRecallIndex {
         await new Promise(resolve => setTimeout(resolve, 0))
       }
     })().catch(error => {
-      if (!this.#disposed && error?.name !== 'AbortError') { this.#error = error.message; this.#retryAt = Date.now() + 60000 }
-    }).finally(() => { this.#running = null })
+      this.#fail(error)
+    }).finally(() => { this.#running = null; this.#restored() })
   }
 
   async #readyForDeferredCorpus(signal, waitMs) {
@@ -377,8 +402,7 @@ export class SemanticRecallIndex {
     try {
       return await Promise.race([deadline, Promise.resolve().then(() => engine.prepare()).then(() => true, error => {
         if (this.#engine === engine && !this.#disposed && !signal?.aborted && error?.name !== 'AbortError') {
-          this.#error = error instanceof Error ? error.message : '本地语义模型准备失败'
-          this.#retryAt = Date.now() + 60000
+          this.#fail(error)
         }
         return false
       })])
@@ -455,12 +479,17 @@ export class SemanticRecallIndex {
     try {
       const vectors = await Promise.race([
         this.#engine.embed(positions.map(index => queries[index]), 'query').catch(error => {
-          if (error?.name !== 'AbortError') { this.#error = error.message; this.#retryAt = Date.now() + 60000 }
+          this.#fail(error)
           return null
         }),
         timeout,
       ])
       if (!vectors || signal?.aborted || this.#disposed) return
+      if (positions.some((_, i) => !decode(encode(vectors[i])))) {
+        this.#fail(new Error('invalid query vector'))
+        return
+      }
+      this.#restored()
       const rank = () => positions.forEach((queryIndex, index) => {
         hits[queryIndex] = this.#rank(scope, vectors[index], projectKey,
           eligibleForQuery && ((record, datedOnly) => eligibleForQuery(record, queryIndex, datedOnly)), keys,

@@ -3,8 +3,12 @@ import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { open, readFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import { recoveryEvents } from './recovery.js'
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const number = value => Number.isSafeInteger(value) && value >= 0 ? value : 0
+// Legacy callers only have total failure counts. New probes explicitly report
+// the most recent live outcome, including recovery within the same process.
+const failing = check => typeof check?.failing === 'boolean' ? check.failing : number(check?.failures) > 0
 const unavailableCodes = new Set(['profile-unavailable', 'storage-owner-conflict', 'storage-owner-invalid'])
 const issueCodes = new Set(['storage-probe-failed', 'panel-unavailable', 'panel-check-failed', 'hooks-unavailable',
   'capture-incomplete', 'capture-unknown', 'extraction-route-unavailable', 'lexical-failed', 'semantic-failed', 'injection-failed', 'obsidian-failed'])
@@ -47,6 +51,16 @@ export function memoryHealth({ isolation, unavailable, settingsIssue, maintenanc
     partial, stoppedPartial, failed: number(queue?.failed), unknown: number(queue?.unknown),
   }
   const lastExtraction = checks.extraction?.lastStatus
+  const review = {
+    capture: number(checks.capture?.reviewCount ?? (counts.failed + counts.unknown + partial - stoppedPartial)),
+    unknown: number(checks.receipts?.unknown),
+    partial: number(checks.receipts?.partial),
+    failed: number(checks.receipts?.failed),
+    pending: number(checks.receipts?.pending),
+    references: number(checks.receipts?.references),
+    unreadable: number(checks.receipts?.unreadable),
+  }
+  review.total = review.capture + review.unknown + review.partial + review.failed
   // Previous tasks remain in the queue for review. Only the current extraction
   // outcome should affect this runtime's readiness.
   const extractionIssue = lastExtraction === 'unknown' && counts.unknown > 0 ? 'capture-unknown' :
@@ -57,6 +71,8 @@ export function memoryHealth({ isolation, unavailable, settingsIssue, maintenanc
   if (isolation !== 'profile' && !unavailable) issues.push('profile-explicit')
   if (maintenance?.backupError) issues.push('backup-failed')
   if (counts.corruptLines) issues.push('corrupt-lines')
+  if (checks.capture?.degraded || review.unreadable) issues.push('journal-damaged')
+  if (checks.inspectionFailed) issues.push('inspection-failed')
   const make = (state, action = 'none', issue = null) => ({
     state: ['ready', 'waiting', 'disabled', 'running', 'attention', 'unavailable'].includes(state) ? state : 'waiting',
     action: actions.has(action) ? action : 'none',
@@ -78,7 +94,7 @@ export function memoryHealth({ isolation, unavailable, settingsIssue, maintenanc
     number(checks.extraction?.running) ? make('running', 'capture') :
     extractionIssue ? make('attention', 'capture', extractionIssue) :
     lastExtraction ? make('ready') : make('waiting')
-  const lexical = number(checks.lexical?.failures) ? make('attention', 'none', 'lexical-failed') :
+  const lexical = failing(checks.lexical) ? make('attention', 'none', 'lexical-failed') :
     number(checks.lexical?.runs) ? make('ready') : make('waiting')
   const semanticState = checks.semantic?.state
   const semantic = semanticState === 'disabled' ? make('disabled', 'model') :
@@ -86,7 +102,7 @@ export function memoryHealth({ isolation, unavailable, settingsIssue, maintenanc
     ['preparing', 'downloading', 'importing', 'loading'].includes(semanticState) ? make('running', 'model') :
     semanticState === 'ready' ? make('ready') : semanticState === 'indexing' ? make('running', 'model') : make('waiting', 'model')
   const injection = checks.injection?.enabled === false ? make('disabled', 'capture') :
-    number(checks.injection?.failures) ? make('attention', 'capture', 'injection-failed') :
+    failing(checks.injection) ? make('attention', 'capture', 'injection-failed') :
     number(checks.injection?.injected) ? make('ready') :
     number(checks.injection?.attempts) ? make('waiting', 'capture') : make('waiting')
   const obsidian = checks.obsidian?.enabled === false ? make('disabled', 'obsidian') :
@@ -99,5 +115,6 @@ export function memoryHealth({ isolation, unavailable, settingsIssue, maintenanc
   // The optional model has its own status and action. Keyword recall remains available.
   const needsAttention = issues.some(issue => issue !== 'semantic-failed')
   return { version, at: Date.now(), status: unavailable ? 'unavailable' : needsAttention ? 'attention' : 'ok',
-    isolation: isolation === 'profile' ? 'profile' : isolation === 'explicit' ? 'explicit' : 'unavailable', counts, issues, components }
+    isolation: isolation === 'profile' ? 'profile' : isolation === 'explicit' ? 'explicit' : 'unavailable',
+    counts, issues, components, review, recent:recoveryEvents(checks.recent) }
 }

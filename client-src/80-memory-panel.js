@@ -41,6 +41,15 @@
       const [busy, setBusy] = React.useState('')
       const historyRequest = React.useRef(0)
       const settingsGuard = React.useRef(null)
+      const [savedStamp,setSavedStamp] = React.useState(0)
+      const confirmPreference = (ok, applied) => {
+        // Commit only fields acknowledged by updateSettings. A quick return
+        // to the panel can precede the subsequent stats refresh.
+        if (applied) setData(prev => prev?.stats && prev.sessionId === sessionId
+          ? { ...prev, stats:{ ...prev.stats, ...applied, settingsIssue:null } } : prev)
+        setSavedStamp(ok ? Date.now() : 0)
+      }
+      const tabsRef = React.useRef(null)
       const [stale, setStale] = React.useState(false)
       const [sessionStale, setSessionStale] = React.useState(false)
       const [editing, setEditing] = React.useState(null)
@@ -373,12 +382,17 @@
       React.useEffect(()=>{
         const prev=previousView.current
         previousView.current=view
-        if (prev!==view && typeof document!=='undefined') document.getElementById('dm-open-'+prev)?.focus()
+        if (prev === view || !tabsRef.current) return
+        const root = tabsRef.current.closest('.dsh-memory-root')
+        const trigger = root.querySelector('#dm-open-'+prev)
+        root.classList.remove('dm-return','dm-change')
+        pulse(root,trigger?'dm-return':'dm-change')
+        trigger?.focus()
+        setSavedStamp(0)
       },[view])
       const heading = h('h2', { className: 'dsh-memory-heading' }, t('panel.title'))
-      const health = data?.stats?.health?.status
       const header = h('header', { className: 'dsh-memory-header' }, heading,
-        health ? h('span', {className:'dm-health', 'data-status':health}, t('health.'+health)) : null)
+        h(Saved,{stamp:savedStamp,t}))
 
       if (transport.status === 'loading') {
 
@@ -448,19 +462,23 @@
       const main = ['brief','library','profile'].includes(view)?'memory':['data','obsidian'].includes(view)?'capture':view
       const secondary = main!==view
       const navigate = next => {
-        if (next===view || settingsGuard.current?.()===false) return
+        if (next===view || settingsGuard.current?.(()=>setView(next))===false) return
         setHealthTarget(null)
+        setSavedStamp(0)
         setView(next)
       }
-      const viewTabs = h('div',{className:'dm-seg dm-tabs',role:'tablist','aria-label':t('nav.sections'),onKeyDown:radioKeys},
+      const track = indicatorRef()
+      const viewTabs = h('div',{ref:node=>{tabsRef.current=node;track(node)},className:'dm-tabs',role:'tablist','aria-label':t('nav.sections'),onKeyDown:radioKeys},
         [['activity','activity'],['memory','memory'],['capture','settings']].map(([id,name])=>
           h('button',{type:'button',key:id,role:'tab','aria-selected':id===main,tabIndex:id===main?0:-1,
             onClick:()=>navigate(id)}, t('section.'+name))))
       const pageTop = secondary ? null : h('div',{className:'dsh-memory-page-top'},header,viewTabs)
       const links = ids=>h('div',{className:'dm-group dm-shortcuts'},ids.map(id=>h('button',{type:'button',key:id,
         id:'dm-open-'+id, className:'dm-link',onClick:()=>navigate(id)},
-        h('span',null,t(id==='brief'?'section.brief':'view.'+id)),h(Chevron))))
-      const subview = content => panelRoot(h(Page,{t,title:view==='brief'?t('section.brief'):t('view.'+view),onClose:()=>navigate(main)},content))
+        h('span',null,t(id==='brief'?'section.brief':'view.'+id)),
+        id==='data' || id==='obsidian' ? h('span',{className:'dsh-memory-muted'},
+          id==='data'?t('settings.transfer'):stats?.obsidianVaultPath ? stats.obsidianFolder : t('settings.unset')) : null,h(Chevron))))
+      const subview = content => panelRoot(h(Page,{t,stamp:savedStamp,title:view==='brief'?t('section.brief'):t('view.'+view),onClose:()=>navigate(main)},content))
       const navigateHealth = target => {
         const destination = { extraction: 'activity', semantic: 'activity', capture: 'capture',
           index: 'capture', injection: 'capture', sync: 'obsidian' }[target]
@@ -487,7 +505,7 @@
           stats ? h('div', { className: 'dsh-memory-activity-view' },
             stale || sessionStale ? h('p',{role:'status',className:'dsh-memory-error-text'},t('ui.stale')):null,
             h(MemoryTotals, { stats, t, locale }),
-            h(ActivityHeatmap,{activity:data?.activity,t,locale}),
+            h(ActivityHeatmap,{activity:data?.activity,t,locale,onPreference:confirmPreference}),
 
             h('div', { className: 'dsh-memory-activity-overview' },
               h(ContextUsage, { sessionId,
@@ -497,7 +515,7 @@
                 running: sessionRunning, t, locale, onSaved: load, onRecallChange: reloadAfterRecallChange })),
             h('section', { className: 'dsh-memory-activity-operations' },
               h('h3', { className: 'dsh-memory-section-title' }, t('activity.operations')),
-              h('div',{className:'dm-group'},h(HealthStatus, { health: stats.health, t, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
+              h('div',{className:'dm-group'},h(HealthStatus, { health: stats.health, t, locale, call, refresh:load, onNavigate: call ? navigateHealth : null, semanticAvailable: Boolean(stats.semantic) }),
               h(ExtractionStatus, { stats, call, t, onSaved: load, focusRef: healthRef('extraction') }),
               activeSessionPanel?.report && activeSessionPanel.policy?.read === false ? h(RecallReport, { key: activeSessionPanel.report.at, report: activeSessionPanel.report, t, locale, call, onSaved: reloadAfterRecallChange }) : null,
               stats.semantic ? h(SemanticModelControls, { call, initial: stats.semantic, t, focusRef: healthRef('semantic') }) : null,
@@ -533,9 +551,10 @@
         const card = h(React.Fragment,null,
           notice ? h('p',{role:'status',className:'dsh-memory-notice'},notice):null,
           error ? h('p',{role:'alert',className:'dsh-memory-error-text'},error):null,
-          h(SettingsCard,{stats,call,t,onSaved:load,group:view,onRebuild:rebuild,rebuilding:busy==='rebuild',
+          h(SettingsCard,{stats,call,t,onSaved:load,onConfirmed:confirmPreference,group:view,onRebuild:rebuild,rebuilding:busy==='rebuild',
             actionBusy:busy!=='',focusRef:healthRef,guard:settingsGuard,sessionStore:store,key:view}))
-        return secondary ? subview(card) : panelRoot(pageTop,links(['data','obsidian']),card)
+        return secondary ? subview(card) : panelRoot(pageTop,card,
+          h('section',null,h('h3',{className:'dsh-memory-settings-group-title'},t('settings.more')),links(['data','obsidian'])))
       }
 
       const suggestionItems = topicSuggestions !== null && Array.isArray(topicSuggestions.suggestions) ? topicSuggestions.suggestions : []
@@ -735,7 +754,7 @@
           h('div', { className: 'dsh-memory-list-head', 'data-inactive': showSelection },
           h('div', { className: 'dsh-memory-kind-tabs', role: 'group', 'aria-label': t('filter.kind') },
             h('span',{className:'dm-filter-label'},t('filter.kind')),
-            h('div',{className:'dm-chips'},
+            h('div',{className:'dm-chips',onKeyDown:radioKeys},
             h('button', {
               type: 'button',
               'aria-pressed': kind === '',

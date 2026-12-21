@@ -50,13 +50,35 @@ export class MemoryIndex {
   #stalePostings = 0
   #accelerateRebuild
   #rebuildBackend = null
+  #beforeSearch
 
-  constructor({ accelerateRebuild = false } = {}) {
+  constructor({ accelerateRebuild = false, beforeSearch = null } = {}) {
     this.#accelerateRebuild = accelerateRebuild
+    this.#beforeSearch = beforeSearch
   }
 
   get size() {
     return this.#slotById.size
+  }
+
+  /** Full audit is for idle time or an explicit health check, never per lookup. */
+  matchesEntry(id, value, resolve) {
+    const slot = this.#slotById.get(id)
+    if (slot === undefined) return false
+    const stored = this.#slots[slot]
+    if (stored === value && (typeof value !== 'number' || resolve === this.#recordAt)) return true
+    const record = typeof value === 'number' ? resolve(value) : value
+    const indexed = this.#record(stored)
+    if (!record || !indexed || record.id !== id || indexed.id !== id) return false
+    if (record === indexed) return true
+    return indexed.scope === record.scope && indexed.projectKey === record.projectKey &&
+      indexed.revision === record.revision && indexed.status === record.status && indexed.contentHash === record.contentHash &&
+      indexed.validFrom === record.validFrom && indexed.validTo === record.validTo && indexed.kind === record.kind &&
+      indexed.content === record.content && indexed.topic === record.topic && JSON.stringify(indexed.tags) === JSON.stringify(record.tags)
+  }
+
+  matchesRecords(records) {
+    return this.size === records.length && records.every(row => this.matchesEntry(row.id, row))
   }
 
   get rebuildBackend() {
@@ -489,6 +511,7 @@ export class MemoryIndex {
     if (typeof query === 'string' && query.trim() === '') {
       return { total: 0, hits: [], kindCounts: {}, topicCounts: {} }
     }
+    this.#beforeSearch?.()
     const terms = queryTerms(query)
     if (terms.length === 0 || this.size === 0) {
       return { total: 0, hits: [], kindCounts: {}, topicCounts: {} }

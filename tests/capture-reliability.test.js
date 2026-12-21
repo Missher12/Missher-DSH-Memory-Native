@@ -175,6 +175,7 @@ test('restart recovery marks requested tasks unknown and drains not-sent tasks',
   }
   const notSent = {
     ...base,
+    sourceIds: [source2.id],
     id: captureTaskIdOf({ sessionId: 'session-a', turnKey: 'restart', segmentIndex: 1, sourceIds: [source2.id], total: 2 }),
     segment: { index: 1, total: 2, entries: [{ sourceId: source2.id, from: 0, to: source2.chars }] },
     status: 'running',
@@ -183,6 +184,11 @@ test('restart recovery marks requested tasks unknown and drains not-sent tasks',
   }
   writeCaptureTask(root, requested)
   writeCaptureTask(root, notSent)
+  // Preserve the mismatched legacy fixture as a separate negative control.
+  // A valid pending range can run; an index pointing at a sibling cannot.
+  const mismatch = { ...notSent, turnKey: 'mismatch', sourceIds: [source.id],
+    id: captureTaskIdOf({ sessionId: 'session-a', turnKey: 'mismatch', segmentIndex: 1, sourceIds: [source2.id], total: 2 }) }
+  writeCaptureTask(root, mismatch)
 
   const { pipeline, llm } = makePipeline(root, t, { reply: replyFor([{ op: 'ADD', kind: 'fact', scope: 'project', content: '重启恢复测试事实', confidence: 0.9 }]) })
   const afterRecovery = readCaptureTasks(root)
@@ -191,6 +197,7 @@ test('restart recovery marks requested tasks unknown and drains not-sent tasks',
   await pipeline.resume()
   assert.equal(llm.calls(), 1)
   assert.equal(readCaptureTasks(root).find((task) => task.id === notSent.id).status, 'done')
+  assert.equal(readCaptureTasks(root).find((task) => task.id === mismatch.id).status, 'skipped')
   assert.equal(readCaptureTasks(root).find((task) => task.id === requested.id).status, 'unknown')
 })
 

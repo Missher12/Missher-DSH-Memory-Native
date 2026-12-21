@@ -229,9 +229,9 @@ export function listMemories(backend, raw) {
  * @param {{ store: object, config: object }} backend
  */
 /** Durable capture queue counts (pending/unknown/failed are separate). */
-export function captureStatus(backend) {
+export function captureStatus(backend, input) {
   return typeof backend.getCaptureStatus === 'function'
-    ? backend.getCaptureStatus()
+    ? input?.inspect === true ? backend.getCaptureStatus({ inspect:true }) : backend.getCaptureStatus()
     : { counts: { total: 0, pending: 0, running: 0, done: 0, partial: 0, failed: 0, unknown: 0, skipped: 0 }, tasks: [] }
 }
 
@@ -243,6 +243,7 @@ export function captureRetry(backend, raw) {
   if (typeof backend.retryCapture !== 'function') throw new PanelInputError('capture retry is unavailable')
   const result = backend.retryCapture(taskId, {
     confirmUnknown: input.confirmUnknown === true,
+    ...(input.localOnly === true ? {localOnly:true} : {}),
     ...(Number.isSafeInteger(input.expectedRevision) ? { expectedRevision: input.expectedRevision } : {}),
     ...(input.singleRequest === true ? { singleRequest: true, maxOutputTokens: input.maxOutputTokens } : {}),
   })

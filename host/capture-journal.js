@@ -32,7 +32,7 @@ import { dirname, join } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 import { nextRevision } from './records.js'
-import { atomicWritePrivate, syncDirectory, truncateFile, withFileLock, writeAll } from './persistence.js'
+import { acquireFileLock, atomicWritePrivate, syncDirectory, truncateFile, withFileLock, writeAll } from './persistence.js'
 import { readRevocationLedger, revocationKey } from './revocation-ledger.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { normalizeClientTimeZone, sourceEventSequence, sourceEventTime } from './source-time.js'
@@ -530,6 +530,44 @@ export function readCaptureTaskJournal(root) {
   return { rows: [...map.values()], corrupt }
 }
 
+// A continuation is a subset of its parent, never a new grant. Old source
+// files may lack a project key, so validate the whole chain up to intake.
+export function captureAuthority(task, rows, intakes) {
+  let current = task, parents
+  const seen = new Set()
+  for (;;) {
+    if (seen.has(current.id) || current.revokedOnRestore || current.sessionId !== task.sessionId ||
+        current.projectKey !== task.projectKey) return null
+    seen.add(current.id)
+    const refs = current.segment?.entries
+    if (current.sourceIds != null && !Array.isArray(current.sourceIds)) return null
+    const ids = current.sourceIds && new Set(current.sourceIds)
+    if (!Array.isArray(refs) || !refs.length || refs.some(ref => typeof ref?.sourceId !== 'string' ||
+        !SOURCE_ID_PATTERN.test(ref.sourceId) || !Number.isSafeInteger(ref.from) ||
+        !Number.isSafeInteger(ref.to) || ref.from < 0 || ref.to <= ref.from || ids && !ids.has(ref.sourceId))) return null
+    const parentId = current.parentTaskId ?? current.recoveryOf ?? current.completionOf
+    const key = current.turnKey
+    if (typeof key !== 'string' || !key) return null
+    const link = key.split(':', 1)[0]
+    if (TASK_ID_PATTERN.test(link) && link !== parentId) return null
+    if (parentId == null) {
+      const intake = intakes.find(entry => entry.id === key)
+      // Before intake journals existed, root tasks used non-turn keys.
+      if (!intake) return key.startsWith('turn_') || key.startsWith('cap_') ? null : current
+      if (intake.sessionId !== task.sessionId || intake.projectKey !== task.projectKey || intake.noSave ||
+          !Array.isArray(intake.sourceIds)) return null
+      const granted = new Set(intake.sourceIds)
+      return refs.every(ref => granted.has(ref.sourceId)) ? intake : null
+    }
+    parents ??= new Map(rows.map(row => [row.id, row]))
+    const parent = parents.get(parentId)
+    const ranges = parent?.segment?.entries
+    if (!Array.isArray(ranges) || refs.some(ref => !ranges.some(range => range?.sourceId === ref.sourceId &&
+        range.from <= ref.from && ref.to <= range.to))) return null
+    current = parent
+  }
+}
+
 /** Remove denied text from every saved revision while keeping its call receipt. */
 export function retireRestoredCaptureTasks(root, denied) {
   const file = tasksPath(root)
@@ -725,6 +763,17 @@ export function captureResultUnconfirmed(task) {
     (task.status === 'failed' && task.callState === 'completed' && ['error', 'aborted'].includes(task.resultFinishKind))
 }
 
+// This is a per-task claim, not the store lock. A second host can still write
+// unrelated tasks and memories while the owner waits for a model response.
+export function claimCaptureTask(root, id) {
+  if (typeof id !== 'string' || !TASK_ID_PATTERN.test(id)) throw new Error('invalid capture task id')
+  try { return acquireFileLock(join(root, CAPTURE_DIR, '.' + id + '.lock'), 0) }
+  catch (error) {
+    if (error?.code === 'memory-lock-in-use') return null
+    throw error
+  }
+}
+
 /**
  * Mark interrupted tasks after a restart. A request already marked `requested`
  * may have been billed, so it becomes `unknown` and is never retried
@@ -735,45 +784,52 @@ export function recoverCaptureTasks(root) {
   const tasks = readCaptureTasks(root)
   let recovered = 0
   for (const task of tasks) {
-    if (task.status === 'failed' && task.callState === 'completed' && captureResultUnconfirmed(task)) {
-      // Older builds sometimes treated an error code as a completed call.
-      updateCaptureTask(root, task.id, {
-        status: 'unknown',
-        callState: 'unknown',
-        reason: '旧版仅记录了宿主错误，模型结果未知；请确认后手动重试',
-        ...(task.budgetReservation?.state === 'settled' ? {
-          budgetReservation: { ...task.budgetReservation, state: 'reserved' },
-        } : {}),
-      })
-      recovered += 1
-      continue
-    }
-    if (task.status !== 'running') continue
-    if (['requested', 'unknown'].includes(task.callState)) {
-      updateCaptureTask(root, task.id, {
-        status: 'unknown',
-        callState: 'unknown',
-        reason: '提取请求发送后进程退出，结果未知；请确认后手动重试',
-      })
-    } else if (typeof task.resultText === 'string') {
-      updateCaptureTask(root, task.id, {
-        status: 'pending',
-        callState: 'completed',
-        replay: true,
-        reason: '进程重启后本地重放已保存的模型结果',
-      })
-    } else if (task.callState === 'completed') {
-      updateCaptureTask(root, task.id, {
-        status: 'unknown',
-        callState: 'unknown',
-        reason: '模型已结束但结果未持久化，无法自动重放；请人工确认后重试',
-      })
-    } else {
-      updateCaptureTask(root, task.id, { status: 'pending', callState: 'not-sent', reason: '进程重启时尚未发送请求' })
-    }
-    recovered += 1
+    if (task.status !== 'running' && !(task.status === 'failed' && task.callState === 'completed' &&
+        captureResultUnconfirmed(task))) continue
+    const release = claimCaptureTask(root, task.id)
+    if (!release) continue
+    try {
+      if (recoverInterruptedTask(root, task)) recovered++
+    } finally { release() }
   }
   return recovered
+}
+
+function recoverInterruptedTask(root, task) {
+  const save = patch => updateCaptureTask(root, task.id, patch, { expectedRevision:task.revision ?? 1 })
+  if (task.status === 'failed' && task.callState === 'completed' && captureResultUnconfirmed(task)) {
+    // Older builds sometimes treated an error code as a completed call.
+    return save({
+      status: 'unknown',
+      callState: 'unknown',
+      reason: '旧版仅记录了宿主错误，模型结果未知；请确认后手动重试',
+      ...(task.budgetReservation?.state === 'settled' ? {
+        budgetReservation: { ...task.budgetReservation, state: 'reserved' },
+      } : {}),
+    })
+  }
+  if (['requested', 'unknown'].includes(task.callState)) {
+    return save({
+      status: 'unknown',
+      callState: 'unknown',
+      reason: '提取请求发送后进程退出，结果未知；请确认后手动重试',
+    })
+  } else if (typeof task.resultText === 'string') {
+    return save({
+      status: 'pending',
+      callState: 'completed',
+      replay: true,
+      reason: '进程重启后本地重放已保存的模型结果',
+    })
+  } else if (task.callState === 'completed') {
+    return save({
+      status: 'unknown',
+      callState: 'unknown',
+      reason: '模型已结束但结果未持久化，无法自动重放；请人工确认后重试',
+    })
+  } else {
+    return save({ status: 'pending', callState: 'not-sent', reason: '进程重启时尚未发送请求' })
+  }
 }
 
 /** Counts shown in the panel; every state is visible, not just failures. */

@@ -306,12 +306,21 @@ test('the mounted panel owns its CSS across overlapping upgrades and late dispos
       assert.equal(sheets[0].props['data-dsh-memory-style'], 'panel')
       // A stale sheet after a hot update leaves tabs and the colour picker unstyled.
       assert.match(css, /\.dm-color-trigger\s*\{[^}]*height:\s*var\(--sz-24\)/)
-      assert.match(css, /\.dm-step\s*\{[^}]*grid-template-columns:\s*var\(--sz-24\)\s+minmax\(72px,\s*1fr\)\s+var\(--sz-24\)/)
-      assert.ok(css.includes('.dm-step-unit'))
+      assert.match(css, /\.dm-step\s*\{[^}]*width:fit-content;min-width:108px/)
+      assert.match(css, /\.dm-step-mid\s*\{[^}]*align-items:baseline[^}]*translateY\(-\.5px\)/)
+      assert.match(css, /field-sizing:content;[^}]*-1px/)
+      assert.match(css, /\.dm-tabs\s*\{[^}]*height:36px;[^}]*border-bottom:1px solid/)
+      assert.match(css, /\.dm-tabs::after\s*\{[^}]*height:2px/)
+      assert.match(css, /--r-ctl:12px;/)
+      assert.match(css, /--dm-spring:linear\(/)
+      assert.match(css, /prefers-reduced-motion:reduce/)
+      assert.match(css, /\.dm-group,[^{}]*\{padding:0;border:0;background:transparent\}/)
+      assert.match(css, /scrollbar-width:none; -ms-overflow-style:none;/)
+      assert.match(css, /::-webkit-scrollbar\s*\{\s*display:none;width:0;height:0/)
       if (status === 'ready') {
         const tabs = panel.children.find(node => node?.props?.className === 'dsh-memory-page-top')
           .children.find(node => node?.props?.role === 'tablist')
-        assert.ok(tabs.props.className.split(' ').includes('dm-seg'))
+        assert.equal(tabs.props.className,'dm-tabs')
         const items = Array.from(tabs.children.flat())
         assert.equal(items.length, 3)
         assert.equal(items.filter(item => item.props['aria-selected']).length, 1)
@@ -323,7 +332,7 @@ test('the mounted panel owns its CSS across overlapping upgrades and late dispos
       for (const token of ['.dm-seg','.dm-palette i','.dm-custom input','.dm-group','.dsh-memory-activity-totals']) {
         assert.ok(css.includes(token),token)
       }
-      assert.doesNotMatch(css,/gradient\(|backdrop-filter|box-shadow|::-webkit-scrollbar|scrollbar-width|overflow(?:-y)?\s*:\s*(auto|scroll)/i)
+      assert.doesNotMatch(css,/gradient\(|backdrop-filter|scrollbar-width:\s*(auto|thin)|width:\s*168px|\.dm-health|overflow(?:-y)?\s*:\s*(auto|scroll)/i)
     }
     second.dispose()
     assert.deepEqual([...styles],[other])

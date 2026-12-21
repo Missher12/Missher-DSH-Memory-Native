@@ -1,4 +1,5 @@
 import { parseExtraction } from './extract.js'
+import { sourceSentenceBreaks } from './sentences.js'
 
 export const MIN_CONTINUATION_CHARS = 1200
 export const MAX_CONTINUATION_DEPTH = 4
@@ -6,6 +7,21 @@ export const MAX_COMPLETION_ROUNDS = 2
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
 export const graphemeAt = (text, offset) => graphemes.segment(text).containing(offset)
+
+// Keep a citable sentence in one prompt when possible. Work on a bounded
+// window, with room for abbreviation checks and a lookahead after a period.
+export function sentenceCut(text, ideal, floor, ceiling) {
+  const start = Math.max(floor, ideal - 240)
+  const end = Math.min(ceiling, ideal + 240)
+  const from = Math.max(0, start - 8)
+  let best
+  for (const mark of sourceSentenceBreaks(text.slice(from, end + 1))) {
+    const cut = from + mark.index + 1
+    if (cut < start || cut > end || best != null && Math.abs(cut - ideal) >= Math.abs(best - ideal)) continue
+    best = cut
+  }
+  return best ?? ideal
+}
 
 export function emptyCapacityResult(task) {
   return task.callState === 'completed' && !String(task.resultText ?? '').trim() &&
@@ -138,7 +154,7 @@ export function normalizeUsage(value) {
 }
 
 /** Split a task's covered source ranges into two contiguous children. */
-export function splitRanges(entries, textOf = () => undefined) {
+export function splitRanges(entries, textOf = () => undefined, align = true) {
   const total = entries.reduce((sum, entry) => sum + (entry.to - entry.from), 0)
   if (total < MIN_CONTINUATION_CHARS * 2) return null
   let target = Math.floor(total / 2)
@@ -148,7 +164,13 @@ export function splitRanges(entries, textOf = () => undefined) {
     if (target <= end) {
       if (target > start && target < end) {
         const text = textOf(entry)
-        const offset = entry.from + target - start
+        let offset = entry.from + target - start
+        if (align && typeof text === 'string') {
+          offset = sentenceCut(text, offset,
+            entry.from + Math.max(0, MIN_CONTINUATION_CHARS - start),
+            Math.min(entry.to, entry.from + total - MIN_CONTINUATION_CHARS - start))
+          target = start + offset - entry.from
+        }
         const cluster = typeof text === 'string' ? graphemeAt(text, offset) : undefined
         if (cluster && cluster.index < offset) {
           const candidates = [cluster.index, cluster.index + cluster.segment.length]

@@ -9,7 +9,8 @@
  * @module dsh-memory/host/usage-log
  */
 
-import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFile, appendFileSync, closeSync, constants, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 import { join } from 'node:path'
 
 export const USAGE_FILE = 'usage.jsonl'
@@ -57,8 +58,9 @@ function serialize(entry, at) {
     const calls = optionalInteger(entry.calls)
     if (applied !== undefined) line.applied = applied
     if (calls !== undefined) line.calls = calls
-    if (typeof entry.outcome === 'string' && entry.outcome !== '') line.outcome = entry.outcome
-    if (entry.usage !== null && typeof entry.usage === 'object') {
+    if (['done','failed','partial','unknown','skipped','completed','not-sent'].includes(entry.outcome)) line.outcome = entry.outcome
+    if (calls === 0) line.tokens = 0
+    else if (entry.usage !== null && typeof entry.usage === 'object') {
       for (const [key, value] of Object.entries({
         providerInputTokens: entry.usage.inputTokens,
         providerOutputTokens: entry.usage.outputTokens,
@@ -75,18 +77,73 @@ function serialize(entry, at) {
 function compact(file) {
   let text
   try {
-    if (statSync(file).size <= USAGE_MAX_BYTES) return
+    const info = lstatSync(file)
+    if (!info.isFile() || info.nlink > 1) return false
+    if (info.size <= USAGE_MAX_BYTES) return true
     text = readFileSync(file, 'utf8')
-  } catch {
-    return
+  } catch (error) {
+    return error?.code === 'ENOENT'
   }
   const lines = text.split('\n').filter((line) => line !== '')
-  if (lines.length <= USAGE_KEEP_LINES) return
+  if (lines.length <= USAGE_KEEP_LINES) return true
   try {
     writeFileSync(file, `${lines.slice(-USAGE_KEEP_LINES).join('\n')}\n`, { mode: 0o600 })
   } catch {
     // Compaction is best effort; appending still works.
   }
+  return true
+}
+
+const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0)
+const writeBatch = promisify(appendFile)
+
+function usageLine(entry) {
+  if (!KINDS.has(entry?.kind)) return ''
+  return serialize(entry, Number.isFinite(entry.at) ? entry.at : Date.now())
+}
+
+// Only advisory counters go through this queue. Never queue a memory,
+// a provider reservation, its receipt, or a revocation here.
+export function createUsageWriter(root) {
+  const file = join(root, USAGE_FILE)
+  let queued = [], scheduled, writing
+
+  async function drain() {
+    while (queued.length) {
+      const batch = queued.join('')
+      queued = []
+      try {
+        if (!compact(file)) continue
+        // Open before yielding so shutdown cannot create a file in a replaced
+        // profile. The expensive append itself runs outside the request.
+        const fd = openSync(file, flags, 0o600)
+        try { await writeBatch(fd, batch) } finally { closeSync(fd) }
+      } catch { /* The next batch must still run if the device was unavailable. */ }
+    }
+  }
+
+  function flush() {
+    if (scheduled) { clearImmediate(scheduled); scheduled = null }
+    if (!writing && queued.length) {
+      writing = drain().finally(() => {
+        writing = null
+        if (queued.length) return flush()
+      })
+    }
+    return writing ?? Promise.resolve()
+  }
+
+  function append(entry) {
+    try {
+      const line = usageLine(entry)
+      if (!line) return
+      queued.push(line)
+      if (queued.length > USAGE_KEEP_LINES * 4) queued = queued.slice(-USAGE_KEEP_LINES)
+      if (!scheduled) scheduled = setImmediate(flush)
+    } catch { /* Unreadable telemetry must not invalidate a delivered answer. */ }
+  }
+
+  return { append, flush }
 }
 
 /**
@@ -98,11 +155,10 @@ function compact(file) {
 export function appendUsage(root, entry) {
   try {
     if (typeof root !== 'string' || root === '') return
-    if (entry === null || typeof entry !== 'object' || !KINDS.has(entry.kind)) return
-    const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Date.now()
+    const line = usageLine(entry)
+    if (!line) return
     const file = join(root, USAGE_FILE)
-    compact(file)
-    appendFileSync(file, serialize(entry, at), { mode: 0o600 })
+    if (compact(file)) appendFileSync(file, line, { flag:flags, mode:0o600 })
   } catch {
     // Telemetry must never break a turn.
   }
@@ -174,10 +230,13 @@ export function readUsage(root, options = {}) {
       bucket.inject.items += items
       if (Number.isInteger(entry.budget) && tokens > entry.budget) bucket.inject.overBudget += 1
     } else {
+      bucket.extract.applied += integer(entry.applied)
+      // Old replay entries may carry the original usage. They only record
+      // local progress, never a new charge or another batch of extracted items.
+      if (entry.calls === 0) continue
       bucket.extract.calls += 1
       bucket.extract.tokens += tokens
       bucket.extract.items += items
-      bucket.extract.applied += integer(entry.applied)
       const providerFields = ['providerInputTokens', 'providerOutputTokens', 'providerTotalTokens']
       if (providerFields.some((field) => Number.isInteger(entry[field]))) {
         bucket.extract.providerCalls += 1

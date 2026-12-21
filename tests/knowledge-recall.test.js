@@ -130,7 +130,12 @@ test('dated candidates include the historical title section while excluding with
     '# Operations desk', current, '',
   ].join('\n'))
   index.refresh()
-  const options = { projectKey: PROJECT, now: now + 1000 }
+  // A durable write can take more than one second on a busy disk. Anchor
+  // the candidate cutoff to the note itself and check both sides of it.
+  const observed = Math.floor(statSync(join(root, 'knowledge', filename)).mtimeMs)
+  assert.equal(index.candidates(PROJECT, { now: observed - 1, referenceTimes: [null, at] })
+    .some(hit => hit.record.noteFile === filename), false)
+  const options = { projectKey: PROJECT, now: Math.max(now, observed) }
   assert.deepEqual(index.search('signed memo from finance', options), [])
   assert.deepEqual(index.search('signed memo from finance', { ...options, asOf: at }).map(hit => hit.record.noteFile), [filename])
   const [hit] = index.candidates(PROJECT, { now: options.now, referenceTimes: [null, at, from - 86400000] })

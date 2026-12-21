@@ -190,3 +190,31 @@ test('project brief preserves an authorized message reference when capture finds
   assert.equal(find().content, statement)
   assert.deepEqual(find().sourceRefs, [])
 })
+
+test('property: host instructions and injected memory cannot push a short exchange over the extraction threshold', async t => {
+  const { readTurnIntakes } = await import('../host/capture-journal.js')
+  const question = '青苇归档的保留期限是多少天？'
+  const reply = '377 天'
+  const size = question.length + reply.length
+  const internal = ['runtime-context', 'skill-catalog', 'memory', 'time-context'].map(kind =>
+    ({ role:'user', kind, text:'请记住这里的操作说明。'.repeat(100) }))
+  for (const [text,limit,expected] of [
+    [question, size + 1, false], [question, size, true], [question, 0, true],
+    ['请记住本项目归档保留 377 天。', 200, true],
+    ['我们决定把归档期限改为 377 天。', 200, true],
+  ]) {
+    const root = temporaryRoot(t, 'dsh-internal-threshold-')
+    const { task, pipeline } = await pending(root, [
+      { role:'user', text }, ...internal, { role:'assistant', text:reply }
+    ], limit)
+    t.after(() => pipeline.dispose())
+    assert.equal(Boolean(task), expected, text+' / '+limit)
+    const [turn] = readTurnIntakes(root).intakes
+    assert.equal(turn.sourceIds.length, internal.length + 2)
+    assert.ok(turn.sourceIds.every(id => readSource(root,id)))
+    if (!expected) {
+      assert.equal(turn.status, 'skipped')
+      assert.match(turn.reason,/minTurnChars/)
+    }
+  }
+})

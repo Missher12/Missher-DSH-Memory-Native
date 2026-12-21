@@ -47,7 +47,8 @@ export function packCacheParts(data) {
   const meta = { scopes: data.scopes, graph: {...data.graph, records:part(data.graph.records)},
     profile:{...data.profile,bytes:part(data.profile.bytes)},
     records:{...mapParts({raw:rec.raw,starts:rec.starts,lengths:rec.lengths,blockIds:rec.blockIds,blockOffsets:rec.blockOffsets}),
-      ...(rec.flags && {flags:part(rec.flags)}), columns:rec.columns.map(packColumn)},
+      ...(rec.flags && {flags:part(rec.flags)}), ...(rec.buckets && {buckets:part(rec.buckets)}),
+      columns:rec.columns.map(packColumn)},
     index:{...index,docs:mapParts(docs),postings:mapParts(postings),slots:part(idx.slots),
       slotById:part(Uint32Array.from(idx.slotById.values())),
       lengths:part(Uint32Array.from(idx.lengths)),df:part(Uint32Array.from(idx.df))} }

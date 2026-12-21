@@ -1060,3 +1060,34 @@ test('a lost notification after publishing a reading page cannot hide the user e
   assert.equal(readFileSync(join(dir, '手动修改', copies[0]), 'utf8'), edited)
   assert.equal(sync.status().watchersReady, true)
 })
+
+test('automatic vault writes yield to a live writer without sleeping the host and import only the newest text',async t=>{
+ const c=setup(t)
+ const {acquireFileLock}=await import('../host/persistence.js')
+ c.config.autoSync=false
+ await c.sync.run()
+ const lock=join(c.store.root,'.write.lock')
+ const previous=readFileSync(c.file,'utf8')
+ const next=previous.replace('原始事实 12345','编辑后的事实 54321')
+ const latest=previous.replace('原始事实 12345','最终事实 65432')
+ assert.notEqual(previous,next)
+ writeFileSync(c.file,next)
+ c.config.autoSync=true
+ const release=acquireFileLock(lock,0)
+ const wait=t.mock.method(Atomics,'wait')
+ try {
+  const result=await c.sync.run({automatic:true,fullScan:true})
+  assert.equal(wait.mock.callCount(),0,'automatic import must not use Atomics.wait while the store is busy')
+  assert.ok(result.errors.some(e=>e.retryable))
+  assert.ok(c.sync.status().retryAt)
+  assert.equal(readFileSync(lock,'utf8').trim(),String(process.pid))
+  assert.equal(c.store.find(c.record.id).revision,c.record.revision)
+  assert.equal(readFileSync(c.file,'utf8'),next)
+  writeFileSync(c.file,latest)
+ } finally { wait.mock.restore(); release() }
+ await waitFor(()=>!c.sync.status().running&&!c.sync.status().retryAt&&
+    c.store.find(c.record.id).content==='最终事实 65432',30000)
+ assert.equal(c.store.find(c.record.id).revision,c.record.revision+1)
+ assert.equal(c.sync.status().errors.length,0)
+ assert.equal(c.sync.status().conflicts.length,0)
+})

@@ -29,7 +29,11 @@ export function hotRecord(record) { return lazy.get(record)?.target ?? record }
 
 // Optional flags in the disposable cache: an older cache has no hints and
 // always falls through to the original fields. Never grant access from a hint.
-const KNOWN = 1, PINNED = 2, EXCERPT = 4
+const KNOWN = 1, PINNED = 2, EXCERPT = 4, NO_CAPTURE_LINKS = 8, NO_CAPTURE_KEY = 16
+
+// False positives go through the ordinary full-hash comparison. Zero is the
+// conservative path for missing fields and caches from earlier releases.
+export const contentBucket = hash => typeof hash === 'string' ? parseInt(hash.slice(0,8),16) >>> 0 : 0
 export function hasExcerptOrigin(row) {
   const info = lazy.get(row)
   if (info && !info.loaded && info.flags && !(info.flags & EXCERPT)) return false
@@ -61,12 +65,36 @@ export function rememberAuthority(record, json) {
   }
 }
 
+// Keep the normal window small. Out-of-order joins can cycle through many
+// blocks, so temporarily keep more only after an evicted block is requested.
+const NORMAL_BYTES = 8 * 1024 * 1024, SCAN_BYTES = 64 * 1024 * 1024
+function trimBlocks(data, limit) {
+  while (data.live > limit && data.cache.size) {
+    const id = data.cache.keys().next().value
+    data.live -= data.cache.get(id).byteLength
+    data.cache.delete(id)
+  }
+}
+
+function coolDown(ref) {
+  const data = ref.deref()
+  if (!data) return
+  data.timer = null
+  data.seen.fill(0)
+  trimBlocks(data, NORMAL_BYTES)
+}
+
 function blockOf(data, id) {
   let block = data.cache.get(id)
   if (block !== undefined) return block
   block = inflateRawSync(data.raw.subarray(data.blockOffsets[id], data.blockOffsets[id + 1]))
-  if (data.cache.size >= 64) data.cache.delete(data.cache.keys().next().value)
+  if (block.byteLength > NORMAL_BYTES) return block
+  if (data.timer) data.timer.refresh()
+  else if (data.seen[id]) data.timer = setTimeout(coolDown, 1500, new WeakRef(data)).unref()
+  data.seen[id] = 1
+  trimBlocks(data, (data.timer ? SCAN_BYTES : NORMAL_BYTES) - block.byteLength)
   data.cache.set(id, block)
+  data.live += block.byteLength
   return block
 }
 
@@ -136,6 +164,7 @@ export function packRecords(scopes, index, graph) {
   }
   const columns = META_FIELDS.map(() => ({ values: [], refs: new Uint32Array(all.length), ids: new Map() }))
   const flags = new Uint8Array(all.length)
+  const buckets = new Uint32Array(all.length)
   const blockIds = new Uint32Array(all.length), starts = new Uint32Array(all.length), lengths = new Uint32Array(all.length)
   const compressed = [], blockOffsets = [0]
   let chunks = [], bytesInBlock = 0
@@ -153,7 +182,10 @@ export function packRecords(scopes, index, graph) {
     // derived snapshot that would then disagree with the unchanged JSONL.
     if (info?.dirty) throw new Error('record changed without an authority revision')
     flags[i] = info && !info.loaded ? info.flags
-      : KNOWN | (object.pinned ? PINNED : 0) | (hasExcerptOrigin(object) ? EXCERPT : 0)
+      : KNOWN | (object.pinned ? PINNED : 0) | (hasExcerptOrigin(object) ? EXCERPT : 0) |
+        (!object.captureTaskId && !object.sourceRefs?.length ? NO_CAPTURE_LINKS : 0) |
+        (object.captureKey == null ? NO_CAPTURE_KEY : 0)
+    buckets[i] = info && !info.loaded ? info.bucket : contentBucket(object.contentHash)
     for (let j = 0; j < META_FIELDS.length; j += 1) {
       const field = META_FIELDS[j]
       if (info && !info.loaded && (info.present & (1 << j)) === 0) continue
@@ -198,7 +230,7 @@ export function packRecords(scopes, index, graph) {
     return ordinal
   })
   return { scopes: packedScopes,
-    records: { flags, columns: columns.map(({ values, refs }) => ({ values, refs })), blockIds, starts, lengths,
+    records: { flags, buckets, columns: columns.map(({ values, refs }) => ({ values, refs })), blockIds, starts, lengths,
       blockOffsets: Uint32Array.from(blockOffsets), raw: Buffer.concat(compressed) },
     index: { ...index, slots: references(index.slots, 'index') }, graph: { ...graph, records: references(graph.records, 'graph') } }
 }
@@ -206,28 +238,54 @@ export function packRecords(scopes, index, graph) {
 // Keep the id lookup eager, but build a shared record view only when a reader
 // requests it. The store, index and graph must all return that same object.
 class CachedScopeMap extends Map {
-  constructor(resolve, columns, flags) {
+  constructor(resolve, columns, flags, buckets) {
     super()
     this.resolve = resolve
     this.flags = flags
+    this.buckets = buckets
+    this.kind = columns[META_FIELDS.indexOf('kind')]
+    this.topic = columns[META_FIELDS.indexOf('topic')]
     this.status = columns[META_FIELDS.indexOf('status')]
     this.updated = columns[META_FIELDS.indexOf('updatedAt')]
   }
 
   // New revisions are already full records; untouched entries are ordinals.
   // Select from the numeric columns before constructing any proxies.
-  shortlist(excerpts, limit, metrics) {
+  shortlist(excerpts, limit, metrics, match) {
     const rows = []
     const { status, updated, flags } = this
     for (const value of super.values()) {
       if (typeof value === 'number') {
         if (excerpts && flags?.[value] && !(flags[value] & EXCERPT)) continue
         if (status.values[status.refs[value]-1] === 'deleted') continue
+        if (match && !match(status.values[status.refs[value]-1], this.kind.values[this.kind.refs[value]-1],
+          this.topic.values[this.topic.refs[value]-1])) continue
       } else if (hotRecord(value).status === 'deleted' || (excerpts && !hasExcerptOrigin(value))) continue
+      else if (match && !match(value.status,value.kind,value.topic)) continue
       rows.push(value)
     }
     const time = v => (typeof v === 'number' ? updated.values[updated.refs[v]-1] : hotRecord(v).updatedAt) ?? 0
     return newestRows(rows, time, metrics, limit).map(v => typeof v === 'number' ? this.resolve(v) : v)
+  }
+  // The negative hint skips unrelated bodies only. Always read tombstones,
+  // older snapshots without the hint and records appended since the snapshot.
+  *captureRows(duplicates) {
+    for (const v of super.values()) {
+      if (typeof v !== 'number') { yield v; continue }
+      if (this.status.values[this.status.refs[v]-1] !== 'deleted') {
+        if (!duplicates && (this.flags?.[v] & NO_CAPTURE_LINKS)) continue
+        if (duplicates && (this.flags?.[v] & NO_CAPTURE_KEY) && this.buckets?.[v] && !duplicates.has(this.buckets[v])) continue
+      }
+      yield this.resolve(v)
+    }
+  }
+  // Read-only index checks compare ordinals from the same cache directly.
+  // Leave untouched record bodies compressed and avoid constructing proxies.
+  *indexEntries() {
+    for (const [id, value] of super.entries()) {
+      const status = typeof value === 'number' ? this.status.values[this.status.refs[value]-1] : hotRecord(value).status
+      if (status !== 'deleted') yield [id,value]
+    }
   }
   get(id) { const value = super.get(id); return typeof value === 'number' ? this.resolve(value) : value }
   *values() { for (const id of this.keys()) yield this.get(id) }
@@ -240,9 +298,10 @@ class CachedScopeMap extends Map {
 
 /** Restore lightweight records; opening a search hit parses only that record. */
 export function unpackRecords(data) {
-  const { columns, blockIds, starts, lengths, blockOffsets, raw, flags } = data.records ?? {}
+  const { columns, blockIds, starts, lengths, blockOffsets, raw, flags, buckets } = data.records ?? {}
   if (!Array.isArray(columns) || columns.length !== META_FIELDS.length || !(blockIds instanceof Uint32Array) ||
       (flags !== undefined && (!(flags instanceof Uint8Array) || flags.length !== blockIds.length)) ||
+      (buckets !== undefined && (!(buckets instanceof Uint32Array) || buckets.length !== blockIds.length)) ||
       !(starts instanceof Uint32Array) || !(lengths instanceof Uint32Array) || !(blockOffsets instanceof Uint32Array) ||
       !Buffer.isBuffer(raw) || starts.length !== blockIds.length || lengths.length !== blockIds.length ||
       blockOffsets.length < 1 || blockOffsets[0] !== 0 || blockOffsets.at(-1) !== raw.length ||
@@ -251,7 +310,9 @@ export function unpackRecords(data) {
         !(column.refs instanceof Uint32Array) || column.refs.length !== blockIds.length)) {
     throw new Error('invalid packed memory records')
   }
-  const storage = { raw, blockOffsets, cache: new Map() }, records = new Array(blockIds.length), targets = new Array(blockIds.length)
+  const storage = { raw, blockOffsets, cache: new Map(), live: 0,
+    seen: new Uint8Array(blockOffsets.length - 1), timer: null }
+  const records = new Array(blockIds.length), targets = new Array(blockIds.length)
   // Validate ordinals and column references once; no allocation per record.
   for (let i = 0; i < records.length; i++) {
     if (blockIds[i] + 1 >= blockOffsets.length || blockOffsets[blockIds[i]] > blockOffsets[blockIds[i] + 1] ||
@@ -276,7 +337,8 @@ export function unpackRecords(data) {
     const target = hotAt(i)
     let present = 0
     for (let j = 0; j < columns.length; j++) if (columns[j].refs[i]) present |= 1 << j
-    const state = { target, flags:flags?.[i] ?? 0, data: storage, block: blockIds[i], start: starts[i], end: starts[i] + lengths[i], present, loaded: false, dirty: false }
+    const state = { target, flags:flags?.[i] ?? 0, bucket:buckets?.[i] ?? 0, data: storage,
+      block: blockIds[i], start: starts[i], end: starts[i] + lengths[i], present, loaded: false, dirty: false }
     const proxy = new Proxy(target, handler)
     lazy.set(target, state)
     lazy.set(proxy, state)
@@ -289,7 +351,7 @@ export function unpackRecords(data) {
       throw new Error('invalid packed memory scope')
     }
     const { start, count, ...state } = packed
-    state.records = new CachedScopeMap(recordAt, columns, flags)
+    state.records = new CachedScopeMap(recordAt, columns, flags, buckets)
     for (let i = start; i < start + count; i += 1) state.records.set(columns[0].values[columns[0].refs[i] - 1], i)
     scopes.set(key, state)
     cursor += count

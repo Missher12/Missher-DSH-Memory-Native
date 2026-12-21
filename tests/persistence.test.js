@@ -152,3 +152,39 @@ test('a large live scope does not rewrite every record for each small append', t
   assert.equal(reopened.listAll().length, 3001)
   assert.equal(reopened.history('mem_capacity_0', [{ scope: 'global' }]).length, 2)
 })
+
+test('defer-on-busy is confined to the active operation and its exact lock, including on failure',async t=>{
+  const { acquireFileLock, deferOnBusyWriter, withFileLock } = await import('../host/persistence.js')
+  const {root}=setup(t)
+  const writer=join(root,'.write.lock'), other=join(root,'.other.lock')
+  const release=acquireFileLock(writer,0), releaseOther=acquireFileLock(other,0)
+  const waiting=new Error('normal lock wait')
+  const block=t.mock.method(Atomics,'wait',()=>{throw waiting})
+  const locked=file=>withFileLock(file,()=>assert.fail('live lock replaced'))
+  const normal=file=>assert.throws(()=>locked(file),e=>e===waiting)
+  const deferred=()=>assert.throws(()=>locked(writer),{code:'memory-lock-in-use'})
+  try {
+    for (const fail of [false,true]) {
+      let resume,detached,finish
+      const gate=new Promise(resolve=>{resume=resolve})
+      const end=new Promise(resolve=>{finish=resolve})
+      const operation=deferOnBusyWriter(writer,async()=>{
+        deferred()
+        normal(other)
+        await gate
+        deferred()
+        detached=end.then(()=>normal(writer))
+        if(fail)throw new Error('reconciliation stopped')
+      })
+      normal(writer)
+      resume()
+      if(fail)await assert.rejects(operation,/reconciliation stopped/u)
+      else await operation
+      finish()
+      await detached
+      normal(writer)
+      assert.equal(fs.readFileSync(writer,'utf8').trim(),String(process.pid))
+    }
+    assert.equal(block.mock.callCount(),8)
+  } finally { block.mock.restore(); releaseOther(); release() }
+})

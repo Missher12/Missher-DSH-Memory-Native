@@ -2,8 +2,9 @@ import { canReadSource, reconcileReplacements } from './capture-journal.js'
 import { buildRecord, contentHashOf, mergeSourceRefs } from './records.js'
 import { similarity, coverage, hasEvidenceMatch, hasDirectUserSupport, locateSourceSentence,
   NEGATION_PATTERN, conflictingValues, differentNamedServices, disjointEntities, isDirectUserSource,
-  isModelEvidenceSource } from './capture-evidence.js'
+  isModelEvidenceSource, isOrdinaryDecision } from './capture-evidence.js'
 import { sourceTimeReference } from './source-time.js'
+import { sessionBodyOffset } from './user-controls.js'
 
 const SIMILARITY_THRESHOLD = 0.9
 const PREFERENCE_SIMILARITY_THRESHOLD = 0.85
@@ -30,35 +31,25 @@ export class CaptureApplyCoordinator {
 
   /** Fold a near-identical statement into the existing record (same kind/scope/topic). */
   #findSimilar(record) {
-    const scopes = [{ scope: record.scope, projectKey: record.projectKey ?? null }]
     const strict = record.kind === 'preference' || record.kind === 'decision'
     const threshold = strict ? PREFERENCE_SIMILARITY_THRESHOLD : SIMILARITY_THRESHOLD
     const minRatio = strict ? 0.75 : 0.6
     let best
     let bestScore = threshold
     let conflictBest
-    let conflictScore = CONFLICT_SIMILARITY_THRESHOLD
-    for (const scope of scopes) {
-      for (const existing of this.#store.list(scope.scope, scope.projectKey)) {
-        if (existing.status !== 'active' && existing.status !== 'candidate') continue
-        if (existing.kind !== record.kind) continue
-        // Same topic is required for automatic folding; different entities with
-        // similar wording must not overwrite each other by similarity alone.
-        if (record.topic !== null && existing.topic !== null && record.topic !== existing.topic) continue
-        // Different named objects with the same kind must not be folded by
-        // wording similarity alone (e.g. service A port vs service B port).
-        if (disjointEntities(record.content, existing.content)) continue
-        const shorter = Math.min(existing.content.length, record.content.length)
-        const longer = Math.max(existing.content.length, record.content.length)
-        if (longer === 0 || shorter / longer < minRatio) continue
-        const score = similarity(existing.content, record.content)
-        if (score >= bestScore) {
-          best = existing
-          bestScore = score
-        } else if (score >= CONFLICT_SIMILARITY_THRESHOLD && conflictBest === undefined && conflictingValues(existing.content, record.content)) {
-          conflictBest = existing
-          conflictScore = score
-        }
+    for (const existing of this.#store.similarRecords(record)) {
+      // Different named objects with the same kind must not be folded by
+      // wording similarity alone (e.g. service A port vs service B port).
+      const shorter = Math.min(existing.content.length, record.content.length)
+      const longer = Math.max(existing.content.length, record.content.length)
+      if (longer === 0 || shorter / longer < minRatio) continue
+      if (disjointEntities(record.content, existing.content)) continue
+      const score = similarity(existing.content, record.content)
+      if (score >= bestScore) {
+        best = existing
+        bestScore = score
+      } else if (score >= CONFLICT_SIMILARITY_THRESHOLD && conflictBest === undefined && conflictingValues(existing.content, record.content)) {
+        conflictBest = existing
       }
     }
     if (best === undefined && conflictBest !== undefined) {
@@ -96,15 +87,30 @@ export class CaptureApplyCoordinator {
         precise.push(refFor(entry, span))
     }
     const grounded = precise.map(ref => ref.excerpt).join(' ')
-    if (precise.length && hasDirectUserSupport(item.content, grounded)) {
-      return { refs: precise, role: 'user', grounded }
+    if (precise.length) {
+      if (hasDirectUserSupport(item.content, grounded)) return { refs: precise, role: 'user', grounded }
+      // A saved decision may have decorated an otherwise exact native quote
+      // with a transport id. Only discard that exact prefix, and only use the
+      // verified quote as the decision. Never infer a different number or id.
+      if (item.kind === 'decision' && item.op === 'ADD' && !item.quoted && precise.length === 1) {
+        const ref = precise[0]
+        const source = candidates.find(e => e.source.id === ref.sourceId).source
+        const offset = sessionBodyOffset(source.text)
+        const marker = source.text.slice(0,offset).trim()
+        const label = /[（(]\s*(?:项目)?(?:代号|编号)\s*[:：]?\s*(DSH-[0-9a-f]{8})\s*[）)]/u.exec(item.content)
+        if (marker && ref.from >= offset && label?.[1] === marker && isOrdinaryDecision({ ...source, text:grounded }) &&
+            hasDirectUserSupport(item.content.replace(label[0],''),grounded)) {
+          return { refs: precise, role: 'user', grounded, marker }
+        }
+      }
     }
     // Older stored results did not request quotes. Use a unique supporting
     // sentence when available, otherwise retain just the message reference.
     let best, span, bestScore = 0
     for (const entry of candidates) {
-      const text = entry.source.text.slice(entry.from, entry.to)
       const direct = isDirectUserSource(entry.source)
+      const start = direct ? Math.max(entry.from,sessionBodyOffset(entry.source.text)) : entry.from
+      const text = entry.source.text.slice(start, entry.to)
       const score = coverage(item.content, text)
       if (!(direct ? hasDirectUserSupport(item.content, text) : hasEvidenceMatch(score)) || score.ratio <= bestScore) continue
       best = entry
@@ -130,7 +136,22 @@ export class CaptureApplyCoordinator {
     const reconciled = reconcileReplacements(root, this.#store, now)
     for (const record of reconciled) this.#index.upsert(record)
     if (items.length === 0) return { applied: 0, rejected: 0 }
-    const all = this.#store.listAll({ includeDeleted: true })
+    const prepared = items.map(extracted => {
+      const evidence = this.#evidenceFor(extracted, entries)
+      // A decision carries the actual words including its cause, conditions and
+      // polarity. A message-level reference alone cannot confirm a decision.
+      const needsOriginal = extracted.kind === 'decision' ||
+        /因为|由于|为了|原因是|because|in order to/iu.test(extracted.content) ||
+        (evidence.grounded && NEGATION_PATTERN.test(evidence.grounded) !== NEGATION_PATTERN.test(extracted.content))
+      const item = needsOriginal && evidence.role === 'user' && evidence.grounded && evidence.grounded.length <= 500
+        ? { ...extracted, content: evidence.grounded } : extracted
+      if (item !== extracted && evidence.marker) {
+        item.tags = (item.tags ?? []).filter(tag => typeof tag === 'string' && !tag.includes(evidence.marker))
+        if (item.topic?.includes(evidence.marker)) item.topic = null
+      }
+      return { item, evidence, needsOriginal, extracted, contentHash:contentHashOf(item.content) }
+    })
+    const all = this.#store.captureChecks(prepared.map(row => row.contentHash))
     const scopeIdOf = (scope, projectKey) => scope === 'global' ? 'global' : `project:${projectKey}`
     const seenByScope = new Map()
     const deletedHashesByScope = new Map()
@@ -170,15 +191,7 @@ export class CaptureApplyCoordinator {
     let applied = 0
     let rejected = 0
     for (let index = 0; index < items.length; index += 1) {
-      const extracted = items[index]
-      const evidence = this.#evidenceFor(extracted, entries)
-      // A decision carries the actual words including its cause, conditions and
-      // polarity. A message-level reference alone cannot confirm a decision.
-      const needsOriginal = extracted.kind === 'decision' ||
-        /因为|由于|为了|原因是|because|in order to/iu.test(extracted.content) ||
-        (evidence.grounded && NEGATION_PATTERN.test(evidence.grounded) !== NEGATION_PATTERN.test(extracted.content))
-      const item = needsOriginal && evidence.role === 'user' && evidence.grounded && evidence.grounded.length <= 500
-        ? { ...extracted, content: evidence.grounded } : extracted
+      const { item, evidence, needsOriginal, extracted, contentHash } = prepared[index]
       const itemKey = `${task.id}:${index}:${contentHashOf(extracted.content)}`
       if (captureKeys.has(itemKey)) continue
       const explicitIds = Array.isArray(item.evidence) ? item.evidence : []
@@ -211,7 +224,6 @@ export class CaptureApplyCoordinator {
       const observedAt = hasKnownUserTime
         ? Math.max(...userTimes)
         : anyTimes.length > 0 ? Math.max(...anyTimes) : now
-      const contentHash = contentHashOf(item.content)
       const deletedAt = deletedHashes.get(contentHash)
       // Forgetting blocks both manual retry and old-source recovery. Only a
       // genuinely newer explicit user source may re-authorize the same content.

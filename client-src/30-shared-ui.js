@@ -193,19 +193,58 @@
       return keys.map((key, i) => h('option', { key, value: key, title: key }, duplicates.has(names[i]) ? key : names[i]))
     }
 
+    // Re-measure translated labels and host font/width changes. The indicator
+    // is a pseudo-element so it never enters the tab order or radio group.
+    function indicatorRef() {
+      let observer
+      return node => {
+        observer?.disconnect()
+        if (!node) return
+        const measure = () => {
+          const button = node.querySelector(':scope > :is([aria-selected=true],[aria-checked=true])')
+          if (!button?.offsetWidth) return
+          node.style.setProperty('--dm-offset', button.offsetLeft + 'px')
+          node.style.setProperty('--dm-width', button.offsetWidth + 'px')
+        }
+        measure()
+        observer = new ResizeObserver(measure)
+        for (const button of node.children) observer.observe(button)
+      }
+    }
+
+    function pulse(node, name) {
+      if (!node || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+      node.classList.remove(name)
+      void node.offsetWidth
+      node.classList.add(name)
+    }
+
     function radioKeys(event) {
-      const delta = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key]
-      if (!delta || event.target.tagName !== 'BUTTON') return
+      if (event.target.tagName !== 'BUTTON') return
       const items = [...event.currentTarget.querySelectorAll(':scope > button:not(:disabled)')]
+      const index = items.indexOf(event.target)
+      const next = { ArrowRight:index+1, ArrowDown:index+1, ArrowLeft:index-1, ArrowUp:index-1, Home:0, End:items.length-1 }[event.key]
+      if (next == null || index < 0) return
       event.preventDefault()
-      const next = items[(items.indexOf(event.target) + delta + items.length) % items.length]
-      next?.focus()
-      next?.click()
+      const target = items[(next + items.length) % items.length]
+      target.focus()
+      target.click()
+    }
+
+    function Saved({ stamp, t }) {
+      const [visible, setVisible] = React.useState(false)
+      React.useEffect(() => {
+        if (!stamp) { setVisible(false); return }
+        setVisible(true)
+        const timer = setTimeout(() => setVisible(false), 1560)
+        return () => clearTimeout(timer)
+      }, [stamp])
+      return h('span',{className:'dm-saved',role:'status','data-visible':visible,'aria-hidden':!visible},stamp ? '✓ ' + t('settings.saved') : null)
     }
 
     // Only the innermost page is visible. The parent stays mounted to keep
     // its query, caret, pagination and trigger available when going back.
-    function Page({ t, title, onClose, busy = false, children, origin }) {
+    function Page({ t, title, stamp, onClose, busy = false, children, origin }) {
       const root = React.useRef(null)
       const back = React.useRef(null)
       const close = React.useRef(null)
@@ -226,6 +265,7 @@
           window.removeEventListener('keydown', escape, true)
           requestAnimationFrame(() => {
             if (previous?.isConnected && previous.getClientRects().length && !previous.closest('[hidden]')) {
+              pulse(previous.closest('.dsh-memory-root'), 'dm-return')
               previous.focus({ preventScroll: true })
               previous.scrollIntoView({ block: 'nearest' })
             }
@@ -233,7 +273,9 @@
         }
       }, [])
       return h('section', { ref: root, className: 'dm-page' },
-        h('button', { className: 'dm-back', type:'button', ref:back, disabled:busy, onClick:()=>close.current() }, h(Chevron, { back:true }), t('ui.back')),
+        h('header',{className:'dsh-memory-header'},
+          h('button', { className: 'dm-back', type:'button', ref:back, disabled:busy, onClick:()=>close.current() }, h(Chevron, { back:true }), t('ui.back')),
+          h(Saved,{stamp,t})),
         title ? h('h2',{className:'dsh-memory-heading'},title) : null, children)
     }
 
@@ -267,11 +309,11 @@
         setQuery('')
         if (item!==selected) onChange({target:{value:item.value}})
       }
-      const long = list || (!chips && options.length>5)
+      const long = list || (!chips && options.length>4)
       const matches=options.filter(item=>!long || [item.label,item.title].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
-      const buttons=h('div',{className:long?'dm-choices':chips?'dm-chips':'dm-seg',role:'radiogroup','aria-label':label,onKeyDown:long?undefined:radioKeys},
+      const buttons=h('div',{className:long?'dm-choices':chips?'dm-chips':'dm-seg',role:'radiogroup',ref:long||chips?undefined:indicatorRef(),'aria-label':label,onKeyDown:radioKeys},
         matches.map(item=>h('button',{key:item.value,type:'button',role:'radio',title:item.title,'aria-label':!long?item.title:undefined,
-          tabIndex:long || !selected || item===selected ? 0 : -1,disabled:disabled||item.disabled,
+          tabIndex:item===(matches.includes(selected)?selected:matches.find(o=>!o.disabled)) ? 0 : -1,disabled:disabled||item.disabled,
           'aria-checked':item===selected,onClick:()=>pick(item)},item.label,long&&item===selected?' ✓':'')))
       if (!long) return buttons
       return h(Drill,{t,title:label,disabled,open,onChange:next=>{setQuery('');setOpen(next)},className:'dm-choice-link'},

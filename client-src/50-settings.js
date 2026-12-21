@@ -46,9 +46,91 @@
       return []
     }
 
+    function NumberControl({ label, value, unit, min, max, error, description, disabled, t, onChange }) {
+      const box = React.useRef(null)
+      const hold = React.useRef(null)
+      const latest = React.useRef(value)
+      latest.current = value
+      const stop = () => {
+        clearTimeout(hold.current?.timer)
+        hold.current = null
+      }
+      React.useEffect(() => {
+        window.addEventListener('blur', stop)
+        return () => { stop(); window.removeEventListener('blur', stop) }
+      }, [])
+      const change = next => {
+        latest.current = next
+        onChange({target:{value:next}})
+      }
+      const step = delta => {
+        const now = Number(latest.current || 0)
+        const next = Math.max(min, Math.min(max, now + delta))
+        if (next === now && latest.current !== '') {
+          pulse(box.current, 'dm-bump')
+          return false
+        }
+        change(String(next))
+        pulse(box.current, 'dm-tick')
+        return true
+      }
+      const button = delta => {
+        const plus = delta > 0
+        return h('button', {
+          type:'button', disabled, 'aria-label':t(plus?'ui.increase':'ui.reduce') + label,
+          'aria-disabled':plus ? Number(value)>=max : value!=='' && Number(value)<=min,
+          onPointerDown: e => {
+            if (!e.isPrimary || e.button !== 0) return
+            e.currentTarget.setPointerCapture(e.pointerId)
+            stop()
+            const press = { repeated:false }
+            hold.current = press
+            const repeat = () => {
+              if (hold.current !== press) return
+              press.repeated = true
+              if (step(delta)) press.timer = setTimeout(repeat, 80)
+            }
+            press.timer = setTimeout(repeat, 380)
+          },
+          onPointerUp: e => {
+            if (!e.isPrimary || !hold.current) return
+            const rect = e.currentTarget.getBoundingClientRect()
+            if (!hold.current.repeated && e.clientX >= rect.left && e.clientX <= rect.right &&
+                e.clientY >= rect.top && e.clientY <= rect.bottom) step(delta)
+            stop()
+          },
+          onPointerCancel:stop,onLostPointerCapture:stop,
+          onClick:e=>{if (e.detail===0) step(delta)},
+        }, h('svg',{width:16,height:16,viewBox:'0 0 16 16','aria-hidden':true,focusable:'false'},
+          h('path',{d:plus?'M4 8h8M8 4v8':'M4 8h8',stroke:'currentColor',strokeWidth:1.25,strokeLinecap:'round'})))
+      }
+      return h('div',{className:'dm-step',ref:box},button(-1),
+        h('span',{className:'dm-step-mid'},
+          h('input',{type:'text',inputMode:'numeric',role:'spinbutton',value,disabled,
+            'aria-valuemin':min,'aria-valuemax':max,'aria-valuenow':value===''?undefined:Number(value),
+            style:{'--digits':Math.max(1,value.length)+'ch'},'aria-label':label,'aria-describedby':description,'aria-invalid':Boolean(error),
+            onKeyDown:e=>{
+              if (e.key==='ArrowUp'||e.key==='ArrowDown') {e.preventDefault();step(e.key==='ArrowUp'?1:-1)}
+              if (e.key==='Home'||e.key==='End') {e.preventDefault();change(String(e.key==='Home'?min:max))}
+            },
+            onChange:e=>{if (/^[0-9]{0,6}$/.test(e.target.value)) change(e.target.value)}}),
+          h('span',{className:'dm-step-unit',lang:unit==='Token'?'en':undefined},unit)),button(1))
+    }
+
     function SettingsCard(props) {
       const { stats, call, t, onSaved, onRebuild, rebuilding, actionBusy, focusRef, group = 'capture' } = props
-      const { guard, sessionStore } = props
+      const { guard, sessionStore, onConfirmed } = props
+      const [saving,setSaving] = React.useState(false)
+      const [blocked,setBlocked] = React.useState(false)
+      const [editingPath,setEditingPath] = React.useState(false)
+      const pending = React.useRef(null)
+      const queuedExit = React.useRef(null)
+      const inFlight = React.useRef(false)
+      const mounted = React.useRef(false)
+      React.useLayoutEffect(()=>{
+        mounted.current=true
+        return ()=>{mounted.current=false;queuedExit.current=null}
+      },[])
       const savedDrafts = settingsDrafts.get(sessionStore) ?? {}
       if (!settingsDrafts.has(sessionStore)) settingsDrafts.set(sessionStore,savedDrafts)
       const [sharing,setSharing] = React.useState(null)
@@ -107,14 +189,22 @@
         const previous = baselineRef.current
         const currentDraft = draftRef.current
         if (previous === null || currentDraft === null) {
-          const prior=savedDrafts[group]
-          applyDraft({...next,...prior?.baseline},{...next,...prior?.draft})
+          // A host-level navigation can interrupt a debounce or an RPC. Recover
+          // outstanding edits visibly, but don't replay them over newer settings.
+          const prior = savedDrafts[group]
+          const restored = {...next,...prior?.draft}
+          if (prior && Object.keys(prior.draft).some(key=>!fieldEqual(key,next[key],restored[key]))) {
+            setBlocked(true)
+            setNoticeArea(group)
+            setNotice(t('settings.state.dirty'))
+          }
+          applyDraft(next,restored)
           return
         }
         const nextBaseline = { ...previous }
         const nextDraft = { ...currentDraft }
         for (const key of Object.keys(next)) {
-          if (fieldEqual(key, currentDraft[key], previous[key])) {
+          if (!inFlight.current && fieldEqual(key, currentDraft[key], previous[key])) {
             nextBaseline[key] = next[key]
             nextDraft[key] = next[key]
           }
@@ -130,7 +220,10 @@
         return left === right
       }
       const updateDraft = (key, value) => {
-        setNotice('')
+        onConfirmed(false)
+        queuedExit.current=null
+        if (!blocked) setNotice('')
+        pending.current = typeof value === 'boolean' ? 0 : 240
         const current = draftRef.current ?? currentDraft
         draftRef.current = { ...current, [key]: value }
         setDraft(draftRef.current)
@@ -142,7 +235,9 @@
       const dirtyFields = baseline === null ? [] : pageKeys.filter(key => !fieldEqual(key, currentDraft[key], baseline[key]))
       const dirty = dirtyFields.length > 0 || repairing
       const discard = () => {
-        if (!baseline || busy) return
+        if (!baseline || busy || inFlight.current) return
+        pending.current=null
+        setBlocked(false)
         delete savedDrafts[group]
         applyDraft(baseline,baseline)
         setFieldErrors({})
@@ -150,12 +245,21 @@
       }
       React.useLayoutEffect(()=>{
         if (baseline) {
+          if (blocked && !dirtyFields.length && !repairing && !inFlight.current) {
+            setBlocked(false)
+            setNotice('')
+          }
           const pick=src=>Object.fromEntries(dirtyFields.map(k=>[k,src[k]]))
-          if (dirtyFields.length) savedDrafts[group]={baseline:pick(baseline),draft:pick(currentDraft)}
+          if (dirtyFields.length) savedDrafts[group]={draft:pick(currentDraft)}
           else delete savedDrafts[group]
         }
-        guard.current=()=>{
+        guard.current=proceed=>{
           if (busy) return false
+          if (inFlight.current || (dirtyFields.length && canSave && !blocked && !repairing && call && !actionBusy)) {
+            queuedExit.current=proceed
+            if (!inFlight.current) void save()
+            return false
+          }
           if (dirtyFields.length && !window.confirm(t('ui.ask'))) return false
           delete savedDrafts[group]
           return true
@@ -170,8 +274,10 @@
       const numbersValid = budgetValid && retentionValid
       const canSave = repairing ? numbersValid : group !== 'capture' || numbersValid
       const save = async () => {
-        if (call === null || busy || actionBusy || !dirty || !canSave) return
-        setBusy(true)
+        if (!call || busy || inFlight.current || actionBusy || !dirty || !canSave) return
+        pending.current=null
+        inFlight.current=true
+        setSaving(true)
         setNoticeArea(group)
         setNotice('')
         setFieldErrors({})
@@ -191,7 +297,10 @@
             if (!repairing) expected[fields[key]] = normalize(key, baseline[key])
           }
           const result = await call('updateSettings', { changes: patch, expected })
+          if (!mounted.current) return
           if (result?.conflict) {
+            queuedExit.current=null
+            setBlocked(true)
             const keyForField = Object.fromEntries(Object.entries(fields).map(([key, field]) => [field, key]))
             const nextBaseline = { ...baselineRef.current }
             for (const conflict of result.conflicts ?? []) {
@@ -215,11 +324,20 @@
             nextBaseline[key] = value
             if (fieldEqual(key, nextDraft[key], submitted[key])) nextDraft[key] = value
           }
-          delete savedDrafts[group]
+          setBlocked(false)
           applyDraft(nextBaseline, nextDraft)
-          setNotice(t('settings.saved'))
-          onSaved()
+          const caughtUp = pageKeys.every(key=>fieldEqual(key,nextDraft[key],nextBaseline[key]))
+          onConfirmed(caughtUp, patch)
+          if (caughtUp) {
+            delete savedDrafts[group]
+            pending.current=null
+            onSaved()
+            queuedExit.current?.()
+            queuedExit.current=null
+          }
         } catch (failure) {
+          queuedExit.current=null
+          setBlocked(true)
           const reason = messageOf(failure)
           const match = /^(obsidianVaultPath|obsidianFolder):\s*(.*)$/u.exec(reason)
           if (match) {
@@ -228,9 +346,20 @@
             setNotice(t('settings.failed', { reason: t(field === 'obsidianVaultPath' ? 'settings.obsidian.pathInvalid' : 'settings.obsidian.folderInvalid') }))
           } else setNotice(t('settings.failed', { reason }))
         } finally {
-          setBusy(false)
+          inFlight.current=false
+          setSaving(false)
         }
       }
+
+      // Coalesce key repeats. Only user edits arm a write. Conflicts, failures
+      // and repairs require an explicit retry, never a polling-driven retry.
+      React.useEffect(()=>{
+        if (!dirty || !canSave || saving || busy || actionBusy || !call || repairing ||
+            blocked || editingPath || pending.current===null) return
+        const timer=setTimeout(save,pending.current)
+        return ()=>clearTimeout(timer)
+      },[currentDraft,dirty,canSave,saving,busy,actionBusy,call,repairing,blocked,editingPath])
+
       const runTransfer = async (area, task) => {
         if (!call || busy) return
         setBusy(true)
@@ -322,18 +451,10 @@
           ref: focusRef?.(focusTarget),
           disabled:busy, onClick: () => onChange(!checked),
         }, h('span', { className: 'dsh-memory-switch-knob' })))
-      const stepIcon = plus => h('svg',{width:16,height:16,viewBox:'0 0 16 16','aria-hidden':true,focusable:'false'},
-        h('path',{d:plus?'M4.5 8h7M8 4.5v7':'M4.5 8h7',stroke:'currentColor',strokeWidth:1.25,strokeLinecap:'round'}))
-      const numberRow = (label, value, unit, min, max, hint, error, onChange) => {
-        const step=delta=>onChange({target:{value:String(Math.max(min,Math.min(max,Math.trunc(Number(value)||0)+delta)))}})
-        return h(SettingRow,{label,hint,error},description=>h('div',{className:'dm-step'},
-          h('button',{type:'button',disabled:busy||Number(value)<=min,'aria-label':t('ui.reduce')+label,onClick:()=>step(-1)},stepIcon(false)),
-          h('span',null,h('input',{type:'text',inputMode:'numeric',value,disabled:busy,style:{width:Math.max(1,value.length)+'ch'},
-            'aria-label':label,'aria-describedby':description,'aria-invalid':Boolean(error),
-            onKeyDown:e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();step(e.key==='ArrowUp'?1:-1)}},
-            onChange:e=>{if(/^[0-9]{0,6}$/.test(e.target.value)) onChange(e)}}),h('span',{className:'dm-step-unit',lang:unit==='Token'?'en':undefined},unit)),
-          h('button',{type:'button',disabled:busy||Number(value)>=max,'aria-label':t('ui.increase')+label,onClick:()=>step(1)},stepIcon(true))))
-      }
+      const numberRow = (label, value, unit, min, max, hint, error, onChange) =>
+        h(SettingRow,{label,hint,error},description=>h(NumberControl,{
+          label,value,unit,min,max,error,description,disabled:busy,t,onChange,
+        }))
       const textRow = (label, value, placeholder, error, maxLength, onChange) => h(SettingRow, { label, error },
         description => h('input', {
           className: 'dsh-memory-settings-input',
@@ -342,6 +463,9 @@
           title: value || undefined,
           placeholder,
           maxLength,disabled:busy,
+          onFocus:()=>setEditingPath(true),
+          onBlur:()=>{pending.current=0;setEditingPath(false)},
+          onKeyDown:e=>{if (e.key==='Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur()},
           'aria-label': label,
           'aria-describedby': description,
           'aria-invalid': Boolean(error),
@@ -372,7 +496,7 @@
             event => updateDraft('retention', event.target.value)),
           switchRow(t('settings.maintenance'), maintenance, value => updateDraft('maintenance', value)),
           h(SettingRow, { label: t('settings.index') },
-            h('button', { type: 'button', className: 'dsh-memory-button', ref: focusRef?.('index'), onClick: onRebuild, disabled: busy || actionBusy },
+            h('button', { type: 'button', className: 'dsh-memory-button', ref: focusRef?.('index'), onClick: onRebuild, disabled: busy || saving || dirty || actionBusy },
               t(rebuilding ? 'actions.rebuilding' : 'actions.rebuild')))))
       const dataSettings = h(React.Fragment, null,
         groupSection('records',
@@ -398,7 +522,7 @@
             event => updateDraft('obsidianFolder', event.target.value)),
           switchRow(t('obsidian.auto'), obsidianAuto, value => updateDraft('obsidianAuto', value), t('obsidian.autoHint'))),
         groupSection('sync',
-          !baseline?.obsidianVault ? h('p',{className:'dsh-memory-muted'},t('ui.notSynced')) : h(ObsidianSyncStatus, { call, t, disabled: busy || dirty }),
+          !baseline?.obsidianVault ? h('p',{className:'dsh-memory-muted'},t('ui.notSynced')) : h(ObsidianSyncStatus, { call, t, disabled: busy || saving || dirty }),
           h(Drill, { t, busy, title:t('sync.manual'), className: 'dsh-memory-manual-sync dsh-memory-disclosure' },
             h('span', { className: 'dsh-memory-disclosure-head' }, t('sync.manual')),
             dirty || !baseline?.obsidianVault ? h('p',{className:'dsh-memory-muted'},t(dirty?'ui.saveFirst':'ui.notSynced')):null,
@@ -406,7 +530,7 @@
               ['export', 'import'].map(direction => h('button', {
                 key: direction, type: 'button', className: 'dsh-memory-button',
                 'aria-label': t('data.' + direction) + ' · ' + t('sync.' + kind),
-                disabled: !call || busy || dirty || !baselineRef.current?.obsidianVault,
+                disabled: !call || busy || saving || dirty || !baselineRef.current?.obsidianVault,
                 onClick: () => transfer(kind, direction),
               }, t('data.' + direction)))))),
             feedbackAt('sync'))))
@@ -418,11 +542,10 @@
         baseline !== null && stats?.maintenance?.backupError && group === 'capture'
           ? h('p', { className: 'dsh-memory-error', role: 'alert' }, stats.maintenance.backupError.message) : null,
         baseline === null ? null : content,
-        baseline === null || group === 'data' ? null : h('div', { className: 'dsh-memory-settings-foot' },
-          feedbackAt(group) ?? h('span',{className:'dsh-memory-settings-state'},t(dirty?'settings.state.dirty':'ui.saveScope')),
-          dirtyFields.length?h('button',{type:'button',className:'dsh-memory-button',disabled:busy,onClick:discard},t('ui.discard')):null,
-          h('button', {
-            type: 'button', className: 'dsh-memory-button dsh-memory-button-primary', onClick: save,
-            disabled: busy || actionBusy || !dirty || !canSave,
-          }, busy ? t('settings.saving') : t('settings.save'))))
+        !baseline || group==='data' || !(repairing || blocked || (dirty && !canSave)) ? null :
+          h('div',{className:'dm-recovery'},
+            feedbackAt(group),
+            dirtyFields.length ? h('button',{type:'button',className:'dsh-memory-button',disabled:busy||saving,onClick:discard},t('ui.discard')) : null,
+            canSave ? h('button',{type:'button',className:'dsh-memory-button dsh-memory-button-primary',onClick:save,
+              disabled:busy||saving||actionBusy||!dirty},t(saving?'settings.saving':'settings.save')) : null))
     }

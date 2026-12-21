@@ -2,6 +2,8 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writevSync } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
+import { Worker } from 'node:worker_threads'
 import { deserialize, serialize } from 'node:v8'
 import { crc32 } from 'node:zlib'
 import { packCacheParts, unpackCache } from './cache-binary.js'
@@ -39,6 +41,65 @@ function graphView(records, metrics) {
   return { total: records.length, records: newestRows(records.slice(), row => hotRecord(row).updatedAt ?? 0, metrics, 1000) }
 }
 
+function encodeCache(store, index, graph, profile, stamp) {
+  const scopes = store.snapshot(), prefixes = capturePrefixes(store.root, stamp, scopes)
+  const packed = packRecords(scopes, index.cacheSnapshot(), graph)
+  const packedProfile = profile.bytes ? profile : { bytes: serialize(profile), nextFutureAt: profile.nextFutureAt }
+  const parts = packCacheParts({ ...packed, profile: packedProfile })
+  const checksum = parts.reduce((value, part) => crc32(part, value), 0)
+  const header = Buffer.from(JSON.stringify({ version: CACHE_VERSION, format: CACHE_FORMAT, v8: process.versions.v8, stamp,
+    prefixes, checksum }))
+  if (header.length > MAX_HEADER_BYTES) throw new Error('startup cache header too large')
+  const size = Buffer.allocUnsafe(4)
+  size.writeUInt32BE(header.length)
+  const padding = Buffer.alloc((8 - (4 + header.length) % 8) % 8)
+  return { parts: [size, header, padding, ...parts], prefixes, profile: packedProfile }
+}
+
+// Never terminate a worker while it owns an authority lock. It may be
+// interrupted during preparation, and cooperatively cancelled during publish.
+const PREPARING = 0, PUBLISHING = 1, CANCELLED = 2
+
+/** The worker may publish only the disposable cache. Do not open, migrate,
+ * quarantine or recover the authority from this thread. */
+export function buildBackgroundCache({ root, stamp, now, previous, phase }) {
+  const store = new MemoryStore({ root, clock: () => now, rejectCorrupt: true })
+  const current = () => Atomics.load(phase, 0) !== CANCELLED && same(stamp, authorityStamp(store))
+  if (new Map(stamp).get('intent') !== null || !current()) return
+  const records = store.listAll()
+  if (!current()) return
+  const index = new MemoryIndex({ accelerateRebuild:true }).rebuild(records)
+  const graph = graphView(records, { rustSorts:0, fallbacks:0 })
+  if (!current()) return
+  const { parts, prefixes, profile } = encodeCache(store, index, graph, prepareProfileView(records, now), stamp)
+  if (!prefixes || !current() || Atomics.compareExchange(phase, 0, PREPARING, PUBLISHING) !== PREPARING) return
+  const checkpoint = publishCache(store, { parts, prefixes }, stamp, previous, phase)
+  if (!checkpoint) return
+  return { checkpoint, profile, total: graph.total, refs: graph.records.map(r =>
+    [r.scope === 'global' ? 'global' : 'project:' + r.projectKey, r.id, r.revision]) }
+}
+
+function publishCache(store, { parts, prefixes }, stamp, previous, phase) {
+  const cacheFile = join(store.root, CACHE_FILE)
+  const current = () => (!phase || Atomics.load(phase, 0) !== CANCELLED) &&
+    same(stamp, authorityStamp(store)) && (previous === undefined || previous === fileStamp(cacheFile))
+  // A disposable cache should not wait on a busy authority writer.
+  const release = acquireFileLock(join(store.root, '.write.lock'), 0)
+  let temp
+  try {
+    if (!current()) return
+    temp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`
+    writeCache(temp, parts)
+    if (!current()) return
+    renameSync(temp, cacheFile)
+    temp = null
+    return { stamp, prefixes, cacheStamp: fileStamp(cacheFile) }
+  } finally {
+    if (temp) try { unlinkSync(temp) } catch {}
+    release()
+  }
+}
+
 function writeCache(file, parts) {
   const fd = openSync(file, 'wx', 0o600)
   try {
@@ -55,15 +116,15 @@ function writeCache(file, parts) {
 }
 
 /** Open fully searchable data; cache failures always fall back to the authority. */
-export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevoke = null }) {
+export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevoke = null, onRecovery = () => {} }) {
   const started = performance.now()
   const store = new MemoryStore({ root, clock, onRecallRevoke }).open()
-  const index = new MemoryIndex({ accelerateRebuild: true })
+  const index = new MemoryIndex({ accelerateRebuild: true, beforeSearch: ensureIndexSize })
   const cacheFile = join(root, CACHE_FILE)
   const metrics = { rustSorts:0, fallbacks:0, cacheHit: false, loadMs: 0, indexMs: 0, indexBackend: null, profileMs: 0, cacheWriteMs: 0,
-    replayedRevisions: 0, replayedBytes: 0 }
+    replayedRevisions: 0, replayedBytes: 0, backgroundBuilds: 0, backgroundWrites: 0, backgroundDiscards: 0 }
   let stamp = authorityStamp(store), profile, graph, profileDirty = false, graphDirty = false, timer = null, profileTimer = null
-  let checkpoint = null
+  let checkpoint = null, hadCache = false
 
   function indexRevision(record) {
     if (record?.status === 'deleted') index.remove(record.id)
@@ -74,6 +135,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
     try {
       const cacheStamp = fileStamp(cacheFile)
       if (cacheStamp === null) return false
+      hadCache = true
       const bytes = readFileSync(cacheFile)
       const headerLength = bytes.readUInt32BE(0)
       if (headerLength < 2 || headerLength > MAX_HEADER_BYTES || headerLength + 4 >= bytes.length) return false
@@ -135,38 +197,60 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
 
   const saveCache = () => {
     const start = performance.now()
-    let temp
     try {
       if (profileDirty || graphDirty || new Map(stamp).get('intent') !== null || !same(stamp, authorityStamp(store))) return false
-      const scopes = store.snapshot(), prefixes = capturePrefixes(root, stamp, scopes)
-      const packed = packRecords(scopes, index.cacheSnapshot(), graph)
-      const packedProfile = profile.bytes ? profile : { bytes: serialize(profile), nextFutureAt: profile.nextFutureAt }
-      const parts = packCacheParts({ ...packed, profile: packedProfile })
-      const checksum = parts.reduce((value, part) => crc32(part, value), 0)
-      const header = Buffer.from(JSON.stringify({ version: CACHE_VERSION, format: CACHE_FORMAT, v8: process.versions.v8, stamp,
-        prefixes, checksum }))
-      if (header.length > MAX_HEADER_BYTES) return false
-      const size = Buffer.allocUnsafe(4)
-      size.writeUInt32BE(header.length)
-      const padding = Buffer.alloc((8 - (4 + header.length) % 8) % 8)
-      // A disposable cache shouldn't wait on a busy authority writer.
-      const release = acquireFileLock(join(root, '.write.lock'), 0)
-      try {
-        if (!same(stamp, authorityStamp(store))) return false
-        temp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`
-        writeCache(temp, [size, header, padding, ...parts])
-        if (!same(stamp, authorityStamp(store))) return false
-        renameSync(temp, cacheFile)
-        temp = null
-        checkpoint = { stamp, prefixes, cacheStamp: fileStamp(cacheFile) }
-        return true
-      } finally { release() }
+      const saved = publishCache(store, encodeCache(store, index, graph, profile, stamp), stamp)
+      if (saved) checkpoint = saved
+      return !!saved
     } catch {
       return false
     } finally {
-      if (temp !== undefined && temp !== null) try { unlinkSync(temp) } catch {}
       metrics.cacheWriteMs = performance.now() - start
     }
+  }
+
+  let cacheJob = null, reschedule = false
+  function refreshLargeCache() {
+    if (cacheJob) { reschedule = true; return }
+    const base = stamp, previous = fileStamp(cacheFile), start = performance.now()
+    const phase = new Int32Array(new SharedArrayBuffer(4))
+    const worker = new Worker(new URL('./cache-worker.js', import.meta.url), {
+      workerData: { root, stamp:base, now:clock(), previous, phase }, execArgv: [],
+    })
+    let published = false
+    cacheJob = { worker, phase }
+    metrics.backgroundBuilds++
+    worker.once('message', ({ checkpoint: saved, profile: prepared, refs, total }) => {
+      if (disposed || base !== stamp) return
+      try {
+        if (fileStamp(cacheFile) !== saved.cacheStamp || !same(base, authorityStamp(store))) return
+      } catch { return }
+      published = true
+      checkpoint = saved
+      metrics.backgroundWrites++
+      metrics.cacheWriteMs = performance.now() - start
+      if (profileDirty) {
+        profile = prepared
+        profileDirty = false
+        armProfile()
+      }
+      if (graphDirty) {
+        // Preserve identity with the live store instead of cloning records.
+        const scopes = store.snapshot()
+        const records = refs.map(([scope, id]) => scopes.get(scope)?.records.get(id))
+        if (records.every((record, i) => record && hotRecord(record).revision === refs[i][2])) {
+          graph = { total, records }
+          graphDirty = false
+        }
+      }
+    })
+    worker.once('error', () => { /* Cache remains optional. Exit releases the slot. */ })
+    worker.once('exit', () => {
+      if (!published) metrics.backgroundDiscards++
+      cacheJob = null
+      if (reschedule && !disposed && timer === null) scheduleCache()
+      reschedule = false
+    })
   }
 
   const scheduleCache = () => {
@@ -179,6 +263,10 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
         if (timer !== null) { clearTimeout(timer); timer = null }
         if (checkpoint?.cacheStamp && checkpoint.cacheStamp === fileStamp(cacheFile) &&
             planCacheAppends(checkpoint, stamp, store.snapshot())) return
+        if (index.size >= 8192 || store.stats().some(scope => scope.records >= 8192 || scope.bytes >= 8 * 1024 * 1024)) {
+          refreshLargeCache()
+          return
+        }
         if (profileDirty || graphDirty) {
           const records = store.listAll()
           if (profileDirty) rebuildProfile(records)
@@ -279,9 +367,94 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
 
   } else {
     rebuild()
-    saveCache()
+    if (saveCache() && hadCache) onRecovery('cache-rebuilt')
   }
   armProfile()
+
+  // Validate a replacement before publishing it. Authority files are never
+  // reconstructed from an index and an inconsistent scan cannot be committed.
+  let nextSizeRetry = 0, nextForcedRepair = 0, nextAudit = 0, indexProblem = false
+  let expectedSize = index.size, disposed = false
+  function ensureIndexSize() {
+    if (index.size === expectedSize || disposed || clock() < nextSizeRetry) return
+    // Back off only a failed check. A later mismatch after a verified repair
+    // is a new fault, even if the two searches arrived in the same tick.
+    nextSizeRetry = clock() + 60_000
+    checkIndex()
+  }
+  async function inspectIndex(ready = () => true, idle = false) {
+    if (idle && clock() < nextAudit) return
+    const interrupted = {state:'interrupted'}
+    if (disposed || !ready()) return interrupted
+    synchronize()
+    const base = stamp
+    let records = 0, scanned = 0, matches = true
+    for (const scope of store.snapshot().values()) {
+      const map = scope.records
+      const entries = map.indexEntries ? map.indexEntries() : map.entries()
+      for (const [id, row] of entries) {
+        if (++scanned % 1024 === 0) {
+          await yieldToHost()
+          if (disposed || !ready() || base !== stamp) return interrupted
+        }
+        if (typeof row !== 'number' && hotRecord(row).status === 'deleted') continue
+        records++
+        if (!index.matchesEntry(id, row, map.resolve)) matches = false
+      }
+    }
+    if (disposed || !ready() || base !== stamp || !same(base, authorityStamp(store))) return interrupted
+    nextAudit = clock() + 30 * 60_000
+    if (store.stats().some(s => s.corrupt)) {
+      indexProblem = true
+      return {state:'blocked', records, indexed:index.size}
+    }
+    if (matches && index.size === records) {
+      indexProblem = false
+      expectedSize = records
+      nextSizeRetry = 0
+      return {state:'ready', records, indexed:index.size}
+    }
+    return checkIndex()
+  }
+  function checkIndex({ force = false } = {}) {
+    indexProblem = true
+    synchronize()
+    const records = store.listAll()
+    const valid = () => !store.stats().some(s => s.corrupt) && same(stamp, authorityStamp(store))
+    const result = state => ({ state, records:records.length, indexed:index.size })
+    if (!valid()) return result('blocked')
+    if (!force && index.matchesRecords(records)) {
+      expectedSize = index.size
+      nextSizeRetry = 0
+      indexProblem = false
+      return result('ready')
+    }
+    const replacement = new MemoryIndex({ accelerateRebuild:true }).rebuild(records)
+    if (!replacement.matchesRecords(records)) return result('blocked')
+    const snapshot = replacement.cacheSnapshot()
+    if (!valid()) return result('blocked')
+    index.restore(snapshot)
+    expectedSize = index.size
+    nextSizeRetry = 0
+    checkpoint = null
+    scheduleCache()
+    indexProblem = false
+    onRecovery('index-rebuilt')
+    return result('repaired')
+  }
+  function search(...args) {
+    const fallbacks = index.queryMetrics.fallbacks
+    try {
+      const result = index.search(...args)
+      if (index.queryMetrics.fallbacks > fallbacks) onRecovery('rust-fallback')
+      return result
+    } catch (error) {
+      if (clock() < nextForcedRepair || clock() < nextSizeRetry) throw error
+      nextForcedRepair = clock() + 60_000
+      if (checkIndex({ force:true }).state !== 'repaired') throw error
+      return index.search(...args)
+    }
+  }
 
   store.setLifecycle({
     beforeWrite: synchronize,
@@ -297,6 +470,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
             next.status !== record.status || next.topic !== record.topic || JSON.stringify(next.tags) !== JSON.stringify(record.tags)) index.upsert(next)
         }
         for (const [id, record] of current) if (!previous.has(id)) index.upsert(record)
+        expectedSize = index.size
         profileDirty = true
         graphDirty = true
         return
@@ -317,12 +491,17 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
           profileDirty = true
         }
       }
+      expectedSize = index.size
       scheduleCache()
     },
   })
 
   metrics.readyMs = performance.now() - started
-  return { store, index, metrics, synchronize,
+  return { store, index, metrics, synchronize, search, checkIndex, inspectIndex, indexProblem: () => indexProblem,
+    auditGuard() {
+      const base = stamp
+      return () => !disposed && base === stamp && same(base,authorityStamp(store))
+    },
     refreshScope(scope, projectKey = null) { return store.refreshScope(scope, projectKey) },
     graph() { return currentGraph() },
     profile(limit, now = clock()) {
@@ -330,6 +509,14 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
       if (advanced !== profile) { profile = advanced; armProfile(); scheduleCache() }
       return profileViewResult(profile, { limit, now })
     },
-    dispose() { if (timer !== null) clearTimeout(timer); if (profileTimer !== null) clearTimeout(profileTimer); store.setLifecycle() },
+    dispose() {
+      disposed = true
+      if (timer !== null) clearTimeout(timer)
+      if (profileTimer !== null) clearTimeout(profileTimer)
+      if (cacheJob && Atomics.exchange(cacheJob.phase, 0, CANCELLED) === PREPARING) {
+        void cacheJob.worker.terminate()
+      }
+      store.setLifecycle()
+    },
   }
 }

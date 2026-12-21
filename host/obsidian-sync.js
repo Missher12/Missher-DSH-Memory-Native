@@ -10,7 +10,7 @@ import { hasKnowledgeLink, knowledgeAuthority, knowledgeLineageAllowed, withKnow
 import { buildRecord, nextRevision, MEMORY_KINDS, MEMORY_STATUSES, isValidMemoryId } from './records.js'
 import { isValidProjectKey } from './paths.js'
 import { isGeneratedReadingPage, READING_DIRECTORIES, refreshReadingPages } from './obsidian-reading.js'
-import { atomicWritePrivate } from './persistence.js'
+import { atomicWritePrivate, deferOnBusyWriter } from './persistence.js'
 import { hasObsidianSourceFolder, memoryNoteDigests, OBSIDIAN_SOURCE_FOLDER, obsidianSyncStateFile,
   readExportedKnowledge, readPurgedNoteDigests } from './obsidian-note.js'
 import { conflictCopyName, findManagedCopies, managedHistoryName, recoverManagedCleanup, removeManagedCopies } from './obsidian-artifacts.js'
@@ -96,9 +96,15 @@ function memoryInput(text, parsed = parseMemoryNote(text)) {
   return { ...built.record, status: d.status }
 }
 
+const retryableSync = error => ['EBUSY','ETXTBSY','EAGAIN','EMFILE','ENFILE','EINTR','ESTALE','memory-lock-in-use'].includes(error?.code)
+
 export class ObsidianSync {
-  constructor({ root, store, index, getConfig, synchronize = () => {}, onKnowledgeChange = () => {}, watcherFactory = watch, onReconcileQueued = () => {} }) {
+  constructor({ root, store, index, getConfig, synchronize = () => {}, onKnowledgeChange = () => {}, watcherFactory = watch,
+    onReconcileQueued = () => {}, onRecovery = () => {}, retryDelayMs = 1500 }) {
     Object.assign(this, { root, store, index, getConfig, synchronize, onKnowledgeChange, watcherFactory, onReconcileQueued })
+    this.onRecovery = onRecovery
+    this.retryDelayMs = retryDelayMs
+    this.retryTimer = null; this.retryAt = null; this.retryCount = 0
     this.timer = null; this.busy = null; this.stopped = false; this.disposed = false
     this.state = null; this.target = null; this.files = new Map(); this.records = new WeakMap()
     this.last = { at: null, exported: 0, imported: 0, conflicts: [], errors: [] }
@@ -111,6 +117,7 @@ export class ObsidianSync {
   }
   status() {
     return { enabled: this.getConfig()?.autoSync === true, running: this.busy !== null,
+      retryAt: this.retryAt,
       pendingFiles: this.changedFiles.size + this.changedRecordIds.size, fullScanPending: this.fullScanRequested || this.queue.some(item => item.request.fullScan),
       lastFullScanAt: this.lastFullScanAt, watcherErrors: this.watcherErrors, watchersReady: this.watchedTarget !== null,
       ...this.last, conflicts: this.#visibleConflicts(this.last.conflicts) }
@@ -295,7 +302,7 @@ export class ObsidianSync {
     this.readingCheck.unref?.()
   }
   #scheduleWatcherRun() {
-    if (this.disposed || this.changeTimer) return
+    if (this.disposed || this.changeTimer || this.retryTimer) return
     this.changeTimer = setTimeout(() => {
       this.changeTimer = null
       if (this.disposed || this.stopped || this.getConfig()?.autoSync !== true) return
@@ -326,6 +333,7 @@ export class ObsidianSync {
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    this.#resetRetry()
     this.stopped = true; clearTimeout(this.timer); clearTimeout(this.changeTimer); clearTimeout(this.selfWriteTimer)
     this.#closeWatchers()
     this.selfWrites.clear(); this.selfDirectoryEvents.clear()
@@ -335,6 +343,7 @@ export class ObsidianSync {
   configurationChanged() {
     if (this.disposed) return Promise.resolve(this.status())
     this.#closeWatchers()
+    this.#resetRetry()
     this.fullScanRequested = true
     clearTimeout(this.changeTimer)
     this.changeTimer = null
@@ -374,7 +383,37 @@ export class ObsidianSync {
     this.#drain()
     return promise
   }
+  #resetRetry() {
+    clearTimeout(this.retryTimer)
+    this.retryTimer = null; this.retryAt = null; this.retryCount = 0
+  }
+  #retry(request, destination) {
+    const config = this.getConfig()
+    if (this.disposed || this.stopped || typeof request.key === 'string' || !request.automatic ||
+        !config?.autoSync || !config.vaultPath || config.vaultPath !== destination.vaultPath || config.folder !== destination.folder) return
+    // Re-read fresh data and run normal conflict checks. Never replay a
+    // resolution token, a pending write or the contents of a prior snapshot.
+    this.fullScanRequested ||= request.fullScan
+    for (const file of request.files) this.changedFiles.add(file)
+    for (const id of request.recordIds) this.changedRecordIds.add(id)
+    for (const id of request.purgedRecordIds) this.purgedRecordIds.add(id)
+    if (this.retryTimer || this.retryCount >= 5) return
+    clearTimeout(this.changeTimer)
+    this.changeTimer = null
+    const wait = Math.min(60_000, this.retryDelayMs * 2 ** this.retryCount++)
+    this.retryAt = Date.now() + wait
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null; this.retryAt = null
+      const current = this.getConfig()
+      if (this.disposed || this.stopped || !current?.autoSync || current.vaultPath !== destination.vaultPath ||
+          current.folder !== destination.folder) return
+      void this.run({ automatic:true, fullScan:this.fullScanRequested, files:this.changedFiles,
+        recordIds:this.changedRecordIds, purgedRecordIds:this.purgedRecordIds }).catch(() => {})
+    }, wait)
+    this.retryTimer.unref?.()
+  }
   #start(request) {
+    const destination = { ...this.getConfig() }
     if (request.fullScan) {
       this.changedFiles.clear(); this.changedRecordIds.clear(); this.purgedRecordIds.clear()
     } else {
@@ -383,8 +422,17 @@ export class ObsidianSync {
       for (const id of request.purgedRecordIds) this.purgedRecordIds.delete(id)
     }
     if (request.fullScan) this.fullScanRequested = false
-    const running = this.reconcile(request).catch(error => {
+    const running = this.reconcile(request).then(result => {
+      if (result?.errors?.some(row => row.retryable)) this.#retry(request, destination)
+      else if (this.retryCount && !result?.errors?.length && !result?.conflicts?.length &&
+          !this.fullScanRequested && !this.changedFiles.size && !this.changedRecordIds.size && !this.purgedRecordIds.size) {
+        this.#resetRetry()
+        this.onRecovery('obsidian-restored')
+      }
+      return result
+    }).catch(error => {
       this.last = { ...this.last, at: Date.now(), errors: [{ file: '', message: error.message }] }
+      if (retryableSync(error)) this.#retry(request, destination)
       throw error
     }).finally(() => {
       if (this.busy === running) this.busy = null
@@ -542,8 +590,10 @@ export class ObsidianSync {
     const stateFile = obsidianSyncStateFile(this.root, dir)
     return serializeReconcile(stateFile, this.onReconcileQueued, () => {
       if (this.disposed) return this.last
-      return this.#reconcile(options, config, dir, stateFile,
+      const run = () => this.#reconcile(options, config, dir, stateFile,
         { resolution, fullScan, changedFiles, changedRecordIds, purgedRecordIds })
+      return options.automatic && !options.manual && !resolution
+        ? deferOnBusyWriter(join(this.store.root, '.write.lock'), run) : run()
     })
   }
 
@@ -719,7 +769,7 @@ export class ObsidianSync {
         pairs.set(key, { key, id: input.id, record, file, kind: 'memory', input, diskText: text })
       } catch (e) {
         for (const [key, pair] of pairs) if (pair.file === file) blocked.add(key)
-        result.errors.push({ file, message: e.message })
+        result.errors.push({ file, message: e.message, ...(retryableSync(e) ? { retryable:true } : {}) })
       }
     }
     const localKnowledgeFiles = fullScan ? await names(knowledgeRoot) : []
@@ -887,7 +937,7 @@ export class ObsidianSync {
         await savePair(pair, lv === null ? null : hash(lv), rv === null ? null : hash(rv), left, right, links, generated, savedRecord)
       } catch (e) {
         if (resolution?.key === pair.key) throw e
-        result.errors.push({ file: pair.file, message: e.message })
+        result.errors.push({ file: pair.file, message: e.message, ...(retryableSync(e) ? { retryable:true } : {}) })
       }
     }
     if (resolution && !resolved) throw new Error('冲突内容已变化或已经解决')

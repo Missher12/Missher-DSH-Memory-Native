@@ -124,3 +124,75 @@ test('provider usage is kept separate and missing values stay null', (t) => {
   assert.equal(missing.totals.extractProviderInputTokens, null)
   assert.equal(missing.totals.extractProviderTotalTokens, null)
 })
+
+test('background usage preserves order across concurrent flushes and never stalls the caller on a file write', async t => {
+  const { createUsageWriter } = await import('../host/usage-log.js')
+  const { existsSync } = await import('node:fs')
+  const root = setup(t)
+  const writer = createUsageWriter(root)
+  const file = join(root, USAGE_FILE)
+  const expected = []
+  for (let i = 0; i < 409; i++) {
+    const input = { at: NOW + i, kind:i % 2 === 0 ? 'inject' : 'extract', tokens:i, query:'private words' }
+    writer.append(input)
+    input.tokens = 99111
+    expected.push(i)
+    if (i === 2) assert.equal(existsSync(file), false)
+    if (i % 37 === 4) void writer.flush()
+  }
+  await Promise.all([writer.flush(),writer.flush()])
+  const text = readFileSync(file, 'utf8')
+  assert.doesNotMatch(text, /private words|99111/)
+  assert.deepEqual(text.trim().split('\n').map(line => JSON.parse(line).tokens), expected)
+  const totals = readUsage(root,{now:NOW+410}).totals
+  assert.equal(totals.injectCalls+totals.extractCalls, expected.length)
+  assert.equal(totals.injectTokens+totals.extractTokens, expected.reduce((a,b)=>a+b))
+})
+
+test('background usage does not follow a redirected log and resumes after a local write failure', async t => {
+  const { createUsageWriter } = await import('../host/usage-log.js')
+  const { symlinkSync, unlinkSync } = await import('node:fs')
+  const root = setup(t), outside = join(setup(t),'outside'), log = join(root,USAGE_FILE)
+  writeFileSync(outside, 'private\n')
+  symlinkSync(outside,log)
+  const writer = createUsageWriter(root)
+  writer.append({at:NOW,kind:'inject',tokens:333})
+  await writer.flush()
+  assert.equal(readFileSync(outside, 'utf8'),'private\n')
+  unlinkSync(log)
+  writer.append({at:NOW,kind:'inject',tokens:111})
+  await writer.flush()
+  assert.equal(readUsage(root,{now:NOW}).totals.injectTokens,111)
+})
+
+test('background usage compacts oversized history without truncating the new batch', async t => {
+  const { createUsageWriter, USAGE_MAX_BYTES } = await import('../host/usage-log.js')
+  const root=setup(t), log=join(root,USAGE_FILE)
+  const row=JSON.stringify({at:NOW,kind:'inject',tokens:7,items:123,budget:2313})+'\n'
+  writeFileSync(log,row.repeat(Math.ceil(USAGE_MAX_BYTES/row.length)+100))
+  const writer=createUsageWriter(root)
+  for(let n=0;n<12;n++) writer.append({at:NOW,kind:'inject',tokens:n})
+  await writer.flush()
+  const totals=readUsage(root,{now:NOW}).totals
+  assert.equal(totals.injectCalls,USAGE_KEEP_LINES+12)
+  assert.equal(totals.injectTokens,USAGE_KEEP_LINES*7+66)
+})
+
+test('property: replaying a saved local result never adds a model call or counts its tokens twice',t=>{
+  const root=setup(t)
+  const row={kind:'extract',at:NOW,tokens:710,items:1,calls:1,usage:{inputTokens:720,outputTokens:32,totalTokens:752}}
+  appendUsage(root,{...row,applied:0})
+  for(let i=0;i<5;i++)appendFileSync(join(root,USAGE_FILE),JSON.stringify({
+    at:NOW+i,kind:'extract',tokens:710,calls:0,items:1,applied:i===0?1:0,providerTotalTokens:752
+  })+'\n')
+  appendUsage(root,{...row,calls:0,applied:0})
+  const {totals}=readUsage(root,{now:NOW+20})
+  assert.equal(totals.extractCalls,1)
+  assert.equal(totals.extractTokens,710)
+  assert.equal(totals.extractProviderCalls,1)
+  assert.equal(totals.extractProviderTotalTokens,752)
+  assert.equal(totals.extractApplied,1)
+  const last=JSON.parse(readFileSync(join(root,USAGE_FILE),'utf8').trim().split('\n').at(-1))
+  assert.equal(last.tokens,0)
+  assert.equal(last.providerTotalTokens,undefined)
+})

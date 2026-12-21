@@ -13,28 +13,36 @@ function estimateVisibleMessage(message) {
   return tokens
 }
 
-export async function modelWindowFor(ctx, selection, context, signal) {
-  if (sameRoute(context, selection) && positive(context.contextWindow)) return context.contextWindow
-  const llm = ctx.get('llm')
+export function requestContextOf(session) {
+  try { return session?.requestContext?.() } catch { return null }
+}
+
+export async function modelInfoFor(llm, selection, signal) {
   if (typeof llm?.resolveModelInfo !== 'function') return null
-  const timeout = AbortSignal.timeout(750)
-  const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const timeout = new AbortController()
+  const bounded = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
   if (bounded.aborted) return null
+  const timer = setTimeout(() => timeout.abort(), 750)
   try {
-    const info = await Promise.race([
-      llm.resolveModelInfo(selection.provider, selection.model, bounded),
+    return await Promise.race([
       new Promise(resolve => bounded.addEventListener('abort', () => resolve(null), { once: true })),
+      llm.resolveModelInfo(selection.provider, selection.model, bounded),
     ])
-    return positive(info?.context?.contextWindow) ? info.context.contextWindow : null
   } catch {
     return null
-  }
+  } finally { clearTimeout(timer) }
+}
+
+export async function modelWindowFor(ctx, selection, context, signal) {
+  if (sameRoute(context, selection) && positive(context.contextWindow)) return context.contextWindow
+  const info = await modelInfoFor(ctx.get('llm'), selection, signal)
+  return positive(info?.context?.contextWindow) ? info.context.contextWindow : null
 }
 
 /** Limit memories using the current route and the host's model-visible surface. */
 export async function memoryBudgetFor(ctx, { agent, session, selection, messages, maxTokens, signal }) {
   if (typeof selection?.provider !== 'string' || typeof selection.model !== 'string') return maxTokens
-  const window = await modelWindowFor(ctx, selection, session.requestContext?.(), signal)
+  const window = await modelWindowFor(ctx, selection, requestContextOf(session), signal)
   if (window === null) return maxTokens
 
   const header = session.requestHeader?.()

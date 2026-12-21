@@ -2,6 +2,19 @@
 
 import { sourceSentenceBreaks } from './sentences.js'
 
+/** The session RPC client prepends a short correlation id on its own line.
+ * Only project it out of model/search inputs. Keep native text and offsets,
+ * and keep identifiers which are themselves the subject of the message. */
+export function sessionBodyOffset(text) {
+  if (!text?.startsWith('DSH-')) return 0
+  const prefix = /^(DSH-[0-9a-f]{8})\r?\n/u.exec(text)
+  if (!prefix) return 0
+  const body = text.slice(prefix[0].length)
+  if (body.trim().length < 6 || body.includes(prefix[1]) || body.startsWith('DSH-') ||
+      /(?:上面|上述|上方|上一行|首行|第一行|此|这(?:个|条)?)的?(?:项目)?(?:号|编号|代号|标识|工单|代码|ID|标签)|(?:the above|this) (?:code|id|identifier|ticket|tag)|first line/iu.test(body)) return 0
+  return prefix[0].length
+}
+
 const SAVE_ACTION = String.raw`(?:保存|记录|提炼|写入|记入)(?:\s*(?:或|和|并且?|、)\s*(?:保存|记录|提炼|写入|记入))*`
 const TURN_SCOPE = '(?:这次|这一?轮|本次|本轮|当前|此次|这段|这条)'
 const CURRENT_NO_SAVE_PATTERN = new RegExp(
@@ -92,7 +105,8 @@ function removeQuestionEnding(clause) {
 
 /** Extract search text while retaining control intent for other host stages. */
 export function analyzeUserMessageControls(value) {
-  const text = String(value ?? '')
+  const raw = String(value ?? '')
+  const text = raw.slice(sessionBodyOffset(raw))
   const boundaries = [...sourceSentenceBreaks(text), ...text.matchAll(/[，,；;]/gu)]
     .sort((left, right) => left.index - right.index)
   const clauses = []
@@ -109,7 +123,7 @@ export function analyzeUserMessageControls(value) {
   return {
     questionText: retrieval.join('，'),
     retrievalQuery: retrieval.map(removeQuestionEnding).filter(Boolean).join('，'),
-    noSaveDirective: hasNoSaveDirective(text),
+    noSaveDirective: hasNoSaveDirective(text) || (text !== raw && hasNoSaveDirective(raw)),
     memoryOnlyDirective: clauses.some(clause => MEMORY_ONLY_CONTROL_PATTERN.test(clause.trim()) || ENGLISH_MEMORY_ONLY.test(clause.trim())),
   }
 }
@@ -123,7 +137,8 @@ export function isBareRemember(value) {
 
 /** A direct command with explicit content, rather than a mention of the command. */
 export function explicitRememberText(value) {
-  const text = String(value ?? '').trim()
+  const raw = String(value ?? '')
+  const text = raw.slice(sessionBodyOffset(raw)).trim()
   const command = REMEMBER_COMMAND.exec(text)
   if (!command) return null
   const rest = text.slice(command[0].length).replace(/^(?:这(?:个|些|点|件事|条))?(?=\s*[:：,，])/u, '')

@@ -45,8 +45,10 @@
       try {
         if (value === '') localStorage.removeItem(PALETTE_KEY)
         else localStorage.setItem(PALETTE_KEY, value)
+        return true
       } catch {
-        // Colour is a cosmetic preference; storage may be unavailable.
+        // Still let this view preview the colour if storage is unavailable.
+        return false
       }
     }
 
@@ -133,10 +135,16 @@
       const counts = ['total', 'active', 'candidate', 'projects']
       return h('section',{className:'dm-metrics','aria-label':t('ui.all')},
         h('dl', { className: 'dsh-memory-activity-totals' },
-        counts.map(key =>
-          h('div', { key, 'data-metric': key },
-            h('dt', null, t('stats.' + key)),
-            h('dd', null, (stats[key] ?? 0).toLocaleString(locale || undefined))))))
+          counts.map(key => {
+            const value = stats[key] ?? 0
+            const full = value.toLocaleString(locale || undefined)
+            const unit = t(key === 'projects' ? 'stats.projectUnit' : 'stats.memoryUnit')
+            return h('div', { key, 'data-metric': key },
+              h('dt', null, t('stats.' + key)),
+              h('dd', { title:full, 'aria-label':full + unit },
+                full.length > 6 ? compactNumber(value,locale) : full,
+                unit ? h('span',{className:'dm-unit'},unit) : null))
+          })))
     }
 
     function ActivityHeading({ title, value, warning = false }) {
@@ -221,10 +229,10 @@
           title:current ? t('activity.'+current.key) : color, onClick:()=>setOpen(true) },
           h('span', { className:'dm-bars', 'aria-hidden':true }, h('i'),h('i'),h('i')), label),
         open ? h('div',{className:'dm-seg dm-palette',role:'radiogroup','aria-label':label,onKeyDown:move},
-          PALETTE_PRESETS.map(({value,key})=>h('button',{key,type:'button',role:'radio',
+          PALETTE_PRESETS.map(({value,key},index)=>h('button',{key,type:'button',role:'radio',
             'aria-label':t('activity.'+key),title:t('activity.'+key),'aria-checked':value===color,
             tabIndex:value===color ? 0 : -1,onClick:()=>choose(value)},
-            h('i',{style:{background:value||'var(--memory-accent)'}}))),
+            h('i',{style:{'--dm-order':index,background:value||'var(--memory-accent)'}}))),
           h('span',{className:'dm-divider','aria-hidden':true}),
           h('label',{className:'dm-custom','data-selected':!current,title:t('activity.customColor')},
             icon('M3 8h10M8 3v10'),
@@ -266,8 +274,8 @@
       return h('section', { className: 'dsh-memory-activity', 'aria-label': t('activity.title'), style: { '--dsh-memory-particle-color': color || 'var(--memory-accent)' } },
         h('div', { className: 'dsh-memory-activity-head', 'data-wide-labels': t('activity.title').length > 6 },
           h('h3', { className:'dsh-memory-activity-title' }, t('activity.title')),
-          h(PalettePicker, { color, onColor: (next) => { setColor(next); writePalette(next) }, t }),
-          h('div', { className: 'dm-seg dm-period',onKeyDown:radioKeys, role: 'radiogroup', 'aria-label': t('activity.title') },
+          h(PalettePicker, { color, onColor: (next) => { setColor(next); props.onPreference?.(writePalette(next)) }, t }),
+          h('div', { className: 'dm-seg dm-period',ref:indicatorRef(),onKeyDown:radioKeys, role: 'radiogroup', 'aria-label': t('activity.title') },
             HEAT_MODES.map((item) => h('button', {
               key: item,
               type: 'button',
@@ -292,7 +300,7 @@
             h('div', { className: 'dsh-memory-heat-months' },
               labels.map((label) => h('span', { key: label.week, style: { gridColumn: String(Math.max(3,Math.min(51,label.week + 1))) } }, label.text))),
             h('div',{className:'dm-heat-caption'},
-              h('span',{className:'dsh-memory-muted'},hovered || summary),
+              h('span',{key:hovered||'summary',className:'dsh-memory-muted'},hovered || summary),
               h('span',{className:'dm-legend','aria-hidden':true},t('activity.less'),
                 [0,1,2,3,4].map(level=>h('i',{className:'dsh-memory-heat-cell', key:level,'data-level':level})),
                 t('activity.more')))))
@@ -336,6 +344,9 @@
       }
       const stateKey = { 'not-needed': 'local', completed: 'completed', partial: 'partial', failed: 'failed', unknown: 'unknown', 'budget-exhausted': 'budget' }[report.completionState] ?? 'notSent'
       const sent = ['completed', 'unknown', 'requested'].includes(report.providerState)
+      const explain = code => typeof code === 'string' && Object.hasOwn(DICTIONARIES.zh,'check.'+code) ? t('check.'+code) : null
+      const explanation = explain(report.reasonCode) ?? report.reason ??
+        (report.providerState === 'not-sent' && report.deferred?.length ? t('check.legacy') : null)
       const tokens = report.usage?.totalTokens
       const warning = report.outcome === 'aborted' || ['partial', 'failed', 'unknown', 'budget'].includes(stateKey)
       const status = report.outcome === 'aborted' ? 'recall.answer.aborted' : warning ? 'recall.' + stateKey :
@@ -398,16 +409,18 @@
             h('span', { className: 'dsh-memory-muted', 'data-result': state }, t('ins.' + state))),
           h('div', { className: 'dsh-memory-activity-details' },
             h('p', { className: 'dsh-memory-muted' }, [t('ins.hit', { count: hits }), t('ins.added', { count: injected.length }), t(reason)].join(' · ')),
+            explain(question.selectionReason) ? h('p', {className:'dsh-memory-muted'},explain(question.selectionReason)) : null,
             detailSections)))
       }
       return h(ReceiptBrowser, { report, usage, t, locale, warning, status: status && t(status), renderQuestion },
         h('p', { className: 'dsh-memory-brief-meta' },
           report.projectKey ? h('span', { title: report.projectKey }, projectName(report.projectKey, t)) : null,
-          h('span', null, t(stateKey === 'completed' ? 'recall.completed' : sent ? 'ins.sent' : 'ins.noCall')),
+          h('span', null, t(stateKey === 'local' ? 'recall.local' : stateKey === 'completed' ? 'recall.completed' : sent ? 'ins.sent' : 'ins.noCall')),
           sent && report.provider?.model ? h('span', null, report.provider.model) : null,
           sent ? h('span', null, Number.isFinite(tokens) ? t('recall.usage', { tokens: String(tokens) }) : t('recall.usageUnknown')) : null),
         error ? h('p', { role: 'alert', className: 'dsh-memory-error-text' }, error) : null,
-        report.reason ? h('p', { className: 'dsh-memory-muted' }, report.reason) : null,
+        explanation ? h('p', { className: 'dsh-memory-muted' }, explanation) : null,
+        report.someUsageMissing && explain(report.reasonCode) ? h('p',{ className:'dsh-memory-muted' },t('check.someUsageMissing')) : null,
         report.localDeepRecall ? h('p', { className: 'dsh-memory-muted' }, t('recall.localDeepUsage', {
           count: String(report.localDeepRecall.queries.length),
           tokens: report.localDeepRecall.tokens.toLocaleString(locale || undefined),

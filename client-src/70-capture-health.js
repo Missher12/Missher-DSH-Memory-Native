@@ -46,12 +46,13 @@
       const retryCapture = async task => {
         if (!call || retrying || !task.recovery.eligible) return
         const confirmUnknown=task.recovery.requiresConfirmation===true
-        const question=t(confirmUnknown?'settings.captureUnknownConfirm':'ui.retryAsk')
+        const localOnly=task.recovery.localOnly===true
+        const question=t(localOnly?'settings.localAsk':confirmUnknown?'settings.captureUnknownConfirm':'ui.retryAsk')
         if (!window.confirm(t('activity.queue.'+task.status,{count:1})+' · '+task.id+'\n'+question)) return
         setRetrying(true)
         setNotice('')
         try {
-          await call('captureRetry',{taskId:task.id,confirmUnknown,expectedRevision:task.revision})
+          await call('captureRetry',{taskId:task.id,confirmUnknown,expectedRevision:task.revision,...(localOnly?{localOnly}:{})})
           setNotice(t('settings.captureRetried'))
           await onSaved()
         } catch (failure) {
@@ -87,8 +88,9 @@
             h('strong',null,t('activity.queue.'+state,{count:1}),' · ',t('ui.task',{part:task.segmentIndex==null?'—':(task.segmentIndex+1)+'/'+task.total,tries:task.attempts})),
             h('p',null,(stopped?task.recovery?.reason:task.reason)||task.recovery?.reason||t('settings.captureNoReason')),
             h('p',{className:'dsh-memory-muted'},ref),
-            canRetry?h('div',{className:'dsh-memory-pair'},t('settings.captureRetryCost'),
-              h('button',{type:'button',className:'dsh-memory-button',disabled:retrying,onClick:()=>retryCapture(task)},t('ui.retry'))):null)
+            canRetry?h('div',{className:'dsh-memory-pair'},t(task.recovery.localOnly?'settings.localCost':'settings.captureRetryCost'),
+              h('button',{type:'button',className:'dsh-memory-button',disabled:retrying,onClick:()=>retryCapture(task)},
+                t(task.recovery.localOnly?'settings.localRetry':'ui.retry'))):null)
         })), h(InsightPages,{offset:start,size:10,total:tasks.length,setOffset,t}))
     }
 
@@ -123,7 +125,82 @@
       'obsidian-failed': 'sync', 'settings-invalid': 'capture', 'settings-unreadable': 'capture',
     }
 
-    function HealthStatus({ health, t, onNavigate, semanticAvailable }) {
+    function ReceiptRows({ checked, t, locale, run, working, failed }) {
+      const [offset,setOffset] = React.useState(0)
+      const rows = checked?.details ?? []
+      const size = 8
+      const start = offset < rows.length ? offset : 0
+      const total = checked ? checked.unknown + checked.partial + checked.failed : 0
+      const note = text => h('p',{className:'dsh-memory-muted'},text)
+      return h('div',{className:'dm-group dm-receipt-list'},
+        !checked ? h(SettingRow,{label:t('health.inspectTitle'),hint:t('health.inspectHint')},
+          h('button',{type:'button',className:'dsh-memory-button',onClick:run,disabled:working},
+            t(working?'health.inspecting':'health.inspect'))) : null,
+        failed ? h('p',{role:'alert',className:'dsh-memory-error-text'},t('health.inspectError')) : null,
+        ...rows.slice(start,start+size).map((row,i) =>
+          h('div',{key:start+i,className:'dm-audit-result'},
+            h('span',{className:'dsh-memory-settings-label'},
+              [t('health.batch.'+row.state),row.slots ? t('health.batch.slots',{count:row.slots}) : null].filter(Boolean).join(' · ')),
+            note(row.at ? formatTime(row.at,locale) : t('health.batch.undated')),
+            h('p',null,row.unreadable ? t('check.receipt-unreadable') :
+              row.state==='unknown' ? t('health.batch.noReceipt') :
+              row.state==='partial' ? t('health.batch.proof',row) : t('health.batch.noProof')))),
+        total > rows.length ? note(t('health.batch.latest',{count:rows.length,total})) : null,
+        h(InsightPages,{offset:start,size,total:rows.length,setOffset,t}),
+        note(t('health.review.safety')))
+    }
+
+    function RecoveryDetails({ health, call, refresh, t, locale, onQueue }) {
+      const [working,setWorking] = React.useState(false)
+      const [result,setResult] = React.useState(null)
+      const [failed,setFailed] = React.useState(false)
+      const busy = React.useRef(false)
+      const run = async () => {
+        if (busy.current) return
+        busy.current = true
+        setWorking(true); setResult(null); setFailed(false)
+        try {
+          const { inspection } = await call('captureStatus', { inspect:true })
+          if (!inspection) throw Error()
+          setResult(inspection)
+          await refresh?.()
+        } catch { setFailed(true) }
+        finally { busy.current = false; setWorking(false) }
+      }
+      const review = health.review
+      const events = health.recent ?? []
+      const checked = result?.receipts
+      const section = (key,...rows) => h('section', null,
+        h('h3', { className:'dsh-memory-section-title' }, t('health.'+key)),
+        h('div',{ className:'dm-group' }, ...rows))
+      const note = text => h('p',{className:'dsh-memory-muted'},text)
+      const count = value => Number(value).toLocaleString(locale || undefined)
+      const batches = review.unknown + review.partial + review.failed
+      return h(React.Fragment,null,
+        h('div',{className:'dm-group'},
+          h(SettingRow, {label:t('health.inspectTitle'), hint:t('health.inspectHint')},
+            h('button',{type:'button',className:'dsh-memory-button',onClick:run,disabled:working},
+              t(working?'health.inspecting':'health.inspect'))),
+          failed ? h('p',{role:'alert',className:'dsh-memory-error-text'},t('health.inspectError')) : null,
+          result ? h('div',{role:'status',className:'dm-audit-result'},
+            note(t('health.inspect.at',{at:formatTime(result.at,locale)})),
+            h('p',null,t('health.probe.'+result.storage),' · ',
+              t('health.index.'+result.index.state,{count:count(result.index.records ?? 0)})),
+            checked ? checked.references ? h('p',null,t('health.refs',checked)) : null : note(t('health.inspection-failed'))) : null),
+        section('review',
+          review.capture ? h(SettingRow, {label:t('health.captureCount'),hint:t('health.historical',{count:count(review.capture)})},
+            h('button',{type:'button',className:'dsh-memory-button',onClick:onQueue},t('health.action.extraction'))) : null,
+          batches ? h(ActivityDisclosure,{t,title:t('health.selectionCount'),value:t('health.historical',{count:count(batches)})},
+            h(ReceiptRows,{checked,t,locale,run,working,failed:failed || (result && !checked)})) : null,
+          batches ? note(t('health.review.open',review)) : null,
+          review.pending ? note(t('health.review.pending',{count:count(review.pending)})) : null,
+          !review.total && !review.pending ? note(t('health.review.none')) : note(t('health.review.safety'))),
+        section('events',events.length ? events.map(({code,at,count:n},i) =>
+          h(ActivityDisclosure,{t,key:i,title:t('repair.'+code),value:[n > 1 ? '× '+count(n) : null,
+            formatTime(at,locale)].filter(Boolean).join(' · ')})) : note(t('health.events.none'))))
+    }
+
+    function HealthStatus({ health, t, onNavigate, semanticAvailable, call, refresh, locale }) {
       const [open,setOpen]=React.useState(false)
       if (!health) return null
       const download = () => {
@@ -151,9 +228,13 @@
               action ? h('button', { type: 'button', className: 'dsh-memory-button', onClick: () => {setOpen(false);onNavigate(target)} },
                 t('health.action.' + target)) : null))
         })) : null
+      const summary = [t('health.' + health.status),health.review?.total ? t('health.historical',{count:health.review.total}) : null].filter(Boolean).join(' · ')
       return h('section', null,
-        h(ActivityDisclosure, { t, title: t('health.title'), value: t('health.' + health.status), warning: health.status !== 'ok', open,onChange:setOpen },
-          unavailable ? null : issues, sections,
+        h(ActivityDisclosure, { t, title: t('health.title'), value: summary, warning: health.status !== 'ok', open,onChange:setOpen },
+          unavailable ? null : issues,
+          open && call && health.review && !unavailable ? h(RecoveryDetails,{health,t,locale,call,refresh,
+            onQueue:()=>{setOpen(false);onNavigate?.('extraction')}}) : null,
+          sections.length ? h('section',null,h('h3',{className:'dsh-memory-section-title'},t('health.runtime')),sections) : null,
           h('div', { className: 'dsh-memory-detail-actions' },
             h('button', { type: 'button', className: 'dsh-memory-button', title: t('health.hint'), onClick: download }, t('health.download')))),
         unavailable ? issues : null)

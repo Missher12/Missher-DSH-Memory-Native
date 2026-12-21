@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { recoverJsonArrayObjects } from './extract.js'
+import { parseModelJSON, recoverJsonArrayObjects } from './extract.js'
 import { estimateTokenTenths } from './recall.js'
 import { MAX_RECALL_SELECTION_BYTES } from './recall-journal.js'
 import { looksSensitive } from './records.js'
@@ -7,6 +7,36 @@ import { sourceSentences } from './sentences.js'
 
 const MAX_QUERY_CHARS = 500
 const MAX_CANDIDATE_CHARS = 700
+
+// Codes are part of the report contract. Keep the reason safe for older
+// clients as well: no prompt fragments, filesystem errors or provider IDs.
+const SKIP_REASONS = new Map([
+  ['missing-identity', '无法确认本轮身份，未发送补查请求'],
+  ['privacy', '本轮受隐私设置保护，仅使用允许的本地资料'],
+  ['automatic-paused', '自动模型调用已暂停'],
+  ['cancelled', '请求发送前，本轮已取消'],
+  ['no-questions', '没有需要补查的问题'],
+  ['local-only', '这类请求只查本地资料，未发起模型补查'],
+  ['no-candidates', '未找到可用于补查的候选记忆'],
+  ['no-eligible-evidence', '候选内容不符合引用条件，未发给模型'],
+  ['route-unavailable', '未找到可用的补查模型'],
+  ['service-unavailable', '宿主模型服务暂不可用'],
+  ['input-window', '单项证据超出本次模型输入空间'],
+  ['receipt-space', '单项证据引用超出本地回执容量'],
+  ['journal-unavailable', '本地回执无法保存，未发送补查请求'],
+  ['batch-interrupted', '部分批次没有发出，已保留可核验的结果'],
+  ['stale-receipt', '旧回执与本次问题或证据版本不一致，已停止复用'],
+])
+
+export function skippedSelection(reasonCode, extra = {}) {
+  return { state: 'not-sent', callState: 'not-sent', route: null, usage: null, resultText: '',
+    reasonCode, reason: SKIP_REASONS.get(reasonCode), ...extra }
+}
+
+export function needsSelectionRecovery(code) {
+  return SKIP_REASONS.has(code) && !['no-candidates', 'no-eligible-evidence', 'no-questions',
+    'privacy', 'automatic-paused', 'cancelled', 'local-only'].includes(code)
+}
 
 /** Keep the object, unit and conditions surrounding an exact selected value. */
 export function contextualRecallQuote(content, quote, preferSentence = false) {
@@ -109,7 +139,7 @@ export function buildRecallSelectionPrompt(input = {}) {
     for (const slot of forSlots) offeredSlots.add(slot)
   }
   const prompt = `${instructions}\n\n${JSON.stringify({ ...data, candidates })}`
-  return { prompt, promptTokens: Math.ceil(tenths / 10), candidates, slots,
+  return { prompt, promptTokens: Math.ceil(tenths / 10), candidates, slots, eligible: choices.size,
     unofferedSlots: [...rankedSlots].filter(slot => !offeredSlots.has(slot)) }
 }
 
@@ -129,29 +159,36 @@ function fitsSelectionReceipt(built) {
 
 /** Split when the prompt or its durable evidence references need more space. */
 export function planRecallSelectionBatches(input) {
-  const batches = [], deferredSlots = []
+  const batches = [], deferredSlots = [], omitted = []
+  const omit = (start, end, code) => {
+    for (let slot = start; slot < end; slot++) {
+      omitted.push({ slot, code })
+      if (code === 'input-window' || code === 'receipt-space') deferredSlots.push(slot)
+    }
+  }
   const visit = (start, end, candidates) => {
     const slots = input.slots.slice(start, end)
     const queries = new Set(slots.map(slot => slot.query))
     const relevant = candidates.filter(source => !source?.matchesByQuery?.size ||
       [...source.matchesByQuery.keys()].some(query => queries.has(query)))
-    if (!relevant.length) return
+    if (!relevant.length) return omit(start, end, 'no-candidates')
     const built = buildRecallSelectionPrompt({ ...input, slots, candidates: relevant })
+    if (!built.eligible) return omit(start, end, 'no-eligible-evidence')
     if (built.slots.length === slots.length && built.candidates.length &&
         built.promptTokens <= input.maxInputTokens && built.unofferedSlots.length === 0 && fitsSelectionReceipt(built)) {
       batches.push({ start, built })
       return
     }
     if (end - start === 1) {
-      deferredSlots.push(start)
-      return
+      return omit(start, end, !built.slots.length ? 'no-questions' :
+        !built.candidates.length || built.promptTokens > input.maxInputTokens ? 'input-window' : 'receipt-space')
     }
     const middle = start + Math.floor((end - start) / 2)
     visit(start, middle, relevant)
     visit(middle, end, relevant)
   }
   if (input.slots.length) visit(0, input.slots.length, input.candidates)
-  return { batches, deferredSlots }
+  return { batches, deferredSlots, omitted }
 }
 
 export function recallSelectionSlotDigest(slots, { legacy = false } = {}) {
@@ -182,15 +219,45 @@ export function recoverRecallSelectionRefs(refs, slots, candidates) {
   })
 }
 
+/** Re-check sent revisions and exact quotes. A stale slot never consumes a
+ * different slot's proof or invalidates an independently valid selection. */
+export function verifySelectionBatch(batch, slots, byId) {
+  const refs = Array.isArray(batch.selectionRefs) ? batch.selectionRefs : []
+  const sent = []
+  for (const candidate of Array.isArray(batch.candidateRefs) ? batch.candidateRefs : []) {
+    const hit = byId.get(candidate?.id)
+    if (hit && hit.record.revision === candidate.revision) sent.push(hit)
+  }
+  const valid = recoverRecallSelectionRefs(refs, slots, sent)
+  const unique = new Map(), conflicted = new Set()
+  for (const item of valid) {
+    const previous = unique.get(item.slot)
+    if (previous && (previous.id !== item.id || previous.quote !== item.quote)) conflicted.add(item.slot)
+    else unique.set(item.slot,item)
+  }
+  for (const slot of conflicted) unique.delete(slot)
+  const stale = !Array.isArray(batch.selectionRefs) || refs.length !== valid.length || conflicted.size > 0
+  const invalidSlots = new Set(conflicted)
+  if (stale) for (const ref of refs) {
+    if (Number.isSafeInteger(ref?.slot) && ref.slot >= 0 && ref.slot < slots.length && !unique.has(ref.slot)) invalidSlots.add(ref.slot)
+  }
+  if (stale && !invalidSlots.size && Array.isArray(slots)) {
+    for (const slot of slots.keys()) if (!unique.has(slot)) invalidSlots.add(slot)
+  }
+  return { selections:[...unique.values()], stale, invalidSlots:[...invalidSlots] }
+}
+
 /** Validate the response and retain exact evidence even if the provider cut it short. */
 export function parseRecallSelectionResponse(raw, slots, candidates) {
   let text = String(raw ?? '').trim()
   const fence = /^```(?:json)?\s*/iu.exec(text)
   if (fence) text = text.slice(fence[0].length).replace(/\s*```$/u, '').trim()
   let items
-  let complete = true
+  let complete = true, repaired = false
   try {
-    items = JSON.parse(text)?.selections
+    const result = parseModelJSON(text)
+    items = result.value?.selections
+    repaired = result.repaired
   } catch {
     complete = false
     const start = /^\{\s*"selections"\s*:\s*\[/u.exec(text)
@@ -221,5 +288,6 @@ export function parseRecallSelectionResponse(raw, slots, candidates) {
     selectedSlots.add(item.slot)
     selected.push({ slot: item.slot, id: item.id, revision: item.revision, quote })
   }
-  return { complete: complete && selected.length === items.length, selections: selected }
+  return { complete: complete && selected.length === items.length, selections: selected,
+    ...(repaired ? { repaired: true } : {}) }
 }

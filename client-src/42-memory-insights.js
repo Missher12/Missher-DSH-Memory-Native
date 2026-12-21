@@ -1,5 +1,5 @@
     function InsightTabs({ items, value, change }) {
-      return h('div', { className: 'dm-chips' }, items.map(([id, name]) =>
+      return h('div', { className: 'dm-chips',onKeyDown:radioKeys }, items.map(([id, name]) =>
         h('button', { type: 'button', key: id, className: 'dsh-memory-view-tab', 'data-active': value === id,
           'aria-pressed': value === id, onClick: () => change(id) }, name)))
     }
@@ -81,9 +81,12 @@
             h(InsightPages, { offset: start, total: items.length, size, setOffset, t })) : null))
     }
 
+    function elapsed(value) {
+      return Number.isFinite(value) ? (value < 1000 ? value + ' ms' : (value/1000).toFixed(2) + ' s') : '—'
+    }
+
     function ExtractionTimes({ stats, t }) {
       const c = stats.capture ?? {}
-      const ms = value => Number.isFinite(value) ? (value < 1000 ? value + ' ms' : (value/1000).toFixed(2) + ' s') : '—'
       const max = Math.max(1,stats.captureTimings?.total?.p95 ?? 0)
       return h('div', {className:'dsh-memory-insight'},
         h('strong',null,t('ins.tasks',{done:c.done??0,skip:c.skipped??0,waiting:(c.pending??0)+(c.running??0),
@@ -93,7 +96,7 @@
           h('tbody',null,...['queue','model','parse','apply','total'].map(stage=>{
             const data = stats.captureTimings?.[stage]
             return h('tr',{key:stage},h('th',{scope:'row'},t('ins.'+stage)), h('td',null,data?.count ?? '—'),
-              h('td',null,ms(data?.p50)),h('td',null,ms(data?.p95),
+              h('td',null,elapsed(data?.p50)),h('td',null,elapsed(data?.p95),
                 h('div',{className:'dsh-memory-tick',style:{width:Math.min(100,100*(data?.p95??0)/max)+'%'}})))
           }))),
         h('div',{className:'dsh-memory-muted'},t('ins.explain')))
@@ -187,18 +190,28 @@
       const [section,setSection] = React.useState(null)
       const [saving,setSaving] = React.useState(false)
       const [error,setError] = React.useState('')
+      const [stamp,setStamp] = React.useState(0)
       const policy=sample?.policy
       const toggle = async key=>{
-        setSaving(true);setError('')
-        try { await call('sessionMemory',{sessionId,[key]:!policy[key]}); await refresh() }
+        setSaving(true);setError('');setStamp(0)
+        try { await call('sessionMemory',{sessionId,[key]:!policy[key]}); setStamp(Date.now()); await refresh() }
         catch(e){setError(messageOf(e))}
         finally{setSaving(false)}
       }
       const report = sample?.report
+      const total = stats.captureTimings?.total
+      const summaries = {
+        review: t('settings.summary', {count:(stats.candidate??0).toLocaleString(locale)}),
+        times: total?.count ? 'P50 · ' + elapsed(total.p50) : '',
+        controls: !sessionId ? '' : !policy || policy.unavailable ? '' :
+          t(policy.read ? policy.write ? 'ins.sessionMode' : 'ins.sessionRead' : policy.write ? 'ins.sessionWrite' : 'ins.sessionDisabled'),
+      }
       return h('section',{className:'dsh-memory-insight'},
         h('div',{className:'dm-group dm-operations'},
           ['review','times','controls'].map(id=>h('button',{key:id,type:'button',className:'dm-link',onClick:()=>setSection(id)},
-            h('span',null,t('ins.'+id)),h(Chevron)))),
+            h('span',null,t('ins.'+id)),
+            summaries[id] ? h('span',{className:'dsh-memory-muted'},summaries[id]) : null,
+            h(Chevron)))),
 
         !section ? policy?.read===false ? h('span',{className:'dsh-memory-muted'},t('ins.off')) :
           report ? h(RecallReport,{key:report.at,report,usage:sample?.usage,t,locale,call,onSaved:onRecallChange}) : h('span',{className:'dsh-memory-muted'},t(sessionId&&!sample?'ui.waiting':'ins.empty')) : null,
@@ -207,11 +220,11 @@
         !section && policy?.read!==false && sample?.usage?.appliedRules?.length ?
           h('p',{className:'dsh-memory-muted'},t('ins.inherited'),' · ',
             sample.usage.appliedRules.map(rule=>t('brief.'+rule.mode)+' v'+rule.revision).join(' · ')) : null,
-        section?h(Page,{t,title:t('ins.'+section),onClose:()=>setSection(null),busy:saving},
+        section?h(Page,{t,stamp,title:t('ins.'+section),onClose:()=>{setStamp(0);setSection(null)},busy:saving},
         section==='review' ? h(ReviewList,{call,t,locale,onSaved,sessionId,projectKey:stats?.currentProjectKey,running}) : null,
         section==='times' ? h(ExtractionTimes,{stats,t}) : null,
         section==='controls' ? !policy || policy.unavailable ? h('span',{className:'dsh-memory-muted'},t('ins.noSession')) :
-          h('div',null,
+          h('div',{className:'dm-group'},
             ['read','write'].map(key=>h(SettingRow,{key,label:t('ins.'+key),hint:t('ins.'+key+'Hint')},description=>
               h('button',{type:'button',className:'dsh-memory-switch',role:'switch','aria-checked':policy[key],
                 'aria-label':t('ins.'+key),'aria-describedby':description,disabled:saving||running===true,
