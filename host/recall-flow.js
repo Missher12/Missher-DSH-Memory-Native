@@ -22,7 +22,7 @@ import { durationAtEventQuery, retrieveDurationAtEvent } from './duration-at-eve
 import { eventAgeQuery, retrieveEventAge } from './event-age-recall.js'
 import { containsEventLocation, eventLocationQuery, retrieveEventLocation } from './event-location-recall.js'
 import { declaredCountFacts, retrieveDeclaredCount } from './declared-count.js'
-import { precedingUserSourceId } from './capture.js'
+import { optionalDotLookup, precedingUserSourceId } from './capture.js'
 import { timeMeasureEvidence, timeMeasureFacts, timeMeasureValueKey, usesLatestTimeEvidence } from './time-measure-recall.js'
 import { isCurrentKnowledgeQuote, isHistoricalKnowledgeSection, knowledgeValueConflicts, matchingKnowledgeTableRows, matchKnowledgeAlias } from './knowledge-recall.js'
 import { knowledgeAuthority } from './knowledge-authority.js'
@@ -992,6 +992,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
   try { ctx.on('agent/status', () => onSessionActivity?.(), { global: true }) } catch {}
   try {
     ctx.on('agent/pre-step', async (payload, next) => {
+    const lookupStart = performance.now()
     const payloadMessages = Array.isArray(payload?.messages) ? payload.messages : []
     const userMessages = []
     for (let i = payloadMessages.length - 1; i >= 0 && userMessages.length < 2; i -= 1) {
@@ -1802,7 +1803,12 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       let semanticLists = []
       noteInFlightEvidence()
       try {
+        // Don't hold a conversational Dot turn for a cold embedding engine.
+        // Its normal preparation continues. Never shorten a ready index lookup.
+        const coldStart = optionalDotLookup({ session, query, slots: lookupPlans }) &&
+          ['idle', 'preparing', 'downloading', 'importing'].includes(semanticIndex.status().state)
         semanticLists = await semanticIndex.search(lookupQueries, semanticCorpus, {
+          ...(coldStart ? { waitMs: 160 } : {}),
           projectKey: identity.key, signal: payload?.signal,
           eligibleForQuery, partial, deferCorpus: !datedOnly && passageIndex.hasProjection(identity.key),
           recordForQuery: (record, index) => record.kind === 'knowledge'
@@ -1866,6 +1872,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           candidates: candidatePool,
           signal: payload?.signal,
           modelSelection: payload?.modelSelection,
+          lookupStart,
           canContinue: keepGoing,
         })
         if (!keepGoing()) return withoutPrevious
@@ -1879,6 +1886,9 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
             : selectionSlots.slice(batch.slotStart, batch.slotStart + batch.slotCount)
           const plans = group.map(entry => entry.plan)
           if (batch.callState === 'not-sent' || batch.slotDigest !== recallSelectionSlotDigest(plans, { legacy })) continue
+          // A timed-out optional call is not a negative answer. Preserve the
+          // ordinary local fallback, with the same project, source and quote checks.
+          if (batch.reasonCode === 'selection-timeout') continue
           for (const plan of plans) selectionAttempted.add(plan.query)
           if (batch.callState !== 'completed' || !['completed', 'partial'].includes(batch.state)) continue
           const proof = verifySelectionBatch(batch, plans, byId)

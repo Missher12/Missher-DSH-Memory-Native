@@ -33,9 +33,9 @@ export async function modelInfoFor(llm, selection, signal) {
   } finally { clearTimeout(timer) }
 }
 
-export async function modelWindowFor(ctx, selection, context, signal) {
+export async function modelWindowFor(ctx, selection, context, signal, resolved) {
   if (sameRoute(context, selection) && positive(context.contextWindow)) return context.contextWindow
-  const info = await modelInfoFor(ctx.get('llm'), selection, signal)
+  const info = resolved === undefined ? await modelInfoFor(ctx.get('llm'), selection, signal) : resolved
   return positive(info?.context?.contextWindow) ? info.context.contextWindow : null
 }
 

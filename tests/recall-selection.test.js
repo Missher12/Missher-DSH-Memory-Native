@@ -605,3 +605,92 @@ test('cancellation during provider streaming becomes unknown and keeps its share
   assert.equal(env.calls(), 1)
   restarted.dispose()
 })
+
+function dotRequest(overrides = {}) {
+  const query = '你能帮忙检查网页吗？'
+  return request({ session: { id: 'dot-chat', header: { cwd: CWD, agentPreset: 'dot' } },
+    query, slots: [{ query }], ...overrides })
+}
+
+test('Dot skips expired optional work before calling the provider', async t => {
+  const env = setup(t, async function* () { throw new Error('expired lookup was sent') })
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  const result = await pipeline.selectRecall(dotRequest({ lookupStart: performance.now() - 3000 }))
+  assert.equal(env.calls(), 0)
+  assert.equal(result.callState, 'not-sent')
+  assert.equal(result.reasonCode, 'selection-timeout')
+  assert.equal(env.usage.length, 0)
+})
+
+test('Dot deadlines retain an unknown receipt and never resend it, even across restart', { timeout: 8000 }, async t => {
+  const env = setup(t, async function* () { await new Promise(() => {}) })
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  const input = dotRequest()
+  const result = await pipeline.selectRecall(input)
+  assert.equal(result.callState, 'unknown')
+  assert.equal(result.reasonCode, 'selection-timeout')
+  assert.equal(result.budgetReservation.state, 'reserved')
+  pipeline.dispose()
+  const restarted = env.create()
+  t.after(() => restarted.dispose())
+  const reused = await restarted.selectRecall({ ...input, lookupStart: performance.now() - 3000 })
+  assert.equal(reused.reasonCode, 'selection-timeout')
+  assert.equal(reused.reused, true)
+  assert.equal(env.calls(), 1)
+})
+
+test('Dot changes effort only for optional conversation, never the original route or full lookups', async t => {
+  const options = []
+  const env = setup(t, async function* (request) {
+    options.push(request)
+    yield { type: 'text-delta', text: '{"selections":[],"complete":true}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  let resolutions = 0
+  env.llm.resolveModelInfo = async () => {
+    resolutions++
+    return { reasoning: { efforts: [{ id: 'high' }, { id: 'minimal' }] } }
+  }
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  const modelSelection = Object.freeze({ provider: 'host', model: 'chosen', reasoningEffort: 'high' })
+  const chat = dotRequest({ modelSelection })
+  for (const [index, change] of [
+    {}, { session: request().session }, { query: '你还记得上次的网页吗？' }, { query: 'Can you recall my browser history?' },
+    ...[{ requiresRelationTrace: true }, { quantity: {} }, { stateField: 'name' }, { personalQuestion: {} },
+      { timeIntent: { kind: 'as-of' } }, { query: '之前的设置' }].map(slot => ({ slots: [{ query: chat.query, ...slot }] })),
+  ].entries()) {
+    const result = await pipeline.selectRecall({ ...chat, ...change, turnKey: 'turn-' + index })
+    assert.equal(result.callState, 'completed')
+    assert.equal(options[index].provider, modelSelection.provider)
+    assert.equal(options[index].model, modelSelection.model)
+    assert.equal(options[index].reasoningEffort, index === 0 ? 'minimal' : 'high')
+    assert.equal(options[index].maxTokens, index === 0 ? 896 : undefined)
+    assert.equal(resolutions, index + 1)
+  }
+})
+
+test('Dot distinguishes user cancellation from a lookup timeout before and after send', { timeout: 8000 }, async t => {
+  const controller = new AbortController()
+  let aborted
+  const env = setup(t, async function* (options) {
+    controller.abort()
+    aborted = options.signal.aborted
+    await new Promise(() => {})
+  })
+  const pipeline = env.create()
+  t.after(() => pipeline.dispose())
+  const prior = await pipeline.selectRecall(dotRequest({ signal: AbortSignal.abort(), turnKey: 'prior' }))
+  assert.equal(prior.callState, 'not-sent')
+  assert.equal(prior.reasonCode, 'cancelled')
+  assert.equal(env.calls(), 0)
+  const input = dotRequest({ signal: controller.signal })
+  const receipt = await pipeline.selectRecall(input)
+  assert.equal(aborted, true)
+  assert.equal(receipt.reasonCode, 'interrupted')
+  assert.equal(receipt.callState, 'unknown')
+  assert.equal((await pipeline.selectRecall(input)).reused, true)
+  assert.equal(env.calls(), 1)
+})

@@ -9,7 +9,7 @@ const ID_PATTERN = /^recall_[a-f0-9]{32}$/u
 const FILE_PATTERN = /^recall\/selection\/(recall_[a-f0-9]{32})\.json$/u
 const TEMP_PATTERN = /^(recall_[a-f0-9]{32})\.json\.(\d+)\.[a-f0-9-]{36}\.tmp$/u
 const STATES = new Set(['requested', 'completed', 'failed', 'unknown', 'not-sent'])
-const RECEIPT_CODES = new Set(['receipt-unknown', 'receipt-unreadable', 'receipt-unsaved', 'stream-idle',
+const RECEIPT_CODES = new Set(['receipt-unknown', 'receipt-unreadable', 'receipt-unsaved', 'stream-idle', 'selection-timeout',
   'interrupted', 'cancelled', 'output-truncated', 'partial-evidence', 'invalid-output'])
 // A file represents a single batch. Reconstruct summaries solely from the
 // receipts for this turn; never let nested data supply another batch.

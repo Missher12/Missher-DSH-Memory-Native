@@ -6,6 +6,7 @@ import { join, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { apply } from '../index.js'
+import { SemanticRecallIndex } from '../host/semantic-index.js'
 import { MemoryStore } from '../host/store.js'
 import { projectIdentity } from '../host/paths.js'
 import { estimateTokens } from '../host/recall.js'
@@ -3503,4 +3504,55 @@ test('a later withdrawn handoff never reactivates old steps in an explicit progr
   }
   const probe=await prepare('备份停在哪了，下一步做什么，还有什么待确认？','stale-new-session')
   assert.doesNotMatch(probe.block,/原快照|第二版/u)
+})
+
+test('Dot shortens only cold conversational searches and leaves the index usable', async t => {
+  const waits = []
+  const search = SemanticRecallIndex.prototype.search
+  t.mock.method(SemanticRecallIndex.prototype, 'search', function (queries, records, options) {
+    waits.push(options.waitMs)
+    return search.call(this, queries, records, options)
+  })
+  let resume
+  const ready = new Promise(resolve => { resume = resolve })
+  const engine = { state: 'idle', async embed(texts, mode) {
+    if (mode === 'query' && this.state === 'idle') await ready
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const { ask, cwd } = await setup(t, [
+    { id: 'mem_dot_cold', content: '交换轮班人员先往值勤群发送巡检报告。' },
+  ], undefined, { semantic: { enabled: true, engine } })
+  const query = '你能说说处理例行岗位移交时该怎么办？'
+  for (const [i, [state, preset, text, expected]] of [
+    ['idle', 'dot', query, 160], ['downloading', 'dot', query, 160],
+    ['idle', 'default', query, undefined], ['idle', 'dot', '你能回忆之前的岗位移交吗？', undefined],
+    ['ready', 'dot', query, undefined],
+  ].entries()) {
+    engine.state = state
+    if (i === 1) resume()
+    await ask(text, 'cold-' + i, { header: { cwd, agentPreset: preset } })
+    assert.deepEqual(waits.splice(0), [expected], text)
+  }
+})
+
+test('Dot timed out selection still checks local evidence and cannot leak across projects', { timeout: 15000 }, async t => {
+  const engine = { state: 'ready', async embed(texts) {
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  let calls = 0
+  const llm = { async *stream() {
+    calls++
+    await new Promise(() => {})
+  } }
+  const { ask, cwd, panel } = await setup(t, [
+    { id: 'mem_dot_fallback', content: '交换轮班人员先往值勤群发送巡检报告。' },
+  ], llm, { semantic: { enabled: true, engine } })
+  const query = '你能说说处理例行岗位移交时该怎么办？'
+  const answer = await ask(query, 'dot-timeout', { header: { cwd, agentPreset: 'dot' } })
+  const report = (await panel('stats', { sessionId: 'dot-timeout', sessionOnly: true })).lastRecall
+  assert.equal(calls, 1)
+  assert.equal(report.reasonCode, 'selection-timeout')
+  assert.match(answer, /巡检报告/u)
+  assert.equal(await ask(query, 'other-dot', { header: { cwd: join(cwd, '..', 'foreign'), agentPreset: 'dot' } }), '')
+  assert.equal(calls, 1)
 })

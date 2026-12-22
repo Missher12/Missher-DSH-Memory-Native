@@ -70,6 +70,19 @@ import { sourceEventTime } from './source-time.js'
 
 const SENSITIVE_REASON = '本轮含疑似凭据，未保存原文或请求提炼'
 const LOW_EFFORT_ORDER = ['off', 'none', 'minimal', 'low']
+// Only optional gap filling on the Dot chat path is interactive. Keep the full
+// selector for history, personal facts, relationships and time-scoped questions.
+// Never change the session selection or the background extraction route.
+const DOT_SELECTION_MS = 2000
+const historyQuestion = /记得|记忆|回忆|还记|记过|之前|以前|先前|此前|上(?:回|次|周|月)|昨天|昨日|当时|原来|过去|历史|曾经|刚才|提过|说过|提到|约定|决定|偏好|习惯|喜欢|我的|我们|家人|生日|住址|联系方式|[我你他她]叫|查记录|追溯|\b(?:recall|remember|history|prior|previous(?:ly)?|yesterday|last|my|our|did (?:i|we)|used to|preference)\b/iu
+const conversationRequest = /^(?:收到了?|谢谢|嗯|好|好的|行|可以)(?:就好|了)?[。！! ]*$|帮(?:我|忙)|能不能|能否|你(?:可以|会|能|有|什么|是|在|支持)|支持.{0,8}(?:吗|么)|网页|浏览器|怎么用|\b(?:can you|could you|help me|can i|how do i)\b/iu
+export function optionalDotLookup(input) {
+  return input.session?.header?.agentPreset === 'dot' && conversationRequest.test(input.query) &&
+    !historyQuestion.test(input.query) &&
+    !input.slots?.some(plan => plan.requiresRelationTrace || plan.stateField || plan.quantity ||
+      plan.personalQuestion || (plan.timeIntent && plan.timeIntent.kind !== 'current') ||
+      historyQuestion.test(plan.query))
+}
 const MODEL_FINISHES = new Set(['stop', 'max-tokens', 'length', 'tool-calls'])
 const TRANSIENT_IO = new Set(['EBUSY', 'EMFILE', 'ENFILE', 'EAGAIN', 'EINTR', 'ETXTBSY', 'memory-lock-in-use'])
 const RECOVERABLE_IO = new Set([...TRANSIENT_IO, 'EACCES', 'ENOSPC', 'EDQUOT', 'EROFS', 'EPERM'])
@@ -86,7 +99,7 @@ async function localWrite(operation, recovered, code = 'receipt-saved') {
 }
 
 // Break a stalled stream even when the adapter ignores the abort signal.
-// There is no overall timeout or output cap. Idle means no generated content.
+// This timer measures idle time only. Interactive Dot requests also carry a total deadline.
 async function* watchStream(stream, signal, timerController, idleMs) {
   const iterator = stream[Symbol.asyncIterator]?.() ?? stream[Symbol.iterator]()
   const idle = Object.assign(new Error('model stream idle'), { code: 'STREAM_IDLE' })
@@ -440,10 +453,21 @@ export class CapturePipeline {
     const reuse = previous => readRecallBatchGroup(root, id, previous, slots.length)
     const previous = readRecallSelection(root, id)
     if (previous !== null) return reuse(previous)
-    const canContinue = () => !this.#disposed && !input.signal?.aborted && input.canContinue?.() !== false
+    // A timer alone cannot prevent a late request when local work occupies the event loop.
+    const now = performance.now()
+    const deadline = optionalDotLookup(input)
+      ? Math.min(now + DOT_SELECTION_MS, Number.isFinite(input.lookupStart) ? input.lookupStart + 2250 : Infinity)
+      : Infinity
+    const budget = Number.isFinite(deadline) ? AbortSignal.timeout(Math.max(0, Math.ceil(deadline - now))) : undefined
+    const signal = combineSignals(input.signal, budget)
+    const expired = () => budget && (budget.aborted || performance.now() >= deadline)
+    const canContinue = () => !this.#disposed && !signal?.aborted && !expired() && input.canContinue?.() !== false
+    const stopped = () => !input.signal?.aborted && expired()
+      ? skippedSelection('selection-timeout', { reason: '本轮补查等待时间已到，未发送请求，保留本地检索结果' })
+      : skippedSelection('cancelled')
     const candidates = Array.isArray(input.candidates) ? input.candidates : []
 
-    if (!canContinue()) return skippedSelection('cancelled')
+    if (!canContinue()) return stopped()
     if (!slots.length) return skippedSelection('no-questions')
     if (!candidates.length) return skippedSelection('no-candidates')
     if (this.#config.capture.automatic === false) return skippedSelection('automatic-paused')
@@ -451,16 +475,25 @@ export class CapturePipeline {
     let route
     try { route = await this.#resolveRecallRoute(input.session, input.modelSelection) } catch { route = undefined }
     const llm = this.#getLlm()
-    if (!canContinue()) return skippedSelection('cancelled')
+    if (!canContinue()) return stopped()
     if (route === undefined) return skippedSelection('route-unavailable')
     if (typeof llm?.stream !== 'function') return skippedSelection('service-unavailable')
     const configured = this.#config.extraction.maxInputTokens
-    const window = await modelWindowFor(this.#ctx, route, requestContextOf(input.session), combineSignals(this.#abort.signal, input.signal))
+    const lookupSignal = combineSignals(this.#abort.signal, signal)
+    let info
+    if (budget && !LOW_EFFORT_ORDER.includes(route.reasoningEffort)) {
+      info = await modelInfoFor(llm, route, lookupSignal)
+      const offered = new Set(Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts.map(effort => effort?.id) : [])
+      const picked = LOW_EFFORT_ORDER.find(id => offered.has(id))
+      if (picked) route = { ...route, reasoningEffort: picked }
+    }
+    const context = requestContextOf(input.session)
+    const window = await modelWindowFor(this.#ctx, route, context, lookupSignal, info)
     const promptLimit = window === null ? configured : Math.min(configured, window - Math.ceil(window / 4))
     const { batches, deferredSlots, omitted } = planRecallSelectionBatches({
       query: input.query, slots, candidates, maxInputTokens: promptLimit,
     })
-    if (!canContinue()) return skippedSelection('cancelled')
+    if (!canContinue()) return stopped()
     if (!batches.length) return skippedSelection(omitted.find(row => row.slot === deferredSlots[0])?.code ??
       omitted[0]?.code ?? 'no-candidates', { route, deferredSlots, omitted })
     const recordsById = new Map(candidates.filter(Boolean).map(item => {
@@ -473,7 +506,7 @@ export class CapturePipeline {
     for (const [index, { start, built }] of batches.entries()) {
       if (!canContinue()) break
       const result = await this.#selectRecallBatch(root, recallSelectionBatchId(id, index), route, built,
-        recordsById, input.signal, canContinue, { slotStart: start, slotCount: built.slots.length,
+        recordsById, signal, canContinue, budget, stopped, { slotStart: start, slotCount: built.slots.length,
           ...(index === 0 ? { batchCount: batches.length } : {}) })
       if (result.reused) {
         if (index === 0) return reuse(readRecallSelection(root, id))
@@ -482,14 +515,15 @@ export class CapturePipeline {
       receipts.push(result)
       if (result.callState === 'not-sent') break
     }
-    if (!receipts.length) return skippedSelection('cancelled', { route })
+    if (!receipts.length) return { ...stopped(), route }
     const summary = summarizeRecallBatches(receipts, batches.length)
     if (!omitted.length) return summary
     return { ...summary, omitted, deferredSlots }
   }
 
-  async #selectRecallBatch(root, id, route, built, recordsById, signal, canContinue, selectionRange) {
-    const reservation = this.#trackAutomaticCall(built.promptTokens)
+  async #selectRecallBatch(root, id, route, built, recordsById, signal, canContinue, budget, stopped, selectionRange) {
+    const maxTokens = budget ? Math.min(2048, 512 + 384 * built.slots.length) : undefined
+    const reservation = this.#trackAutomaticCall(built.promptTokens, maxTokens)
     const requested = {
       id, state: 'requested', callState: 'requested', route, requestedAt: this.#clock(),
       promptTokens: built.promptTokens,
@@ -510,10 +544,11 @@ export class CapturePipeline {
     }
     const cancelBeforeSend = () => {
       this.#releaseCall(reservation)
+      const { reasonCode, reason } = stopped()
       const receipt = {
         ...requested, state: 'not-sent', callState: 'not-sent', completedAt: this.#clock(), usage: null,
         budgetReservation: { ...requested.budgetReservation, state: 'released', calls: 0 },
-        reasonCode: 'cancelled', reason: '请求发送前，本轮已取消',
+        reasonCode, reason,
       }
       writeRecallSelection(root, receipt)
       this.#review.observe(receipt)
@@ -523,7 +558,7 @@ export class CapturePipeline {
     let result
     let failure
     try {
-      result = await this.#collect(route, built.prompt, { signal })
+      result = await this.#collect(route, built.prompt, { signal, maxTokens })
     } catch (error) {
       if (error?.notSent === true) return cancelBeforeSend()
       failure = error
@@ -541,6 +576,7 @@ export class CapturePipeline {
     })
     let state = 'unknown'
     let reason = '模型选择回执未知；不会自动重试'
+    if (!confirmed && budget?.aborted) reason = '本轮补查超时，保留本地检索结果，不自动重试'
     if (confirmed) {
       const complete = result?.finishKind === 'stop' && parsed.complete && selectionRefs.length === parsed.selections.length
       if (complete) {
@@ -560,7 +596,7 @@ export class CapturePipeline {
     const receipt = {
       ...requested, state, callState: confirmed ? 'completed' : 'unknown', selectionRefs, finishKind, usage, completedAt, reason,
       ...(!confirmed ? { reasonCode: failure?.failureDiagnostics?.resultFailureCode === 'STREAM_IDLE'
-        ? 'stream-idle' : signal?.aborted ? 'interrupted' : 'receipt-unknown' } : {}),
+        ? 'stream-idle' : budget?.aborted ? 'selection-timeout' : signal?.aborted ? 'interrupted' : 'receipt-unknown' } : {}),
       ...(confirmed && state !== 'completed' ? { reasonCode: ['length','max-tokens'].includes(finishKind)
         ? 'output-truncated' : state === 'partial' ? 'partial-evidence' : 'invalid-output' } : {}),
       ...(parsed.repaired ? { repaired: true } : {}),
