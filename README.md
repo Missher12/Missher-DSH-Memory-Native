@@ -1,10 +1,14 @@
 # DSH Memory
 
-**支持 DSH（0.3.0-rc.4）** · [下载 Memory 2.0.6 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.6/dsh-memory-2.0.6.tgz)
+**支持 DSH（0.3.0-rc.4）** · [下载 Memory 2.0.7 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.7/dsh-memory-2.0.7.tgz)
 
 DSH 0.3.0-rc.4 是[官方预发布版](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)。在 Intel Mac 的隔离 Web 宿主中验证了记忆写入、跨会话召回、项目隔离、批量更新、设置页搜索和索引重建。生成模型使用本地固定应答，未验证其他平台的桌面端。
 
-**2.0.6** 缩短 Dot 日常对话等待记忆的时间。本地语义检索还在启动时，符合条件的对话只短暂等待，索引继续在后台准备。可选的模型补查最多等待约 2 秒，超时后仍会核对本地证据，已发送的请求不会自动重发。普通会话、历史追溯和后台提炼沿用原有流程。
+**2.0.7** 减少普通编程任务的开工等待。要求修改代码并在完成后说明改动时，插件会用任务本身检索本地记忆，跳过由汇报措辞误触发的模型补查，并缩短等待本地向量查询的时间。主模型和自动提炼仍接收完整原文。涉及历史决定、个人偏好或具体事实的提问保留原有查证流程。
+
+已知限制：连续追问中的“当时”可能让插件只查已被替代的记录，漏掉仍然有效的事实。可将两个问题分开询问。
+
+2.0.6 缩短 Dot 日常对话等待记忆的时间。本地语义检索还在启动时，符合条件的对话只短暂等待，索引继续在后台准备。可选的模型补查最多等待约 2 秒，超时后仍会核对本地证据，已发送的请求不会自动重发。普通会话、历史追溯和后台提炼沿用原有流程。
 
 2.0.5 修复自动提炼时把会话跟踪编号当作项目代号的问题，减少重复补查。保留已有记忆、检索与项目隔离。修复后的提炼流程使用历史响应离线复测。
 
@@ -12,7 +16,7 @@ DSH 0.3.0-rc.4 是[官方预发布版](https://github.com/deepseek-ai/deepseek-h
 
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-[Memory 2.0.6 正式版](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.6)
+[Memory 2.0.7 正式版](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.7)
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
 
 [仓库](https://github.com/Missher12/Missher-DSH-Memory-Native) · [Releases 下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases) · [设计文档](docs/design.md) · [验证记录](docs/verification.md)
@@ -129,7 +133,7 @@ DSH 0.3.0-rc.4 是[官方预发布版](https://github.com/deepseek-ai/deepseek-h
 
 ## 安装
 
-Memory 2.0.6 沿用对 DSH 0.3.0-rc.2、0.3.0-rc.1 和 0.2.2-rc.5 的兼容支持，本次复测集中在 0.3.0-rc.4。活动页可查看趋势和用量。当前范围没有记录时，记忆列表会提示全库总数。
+Memory 2.0.7 沿用对 DSH 0.3.0-rc.2、0.3.0-rc.1 和 0.2.2-rc.5 的兼容支持，本次复测集中在 0.3.0-rc.4。活动页可查看趋势和用量。当前范围没有记录时，记忆列表会提示全库总数。
 
 1. 从 [Release](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest) 下载插件的 `.tgz` 安装包。试用版可直接用收到的 `.tgz`。
 2. 在 DSH **插件 → 添加插件** 中选择文件，安装并启用。更新同一个插件时会沿用已有配置和记忆。

@@ -74,3 +74,24 @@ test('layout commands do not consume question slots in any position',async t=>{
   const queries=Array.from({length:67},(_,i)=>'设备'+i+'的端口是多少？')
   assert.ok(recallQueryPlan(queries.join('，')).filter(x=>x.role==='subquestion').length>=67)
 })
+
+test('code handoff summaries leave real questions, previous decisions and personal history on the full path', async () => {
+  const { localCodeQuery, isRecallQuestion } = await import('../host/recall-intent.js')
+  const localCodeTask = query => localCodeQuery(query) !== null
+  for (const action of ['修复缓存模块', '先看 README，直接改 src/cache.js', '优化页面组件']) {
+    for (const end of ['最后简要告诉我改了什么和测试结果。', '改完请列出改了哪些文件。', '告诉我这次改了什么。']) {
+      const query = action + '，' + end
+      assert.equal(isRecallQuestion(query), true)
+      assert.equal(localCodeTask(query), true, query)
+      for (const question of ['上次为什么取消缓存？', '网关端口是多少？', '上周的配置', '按我的偏好', '请回忆先前的决定。']) {
+        for (const mixed of [question + query, query + question]) assert.equal(localCodeTask(mixed), false, mixed)
+      }
+    }
+  }
+  assert.ok(localCodeTask('只看代码，别改，告诉我什么地方有问题。'))
+  assert.ok(localCodeTask('Fix the bug in src/cache.js. Summarize what changed and the test results.'))
+  for (const query of ['代码改了什么？', '先看代码，哪次改坏了缓存？', '按照之前的决定修复接口。', '请总结这个月做了什么。',
+    'What changed in the previous fix to src/cache.js?', '修复这个接口后，告诉我哪些配置来自生产环境。']) {
+    assert.equal(localCodeTask(query), false, query)
+  }
+})

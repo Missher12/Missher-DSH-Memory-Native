@@ -51,3 +51,26 @@ export function focusRecall(value) {
   const actionOnly=!keep.length && actions.length>0
   return { text:actionOnly?actions.join(' '):keep.join('，'), actions:actions.length, actionOnly, excluded, follows }
 }
+
+const RECALL_QUESTION_PATTERN = /[？?]|(?:什么|哪(?:个|些|种|款)?|谁|何时|何地|何原因|为何|为什么|怎么|如何|多少|多久|几(?:个|次|天|秒|号|年)?|几点|是否|what\s|which\s|who\s|when\s|where\s|why\s|how\s)/iu
+
+export function isRecallQuestion(query) {
+  return RECALL_QUESTION_PATTERN.test(String(query ?? ''))
+}
+
+// Remove only a handoff summary from the retrieval copy. Keep the actual user
+// message intact for policy checks, the main model, capture and the next turn.
+const CODE = /代码|源码|程序|模块|插件|组件|前端|后端|接口|脚本|函数|算法|单测|单元测试|测试用例|编译|仓库|页面|缓存|报错|崩溃|依赖|(?:src|tests?)\/|\.(?:[cm]?[jt]sx?|py|go|rs|swift|vue|java|cpp|css|html)\b|\b(?:code|api|bug|tests?|repo|function|module)\b/iu
+const EDIT = /修复|修好|修正|修改|改下|改一下|直接改|改代码|优化|开发|实现|重构|编写|新增|补齐|调整|更新|适配|加个|\b(?:fix|implement|refactor|update|edit|patch|add)\b/iu
+const HISTORY = /记忆|记得|回忆|之前|以前|以往|上次|上回|上周|上月|昨天|昨日|前天|当时|历史|曾经|过去|此前|先前|原来|原先|旧版|上版|照旧|最初|当初|上个版本|上一版|那次|上轮|上一轮|前面|说过|提过|约定|商定|定过|定好|决定|决策|偏好|习惯|喜欢|沿用|追溯|我们|我的|会话|对话记录|\b(?:history|recall|remember|before|previous(?:ly)?|last|prior|yesterday|our|my|preferences?|agreed)\b/iu
+const REPORT = /(?:(?:最后|完成后|[修改做写]完(?:以)?后?|修复后|修改后|测试后|跑完测试后?)[，,：:\s]*|(?=(?:请)?(?:告诉我|说明|总结)(?:这次|本轮)))(?:请|再)?(?:简要|简单|简短)?(?:告诉我|说明|说说|汇报|总结|列出|反馈)(?:一下)?(?:你|本轮|这次)?(?:都)?(?:修改|修复|改|做|写)了(?:什么|哪些(?:改动|修改|地方|内容|文件|变化))(?:和测试结果)?[?？]?(?=$|[，,。；;！!\n])/u
+const EN_REPORT = /\b(?:summari[sz]e|report|tell me|explain|describe) what (?:changed|you (?:changed|fixed|did))(?: and (?:the )?test results)?[.?]?(?=$|[\s,;])/iu
+const REVIEW = /(?:哪里|哪儿|哪些地方|什么地方)(?:有|存在|出了)(?:问题|错误|bug)[?？]?(?=$|[，,。；;！!\n])/iu
+
+export function localCodeQuery(query) {
+  if (typeof query !== 'string' || !CODE.test(query) || HISTORY.test(query)) return null
+  const rest = query.replace(REPORT, '').replace(EN_REPORT, '')
+  if (EDIT.test(rest)) return isRecallQuestion(rest) ? null : rest
+  if (/只看|只查|只分析|先看|检查|审查/u.test(query) && !isRecallQuestion(query.replace(REVIEW, ''))) return query
+  return null
+}

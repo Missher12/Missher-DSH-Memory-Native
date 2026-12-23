@@ -3556,3 +3556,47 @@ test('Dot timed out selection still checks local evidence and cannot leak across
   assert.equal(await ask(query, 'other-dot', { header: { cwd: join(cwd, '..', 'foreign'), agentPreset: 'dot' } }), '')
   assert.equal(calls, 1)
 })
+
+test('work report: keep the local project decision and user message without sending a selection request', async t => {
+  let requests = 0
+  const llm = { async *stream() {
+    requests++
+    yield { type: 'text-delta', text: '{"selections":[],"complete":true}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } }
+  const { prepare, panel } = await setup(t, [
+    { id: 'mem_code_rule', kind: 'decision', pinned: true, content: '缓存模块的代码修改必须使用项目现有测试验证，保持导出方式不变。' },
+    { id: 'mem_gateway_port', content: '网关监听端口是 4731。' },
+    { id: 'mem_work_prior', status: 'superseded', content: '旧的发布要求是完成预检后再通知值班工程师。' },
+  ], llm, { semantic: { enabled: false } })
+  let i = 0
+  for (const lead of ['', '原速模式。', 'DSH-1234abcd\n']) {
+    for (const end of ['最后简要告诉我改了什么和测试结果。不要联网、安装依赖、提交或调用其他代理。', '改完后告诉我做了哪些修改。']) {
+      const text = lead + '帮我修复缓存模块，先看 README 和现有代码，直接改 src/cache.cjs，保持导出方式和测试文件不变。用项目现有测试实际跑一遍，' + end
+      const id = 'work-report-' + ++i
+      const { result, block } = await prepare(text, id)
+      assert.equal(requests, 0)
+      assert.match(block, /缓存模块/)
+      assert.equal(result.messages.find(m => m.source?.kind === 'user').content, text)
+      const stats = await panel('stats', { sessionId: id, sessionOnly: true })
+      assert.equal(stats.lastRecall.reasonCode, 'local-only')
+      assert.equal(stats.lastRecall.deferred.length, 0)
+    }
+  }
+  for (const action of ['修复缓存模块', '优化缓存模块']) {
+    const base = await prepare(action + '。', 'short-' + ++i)
+    assert.match(base.block, /缓存模块/u)
+    for (const report of ['最后告诉我改了什么', '告诉我这次改了什么']) {
+      const result = await prepare(action + '，' + report + '。', 'short-' + ++i)
+      assert.equal(result.block, base.block)
+      assert.equal(requests, 0)
+    }
+  }
+  for (const query of ['上次为什么取消缓存？查清后直接修复代码。', '先修复缓存模块。之前的上线约定是什么？最后告诉我改了什么。']) {
+    const before = requests
+    await prepare(query, 'mixed-' + ++i)
+    assert.ok(requests > before, query)
+  }
+  const mixed = await prepare('修复网关代码，网关监听端口是多少？最后告诉我改了什么。', 'mixed-value')
+  assert.match(mixed.block, /4731/u)
+})

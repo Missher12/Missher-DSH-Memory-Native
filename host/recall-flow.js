@@ -1,5 +1,5 @@
 import { exactPropertyHit } from './recall.js'
-import { focusRecall } from './recall-intent.js'
+import { focusRecall, isRecallQuestion, localCodeQuery } from './recall-intent.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { setImmediate as yieldLookupBatch } from 'node:timers/promises'
 import { hasForgottenRecordSource, recordSourceId } from './capture-journal.js'
@@ -191,7 +191,6 @@ function traceRecall(observer, event) {
   }
 }
 
-const RECALL_QUESTION_PATTERN = /[？?]|(?:什么|哪(?:个|些|种|款)?|谁|何时|何地|何原因|为何|为什么|怎么|如何|多少|多久|几(?:个|次|天|秒|号|年)?|几点|是否|what\s|which\s|who\s|when\s|where\s|why\s|how\s)/iu
 const NAMED_OBJECT_PATTERN = /(?:[\p{Script=Han}]{1,8}(?:路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|容器|集群|接口))|\b[A-Z][A-Za-z0-9_.-]{1,}\b/u
 const LOCAL_VALUE_QUESTION = /多少|多久|几(?:个|次|点|天|秒|年)|版本|代号|编号|识别码|标识码|叫什么|在哪(?:里|儿)?|阈值|上限|下限|\b(?:how many|how much|where)\b|\b(?:what|which)\b[^?]{0,56}\b(?:version|code|identifier|diameter|limit|threshold)\b/iu
 
@@ -320,10 +319,6 @@ function completeRecallTurn(reports, turns, generations, session, event, reportS
     }
   }
   if (turns.get(sessionId) === turn) turns.delete(sessionId)
-}
-
-function isRecallQuestion(query) {
-  return RECALL_QUESTION_PATTERN.test(String(query ?? ''))
 }
 
 function openingContinuationSubject(query, session, step) {
@@ -1081,8 +1076,6 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
     const turnGeneration = activeTurn?.generation
     if (activeTurn !== null) activeTurn.recallInProgress = true
     activeRecallGeneration = turnGeneration
-    const intent = focusRecall(query)
-    if (!intent.text) return withoutPrevious
     const controls = analyzeUserMessageControls(query)
     if (rules && sessionId && !controls.noSaveDirective) {
       supplement = () => rules.context(cwd, sessionId,
@@ -1090,6 +1083,12 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         contextBudget - (deliveredBlock?.estimatedTokens ?? 0) - 4)
     }
     const followUp = previousQuery !== undefined && isFollowUpQuery(controls.retrievalQuery)
+    const codeQuery = followUp ? null : localCodeQuery(query)
+    const localWork = codeQuery !== null
+    const retrieval = codeQuery ?? query
+    const question = !localWork && isRecallQuestion(query)
+    const intent = focusRecall(retrieval)
+    if (!intent.text) return withoutPrevious
     const openingSubject = previousText === undefined
       ? openingContinuationSubject(controls.retrievalQuery, session, payload.step) : null
     let originalsPrepared = false
@@ -1190,13 +1189,13 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         return result
       } catch (error) { lexicalFailures++; lexicalFailing = true; throw error }
     }
-    let queryPlan = recallQueryPlan(query, previousQuery, followUp)
+    let queryPlan = recallQueryPlan(retrieval, previousQuery, followUp)
     const pricePlans = new Map(queryPlan.filter(plan => plan.quantity?.scope?.role === 'item-price').map(plan => [plan.query, plan]))
     let priceScan = null
     const pricesDated = pricePlans.size > 0 && (recallTimeIntent(query, now).kind !== 'current' ||
       [...pricePlans.values()].some(plan => recallTimeIntent(plan.query, now).kind !== 'current'))
     if (pricesDated) {
-      queryPlan = recallQueryPlan(query, previousQuery, followUp, { itemPrices: false })
+      queryPlan = recallQueryPlan(retrieval, previousQuery, followUp, { itemPrices: false })
     } else if (pricePlans.size) {
       if (!await prepareOriginals()) return withoutPrevious
       const options = { projectKey: identity.key, now, limit: 40 }
@@ -1217,7 +1216,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       if (!requiresSpender && !priceScan.matches.length && !hasStoredPrice()) {
         previousDeepRecall = { queries: [...pricePlans.keys()], tokens: priceScan.tokens, limit: DEEP_RECALL_TOKEN_LIMIT }
         priceScan = null
-        queryPlan = recallQueryPlan(query, previousQuery, followUp, { itemPrices: false })
+        queryPlan = recallQueryPlan(retrieval, previousQuery, followUp, { itemPrices: false })
       }
     }
     let comparison = queryPlan[0]?.calendarComparison
@@ -1227,7 +1226,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
     const discountEvidence = foundDiscount?.candidates.some(Boolean) ? foundDiscount : null
     const discount = discountEvidence ? requestedDiscount : null
     if (requestedDiscount && !discountEvidence) {
-      queryPlan = recallQueryPlan(query, previousQuery, followUp, { purchase: false })
+      queryPlan = recallQueryPlan(retrieval, previousQuery, followUp, { purchase: false })
     }
     const eventWindow = !comparison && !discount && !followUp && !queryPlan.some(plan => plan.quantity) ? calendarEventWindow(controls.questionText, occurrenceClock) : null
     if (eventWindow && queryPlan[0]) queryPlan = [{ ...queryPlan[0], eventWindow }]
@@ -1268,7 +1267,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       const hasDate = [...calendarHits.values()].map(hits => hits.length > 0)
       if (!comparison.order && (!hasDate.some(Boolean) || (comparison.requiresBothDates && !hasDate.every(Boolean)))) {
         comparison = undefined
-        queryPlan = recallQueryPlan(query, previousQuery, followUp, { calendar: false })
+        queryPlan = recallQueryPlan(retrieval, previousQuery, followUp, { calendar: false })
       }
     }
     const queryTimeIntent = recallTimeIntent(query, now)
@@ -1294,7 +1293,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         item.searchQuery = stateFieldSearch(item.stateField)
       }
       item.timeIntent ??= item.timeMeasure ? { kind: 'current', at: now } : carriedTime
-      item.coverageRequired = isRecallQuestion(query)
+      item.coverageRequired = question
       if (item.coverageRequired && item.timeIntent.kind === 'current' && !item.detail) item.personalQuestion ??= personalSourceQuestion(item.query)
       if ((item.personalQuestion?.receivedGift || item.personalQuestion?.adviceTopic) && item.timeIntent.kind === 'current') {
         item.timeIntent = { kind: 'current', at: Math.min(now, activeTurn?.questionAt ?? now) }
@@ -1400,7 +1399,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       const plan = { ...planItem, timeIntent }
       const historicalNote = asksForHistoricalKnowledge(plan)
       const datedNote = timeIntent.kind === 'as-of' && !plan.requiresRelationTrace
-      if (isRecallQuestion(query)) {
+      if (question) {
         // Each question needs its own verified excerpt.
         if ((plan.role === 'subquestion' || (plan.role === 'root' && !hasSubquestions)) &&
             (timeIntent.kind === 'current' || historicalNote || datedNote)) {
@@ -1437,7 +1436,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           phase: 'scope', query: attempt, entityTerms: [],
           ids: scoped.map((hit) => hit.record.id), excludedIds: candidate.filter((hit) => !scoped.includes(hit)).map((hit) => hit.record.id),
         })
-      } else if (planItem.role === 'root' && isRecallQuestion(query)) {
+      } else if (planItem.role === 'root' && question) {
         scoped = candidate.filter(hit => slotEvidence(planItem, [hit], false).length > 0)
       } else if (planItem.role === 'subquestion') {
         scoped = candidate.filter(hit => planItem.quantity || planItem.requiresRelationTrace || matchesRecallEntity(hit, planItem.entityTerms))
@@ -1720,7 +1719,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
     // Check the original for a conflicting figure before calculating a scoped
     // comparison, even when its compact memory already supplies a value.
     const passagePlans = timeMeasureScan ? [] : (scopedQuantity || supplementAdvice) ? slotPlans : missingSlots.map(entry => entry.plan)
-    if (!eventWindow && !discount && passagePlans.length > 0 && isRecallQuestion(query)) {
+    if (!eventWindow && !discount && passagePlans.length > 0 && question) {
       const plans = new Map(passagePlans
         .filter(plan => (plan.timeIntent.kind === 'current' || plan.stateField) && !plan.requiresRelationTrace)
         .map(plan => [plan.query, plan]))
@@ -1803,12 +1802,14 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       let semanticLists = []
       noteInFlightEvidence()
       try {
-        // Don't hold a conversational Dot turn for a cold embedding engine.
-        // Its normal preparation continues. Never shorten a ready index lookup.
-        const coldStart = optionalDotLookup({ session, query, slots: lookupPlans }) &&
-          ['idle', 'preparing', 'downloading', 'importing'].includes(semanticIndex.status().state)
+        // Keep the optional vector wait bounded across batches, including while
+        // indexing. Local source checks, capture and historical questions run normally.
+        const cold = ['idle', 'preparing', 'downloading', 'importing'].includes(semanticIndex.status().state)
+        const waits = 1 + Math.ceil(lookupQueries.length / RECALL_LOOKUP_BATCH_SIZE)
+        const waitMs = localWork ? Math.min(cold ? 160 : 350, Math.floor(800 / waits))
+          : cold && optionalDotLookup({ session, query, slots: lookupPlans }) ? 160 : undefined
         semanticLists = await semanticIndex.search(lookupQueries, semanticCorpus, {
-          ...(coldStart ? { waitMs: 160 } : {}),
+          waitMs,
           projectKey: identity.key, signal: payload?.signal,
           eligibleForQuery, partial, deferCorpus: !datedOnly && passageIndex.hasProjection(identity.key),
           recordForQuery: (record, index) => record.kind === 'knowledge'
@@ -1862,7 +1863,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       }
       const needsSelection = entry => !localPassages.has(entry.plan.query)
       const selectionSlots = missingSlots.filter(needsSelection)
-      if (selectionSlots.length > 0 && isRecallQuestion(query) && !activeTurn?.private && !privateRecallQuery(query)) {
+      if (selectionSlots.length > 0 && question && !activeTurn?.private && !privateRecallQuery(query)) {
         const missingPlans = selectionSlots.map(entry => entry.plan)
         completionReceipt = await capture.selectRecall({
           session,
