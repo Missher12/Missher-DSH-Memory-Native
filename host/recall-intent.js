@@ -63,14 +63,35 @@ export function isRecallQuestion(query) {
 const CODE = /代码|源码|程序|模块|插件|组件|前端|后端|接口|脚本|函数|算法|单测|单元测试|测试用例|编译|仓库|页面|缓存|报错|崩溃|依赖|(?:src|tests?)\/|\.(?:[cm]?[jt]sx?|py|go|rs|swift|vue|java|cpp|css|html)\b|\b(?:code|api|bug|tests?|repo|function|module)\b/iu
 const EDIT = /修复|修好|修正|修改|改下|改一下|直接改|改代码|优化|开发|实现|重构|编写|新增|补齐|调整|更新|适配|加个|\b(?:fix|implement|refactor|update|edit|patch|add)\b/iu
 const HISTORY = /记忆|记得|回忆|之前|以前|以往|上次|上回|上周|上月|昨天|昨日|前天|当时|历史|曾经|过去|此前|先前|原来|原先|旧版|上版|照旧|最初|当初|上个版本|上一版|那次|上轮|上一轮|前面|说过|提过|约定|商定|定过|定好|决定|决策|偏好|习惯|喜欢|沿用|追溯|我们|我的|会话|对话记录|\b(?:history|recall|remember|before|previous(?:ly)?|last|prior|yesterday|our|my|preferences?|agreed)\b/iu
-const REPORT = /(?:(?:最后|完成后|[修改做写]完(?:以)?后?|修复后|修改后|测试后|跑完测试后?)[，,：:\s]*|(?=(?:请)?(?:告诉我|说明|总结)(?:这次|本轮)))(?:请|再)?(?:简要|简单|简短)?(?:告诉我|说明|说说|汇报|总结|列出|反馈)(?:一下)?(?:你|本轮|这次)?(?:都)?(?:修改|修复|改|做|写)了(?:什么|哪些(?:改动|修改|地方|内容|文件|变化))(?:和测试结果)?[?？]?(?=$|[，,。；;！!\n])/u
-const EN_REPORT = /\b(?:summari[sz]e|report|tell me|explain|describe) what (?:changed|you (?:changed|fixed|did))(?: and (?:the )?test results)?[.?]?(?=$|[\s,;])/iu
+const REPORT = /(?:(?:最后|完成后|[修改做写]完(?:以)?后?|修复后|修改后|测试后|跑完测试后?)[，,：:\s]*|(?=(?:请)?(?:告诉我|说明|总结)(?:这次|本轮)))(?:请|再)?(?:简要|简单|简短)?(?:告诉我|说明|说说|汇报|总结|列出|反馈)(?:一下)?(?:你|本轮|这次)?(?:都)?(?:修改|修复|改|做|写)了(?:什么|哪些(?:改动|修改|地方|内容|文件|变化))(?:(?:和|以及|[、，,]\s*)(?:测试结果|(?:跑|运行|执行|做)了哪些(?:测试|验证|检查)))?[?？]?(?=$|[，,。；;！!\n])/u
+const EN_REPORT = /\b(?:summari[sz]e|report|tell me|explain|describe) what (?:changed|you (?:changed|fixed|did))(?: and (?:(?:the )?test results|(?:which|what) tests you ran))?[.?]?(?=$|[\s,;])/iu
 const REVIEW = /(?:哪里|哪儿|哪些地方|什么地方)(?:有|存在|出了)(?:问题|错误|bug)[?？]?(?=$|[，,。；;！!\n])/iu
 
 export function localCodeQuery(query) {
-  if (typeof query !== 'string' || !CODE.test(query) || HISTORY.test(query)) return null
+  if (typeof query !== 'string' || !CODE.test(query)) return null
+  // The plugin name by itself is not a reference to a past conversation.
+  if (HISTORY.test(query.replaceAll('记忆插件', '插件'))) return null
   const rest = query.replace(REPORT, '').replace(EN_REPORT, '')
   if (EDIT.test(rest)) return isRecallQuestion(rest) ? null : rest
   if (/只看|只查|只分析|先看|检查|审查/u.test(query) && !isRecallQuestion(query.replace(REVIEW, ''))) return query
   return null
+}
+
+// New commitments may benefit from context, but need no answer from the
+// vector model. Leave ambiguous instructions and mixed lookups on the full path.
+const COMMITMENT = /(?:^|[。！；;\n])\s*(?:(?:我们|我|本项目|团队)(?:现在|已经|已|正式)?(?:决定|确定|规定|约定)|(?:从现在起|今后|以后|请记住|请记下)|(?:we(?:'ve| have)? decided|i(?:'ve| have)? decided|from now on|please remember that)\b)/iu
+const PRIOR_CONTEXT = /记得|回忆|之前|以前|以往|此前|先前|上(?:次|回|轮|周|月)|上一轮|昨天|昨日|前天|当时|过去|历史|曾经|原来|原先|旧版|沿用|照旧|提过|说过|查证|查询|查找|核对|告诉我|对比|对照|比较|是否|[吗么]|\b(?:recall|previous(?:ly)?|earlier|prior|last|history|yesterday|compare|check|tell me)\b/iu
+
+export function newCommitment(query) {
+  return COMMITMENT.test(query) && !PRIOR_CONTEXT.test(query) && !isRecallQuestion(query)
+}
+
+// A terse noun phrase can be a lookup even without a question mark. Accept
+// only explicit actions, including formatting instructions for supplied text.
+const FORMAT = /^(?:请你?|帮我|麻烦你?)?(?:先|再)?(?:整理|排版|润色|改写|(?:把|将|为).{1,60}(?:整理|排版|润色|改写|列出|分组|排序))/u
+export function standaloneInstruction(query, intent) {
+  if (HISTORY.test(query) || PRIOR_CONTEXT.test(query) || LOOKUP.test(query) || intent.excluded) return false
+  if (intent.actionOnly) return true
+  const clauses = query.split(/[，,；;。\n]+/u).map(part => part.trim()).filter(Boolean)
+  return clauses.length > 0 && clauses.every(part => FORMAT.test(part))
 }

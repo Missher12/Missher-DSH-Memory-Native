@@ -742,6 +742,20 @@ export async function restoreBackup(backup, target, { currentRoot, revocations }
       mkdirSync(dirname(output), { recursive: true, mode: 0o700 })
       renameSync(temporary, output)
     }
+    // A restored queue may come from another computer or an older policy.
+    // Copy its data, but never transfer permission for repeated paid requests.
+    const settings = restorable.find(file => file.path === 'settings.json')
+    if (settings) {
+      const file = plainPath(stage, settings.path)
+      let values
+      try { values = JSON.parse(readFileSync(file, 'utf8')) }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error }
+      if (values?.captureAutoRetry === true) {
+        const safe = JSON.stringify({ ...values, captureAutoRetry:false }, null, 2) + '\n'
+        await atomicWritePrivateAsync(file, safe)
+        settings.bytes = Buffer.byteLength(safe)
+      }
+    }
     await syncTreeDirectories(stage)
     const publish = retainedRevocations => {
       const check = knowledgeAuthority(new MemoryStore({ root: stage }))

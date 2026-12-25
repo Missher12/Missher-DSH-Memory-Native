@@ -173,6 +173,35 @@ test('coverage reserves a compact answer for every slot before longer hits consu
   assert.ok(block.estimatedTokens <= 125)
 })
 
+test('coverage reads each evidence list once even with many unrelated answers and duplicate mentions', () => {
+  for (const size of [8, 96, 256]) {
+    let reads = 0
+    const ranked = Array.from({ length: size }, (_, i) => ({
+      record: { id: 'm' + i, kind: 'fact', content: 'Archive policy.' }, score: 1,
+    }))
+    const evidenceSlots = ranked.map(({ record }) => {
+      const slot = [record.id]
+      Object.defineProperty(slot, 0, { get() { reads++; return record.id } })
+      return slot
+    })
+    // Repeating m0 in one slot must not outweigh m1 answering two slots.
+    evidenceSlots.push(['m0', 'm0', 'm0', 'm1'], ['m1'])
+    const block = compileMemoryContext(ranked, { maxTokens: 600, maxItems: 4, evidenceSlots })
+    assert.deepEqual(block.ids, ['m1', 'm0', 'm2', 'm3'])
+    assert.ok(reads <= size * 2, 'read ' + reads + ' entries for ' + size + ' questions')
+  }
+})
+
+test('coverage counts shared evidence once when a relation and its support overlap', () => {
+  const ranked = ['seed', 'linked', 'standalone'].map(id => ({
+    record: { id, kind: 'fact', content: 'Same size.' }, score: 1,
+    ...(id === 'linked' ? { relationFromId: 'seed' } : {}),
+  }))
+  const block = compileMemoryContext(ranked, { maxTokens: 600, maxItems: 2,
+    evidenceSlots: [['seed', 'linked'], ['linked'], ['standalone'], ['standalone']] })
+  assert.deepEqual(block.ids, ['standalone', 'seed'])
+})
+
 test('compileMemoryContext dedupes profile lines and keeps complete memory statements', () => {
   const record = make({ content: '用户偏好简洁直接的表达方式' })
   const block = compileMemoryContext([{ record, score: 1 }], {
@@ -497,4 +526,141 @@ test('adaptiveInjectionBudget scales with hit count and follow-ups', () => {
   assert.equal(adaptiveInjectionBudget(360, 6, false), 352)
   assert.equal(adaptiveInjectionBudget(360, 6, true), 220)
   assert.equal(adaptiveInjectionBudget(200, 6, false), 200)
+})
+
+test('a recurring event in a reason stays with its owner without lending a separate schedule', () => {
+  for (const owner of ['石桥快照', '云渚备份']) {
+    for (const event of ['每日导入', '周报生成', '报表每天 05:30 生成', '同步每天 03:16 执行']) {
+      const reason = { record: { content: owner + '改到清晨，因为要避开' + event + '的写盘高峰。' } }
+      assert.equal(matchesRecallAttribute(reason, owner + '为什么改时间', 'reason', [owner]), true, event)
+      assert.equal(matchesRecallAttribute(reason, owner + '几点执行', 'clock', [owner]), false, event)
+    }
+    for (const event of ['账单每天 05:30 生成', '同步每天 03:16 执行', '报表每天 04:21 开始']) {
+      const separate = { record: { content: owner + '已启用，' + event + '。' } }
+      assert.equal(matchesRecallAttribute(separate, owner + '几点执行', 'clock', [owner]), false, event)
+    }
+  }
+})
+
+test('a named property cannot be assembled out of fragments from different objects', () => {
+  for (const name of ['松帆', '青帆', '白帆', '禾帆', '春帆']) {
+    for (const suffix of ['归档', '快照', '备份']) {
+      const slot = recallQueryPlan(name + suffix + '保留多久？')[1]
+      const match = text => matchesRecallEntity({ record: { content: text } }, slot.entityTerms)
+      assert.equal(match(name + '仍在维护，柏帆' + suffix + '保留 42 天。'), false)
+      assert.equal(match(name + '的' + suffix + '保留 42 天。'), true)
+      assert.equal(match(name + '项目确认：' + suffix + '保留 42 天。'), true)
+    }
+  }
+})
+
+test('a named task may follow the work verb, but a longer module name is a different task', () => {
+  for (const verb of ['修复', '重构', '修改', '优化', '开发', '调整']) {
+    const match = name => matchesRecallEntity({ record: { content: '帮我' + verb + name + '支付模块。' } }, ['支付模块'])
+    assert.equal(match(''), true, verb)
+    assert.equal(match('聚合'), false, verb)
+  }
+})
+
+test('checking a large candidate list parses the same subject only a constant number of times', async () => {
+  const { slotEvidence } = await import('../host/recall-flow.js')
+  const rows = Array.from({ length: 72 }, (_, i) => ({
+    record: { status: 'active', kind: 'fact', content: String.fromCodePoint(0x4e20 + i) + '岭归档保留 22 天。' },
+  }))
+  const query = '青岭归档保留多少天？'
+  const plan = recallQueryPlan(query)[1]
+  const normalize = String.prototype.normalize
+  let calls = 0
+  try {
+    String.prototype.normalize = function (...args) {
+      if (String(this) === plan.query) calls++
+      return normalize.apply(this, args)
+    }
+    assert.deepEqual(slotEvidence(plan, rows, true), [])
+  } finally { String.prototype.normalize = normalize }
+  assert.ok(calls < 8, 'reparsed the question ' + calls + ' times')
+  // A plan can be expanded by a follow-up. A prior parse must not hide the new subject.
+  Object.assign(plan, recallQueryPlan('西岭归档保留多少天？')[1])
+  const named = { record: { status: 'active', kind: 'fact', content: '西岭归档保留 70 天。' } }
+  assert.deepEqual(slotEvidence(plan, [...rows, named], true), [named])
+})
+
+test('an instruction about the current project is not itself a project name', async () => {
+  const { recallNamedProjectTerms, conflictsRecallProject } = await import('../host/recall.js')
+  for (const text of ['仅调整当前项目', '只处理这个工程', '请按项目规范修改', '用户要求按本项目规范操作']) {
+    assert.deepEqual(recallNamedProjectTerms(text), [], text)
+  }
+  const names = ['星竹', '星竹云', '北星竹', '可为', '自在', '比对']
+  for (const name of names) {
+    const terms = recallNamedProjectTerms('请在' + name + '项目实现功能')
+    assert.deepEqual(terms, [name])
+    for (const other of names) {
+      const record = { content: '在' + other + '工程中已决定采用统一工具。' }
+      assert.equal(conflictsRecallProject({ record }, terms), other !== name)
+    }
+  }
+})
+
+test('grammatical modifiers and counters are not object names or fragments of larger numbers', () => {
+  for (const prefix of ['要求', '需要', '请', '修改时必须']) {
+    const hit = { record: { content: '团队' + prefix + '按现有接口补充校验。' } }
+    assert.ok(matchesRecallEntity(hit, recallAnchorTerms('按现有接口补充校验')))
+  }
+  for (const count of ['三', '五', '六', '七', '八']) {
+    const entity = [count + '台设备']
+    const match = prefix => matchesRecallEntity({ record: { content: '请复核原有' + prefix + count + '台设备的升级状态。' } }, entity)
+    assert.equal(match(''), true)
+    assert.equal(match('十'), false)
+    assert.equal(match('二十'), false)
+  }
+})
+
+test('only a missing attribute is inherited and a retention period never turns into a timeout', () => {
+  for (const name of ['芦桥', '海棠', '东城']) {
+    const schedule = recallQueries(name + '归档每日几点运行，保留多久？')
+    assert.ok(schedule.slice(1).every(text => !text.includes('超时')))
+    const split = recallQueries(name + '队列最多重试几次，重试间隔是多少？').slice(1)
+    assert.equal(split.length, 2)
+    assert.ok(split.every(q => q.startsWith(name + '队列')))
+  }
+})
+
+test('property: alternative operating states remain attached to their object in a single clause', () => {
+  for (const kind of ['设备', '主机', '服务']) {
+    for (const [first, second] of [['离线', '未上报'], ['未上报', '离线'], ['失联', '未响应']]) {
+      for (const prefix of ['', '请问', '升级后']) {
+        const query = prefix + first + '或' + second + '的' + kind + '怎么验收'
+        const terms = recallQueryPlan(query)[0].entityTerms
+        assert.ok(terms.length, query)
+        const accepts = content => {
+          const hit = { record: { content } }
+          return matchesRecallEntity(hit, terms) && matchesRecallAttribute(hit, query, undefined, terms)
+        }
+        for (const suffix of ['', '或回滚至 4.2.0 ', '或恢复到 v3.1 ']) {
+          const content = '维护后，' + second + '、' + first + suffix + '的' + kind + '标记为待检查。'
+          assert.ok(accepts(content), query + ' / ' + content)
+        }
+        for (const content of [
+          first + '的' + kind + '待检查，' + second + '的' + kind + '正常。',
+          first + '系统可忽略；' + second + '的' + kind + '待检查。',
+          first + '、' + second + '的任务待检查。',
+          first + '、' + second + '的山海' + kind + '待检查。',
+          '正常的' + kind + '直接通过。',
+        ]) assert.equal(accepts(content), false, query + ' / ' + content)
+      }
+    }
+  }
+})
+
+test('a status inside a list is distinct from a device name, a different state and an explicit project', () => {
+  const hit = { record: { content: '安装后，离线、未上报或降级至 2.0 的设备需要复查。' } }
+  for (const [query, expected] of [
+    ['未上报的设备是否要复查', true], ['离线或未上报设备要复查吗', true],
+    ['已经上线的设备是否要复查', false], ['已上报的设备要复查吗', false],
+    ['青岳离线或未上报的设备怎么处理', false], ['星河设备需要复查吗', false],
+  ]) {
+    const terms = recallAnchorTerms(query)
+    assert.ok(terms.length, query)
+    assert.equal(matchesRecallEntity(hit, terms), expected, query)
+  }
 })

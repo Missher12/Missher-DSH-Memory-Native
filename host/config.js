@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   capture: Object.freeze({
     enabled: true,
     automatic: true,
+    autoRetry: false,
     minTurnChars: 200,
     autoApproveConfidence: 0.75,
   }),
@@ -92,6 +93,7 @@ export function resolveConfig(raw) {
       enabled: capture.enabled !== false,
       // A legacy zero allowance explicitly paused automatic model calls.
       automatic: capture.automatic !== false && !(Number.isFinite(capture.maxCallsPerDay) && capture.maxCallsPerDay < 1),
+      autoRetry: capture.autoRetry === true,
       minTurnChars: integerIn(capture.minTurnChars, DEFAULT_CONFIG.capture.minTurnChars, 0, 100000),
       autoApproveConfidence: numberIn(capture.autoApproveConfidence, DEFAULT_CONFIG.capture.autoApproveConfidence, 0, 1),
     }),

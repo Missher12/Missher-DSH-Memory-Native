@@ -215,12 +215,27 @@ export function parseMemoryLines(bytes) {
 
 /** Collapse revisions to the latest one per id, preserving insertion order by createdAt. */
 export function latestRevisions(records) {
+  return [...latestById(records).values()]
+}
+
+// A compacted, chronological file already has the desired Map order.
+// Revisions and legacy timestamps still use the stable chronological sort.
+function latestById(records) {
   const byId = new Map()
+  let ordered = true, last = -Infinity
   for (const record of records) {
     const current = byId.get(record.id)
-    if (current === undefined || record.revision > current.revision) byId.set(record.id, record)
+    if (current !== undefined && record.revision <= current.revision) continue
+    const at = record.createdAt ?? 0
+    if (current || !Number.isFinite(at) || at < last) ordered = false
+    last = at
+    byId.set(record.id, record)
   }
-  return [...byId.values()].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+  if (ordered) return byId
+  const rows = [...byId.values()].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+  byId.clear()
+  for (const record of rows) byId.set(record.id, record)
+  return byId
 }
 
 export class MemoryStore {
@@ -344,14 +359,13 @@ export class MemoryStore {
     const paths = scopePaths(this.#root, scope, projectKey)
     const parsed = readJsonl(paths.file, this.#root)
     if (parsed.corrupt && this.#rejectCorrupt) throw new Error('cannot cache damaged authority')
-    const latest = latestRevisions(parsed.records)
     state = {
       key,
       scope,
       projectKey,
       dir: paths.dir,
       file: paths.file,
-      records: new Map(latest.map((record) => [record.id, record])),
+      records: latestById(parsed.records),
       lines: parsed.lines,
       bytes: parsed.bytes,
       corrupt: parsed.corrupt,
@@ -789,6 +803,7 @@ export class MemoryStore {
         if (current === undefined) continue
         if (options.requireDeleted && current.status !== 'deleted') return null
         if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) return null
+        if (options.guard && !options.guard(current)) return null
         const fields = typeof patch === 'function' ? patch(current) : patch
         if (current.status === 'deleted' && !options.restore && fields.status !== 'deleted') return null
         if (current.status === 'deleted' && fields.status === 'deleted') return { record: current }
@@ -804,7 +819,10 @@ export class MemoryStore {
   }
 
   /** Validate and commit one scope before applying any irreversible side effects. */
-  updateBatch(ids, scope, projectKey, patch, { restore = false } = {}) {
+  updateBatch(ids, scope, projectKey, patch, { restore = false, guard = null } = {}) {
+    // All edits are based on the same snapshot. Two edits for one ID would
+    // otherwise publish different records with the same revision.
+    if (new Set(ids).size !== ids.length) throw new Error('duplicate memory id in batch')
     this.#beforeWrite?.()
     const state = this.#state(scope, projectKey)
     const outcome = this.#withLock(() => {
@@ -812,6 +830,9 @@ export class MemoryStore {
       const changes = ids.map(id => {
         try {
           const current = state.records.get(id)
+          // Maintenance scans may race a pin, edit, restore or purge. Check
+          // the live revision under the writer lease and skip just that ID.
+          if (guard && (!current || !guard(current))) return null
           if (!current) throw new Error('memory not found in the requested scope')
           const fields = patch(current)
           if (current.status === 'deleted' && !restore && fields.status !== 'deleted') throw new Error('memory is deleted')
@@ -820,7 +841,7 @@ export class MemoryStore {
         } catch (error) {
           throw Object.assign(error, { memoryId: id })
         }
-      })
+      }).filter(Boolean)
       return { changes, ...this.#appendCommitted(state, changes) }
     })
     this.#publishChanges(state, outcome.changes, outcome.compact)
@@ -1091,7 +1112,7 @@ export class MemoryStore {
     if (stamp === state.stamp && !state.intent) return false
     const previousRecords = [...state.records.values()]
     const parsed = readJsonl(state.file, this.#root)
-    state.records = new Map(latestRevisions(parsed.records).map((record) => [record.id, record]))
+    state.records = latestById(parsed.records)
     if (state.aggregate != null) state.aggregate = buildAggregate(state.records.values())
     state.lines = parsed.lines
     state.bytes = parsed.bytes

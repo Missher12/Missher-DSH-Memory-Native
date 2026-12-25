@@ -1,6 +1,6 @@
 import { temporaryRoot } from './temporary-root.js'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -480,4 +480,96 @@ test('plugin entry uses the idle timer, session activity and original maintenanc
   assert.equal(stats.idleMaintenance, 'done')
   assert.ok(existsSync(stats.maintenance.backedUp))
   assert.equal(modelCalls, 0)
+})
+
+test('activation preloads only local weights, with injection and semantic search enabled', async t => {
+  const root = temporaryRoot(t, 'dsh-memory-preload-')
+  for (const inject of [false, true]) for (const enabled of [false, true]) {
+    const { ctx, effects } = fakeContext(root)
+    let warms = 0, embeds = 0
+    const engine = { state: 'idle', warmLocal() { warms++ }, embed() { embeds++ }, dispose() {} }
+    apply(ctx, { dataDir: join(root, String(inject) + enabled), inject: { enabled: inject },
+      maintenance: { enabled: false }, capture: { enabled: false } }, { semantic: { enabled, engine } })
+    const disposers = effects.map(start => start())
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(warms, Number(inject && enabled))
+      assert.equal(embeds, 0)
+    } finally {
+      disposers.reverse().forEach(stop => stop?.())
+    }
+  }
+})
+
+test('disposal while loading the protocol never publishes a late route or overwrites the next activation', async (t) => {
+  const root = temporaryRoot(t, 'dsh-memory-activation-race-')
+  for (const fallback of [true, false]) {
+    const dataDir = join(root, String(fallback))
+    let closed = false
+    const off = [], late = []
+    const webServer = { register() { if (closed) late.push('route'); return () => {} } }
+    const ctx = {
+      get: key => key === 'webServer' && fallback ? webServer : undefined,
+      on(name) { if (closed) late.push(name); return () => {} },
+      effect(factory, label) {
+        if (closed) late.push(label)
+        const dispose = factory()
+        if (typeof dispose === 'function') off.push(dispose)
+        return dispose
+      },
+      logger: { info() {}, warn() {} },
+    }
+    apply(ctx, { dataDir, capture: { enabled: false } }, { semantic: { enabled: false, allowDownload: false } })
+    closed = true
+    const disposed = off.splice(0).reverse().map(f => f())
+    const diagnostic = join(dataDir, 'panel-transport.json')
+    writeFileSync(diagnostic, 'new activation')
+    await Promise.all(disposed)
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    const seen = { late, content: readFileSync(diagnostic, 'utf8') }
+    await Promise.all(off.reverse().map(f => f()))
+    assert.deepEqual(seen, { late: [], content: 'new activation' })
+  }
+})
+
+test('a Typert self-check that settles after disposal cannot write into the next activation', async t => {
+  const { registerHooks } = await import('node:module')
+  const url = new URL('../scripts/bench-typert-stub.mjs', import.meta.url).href
+  const hooks = registerHooks({ resolve(name, ctx, next) {
+    return name === '@deepseek-ai/dsh-typert-protocol' ? { url, shortCircuit: true } : next(name, ctx)
+  } })
+  t.after(() => hooks.deregister())
+  const root = temporaryRoot(t, 'dsh-memory-self-test-race-')
+  for (const stage of ['import', 'invoke']) {
+    const dataDir = join(root, stage)
+    const off = []
+    let signal
+    const gate = Promise.withResolvers()
+    const gateway = { invoke({ peer }) { signal = peer.signal; return gate.promise } }
+    const ctx = {
+      get: key => key === 'typertGateway' ? gateway : undefined,
+      on() { return () => {} },
+      effect(factory) {
+        const dispose = factory()
+        if (typeof dispose === 'function') off.push(dispose)
+        return dispose
+      },
+      logger: { info() {}, warn() {} },
+    }
+    apply(ctx, {dataDir,capture:{enabled:false}}, {semantic:{enabled:false,allowDownload:false}})
+    if (stage === 'invoke') {
+      for (let i=0;!signal && i<100;i++) await new Promise(r=>setTimeout(r,5))
+      assert.ok(signal)
+      assert.equal(signal.aborted, false)
+    }
+    await Promise.all(off.reverse().map(f=>f()))
+    if (stage === 'invoke') assert.equal(signal.aborted, true)
+    const diagnostic = join(dataDir,'panel-transport.json')
+    writeFileSync(diagnostic, 'new activation')
+    gate.resolve()
+    await new Promise(r=>setImmediate(r))
+    if (stage === 'import') assert.equal(ctx.remote, undefined)
+    assert.equal(readFileSync(diagnostic,'utf8'), 'new activation')
+  }
 })

@@ -251,9 +251,14 @@ test('property: a turn syncs source metadata together and publishes only verifie
     const session = { id: `session-${count}`, header: { cwd: CWD } }
     const texts = Array.from({ length: count }, (_, i) => `手稿 ${i} 中文🙂e\u0301。${'校对文档。'.repeat(i * 80)}`)
     let parentSyncs = 0
-    let metadataWrites = 0
+    let metadataWrites = 0, bodies = 0
+    const barriers = []
     fs.openSync = function (path, ...args) {
-      if (path === sourceDir && args[0] === 'r') parentSyncs++
+      if (path === sourceDir && args[0] === 'r') {
+        parentSyncs++
+        barriers.push([bodies,metadataWrites])
+      }
+      if (String(path).startsWith(sourceDir + '/') && String(path).endsWith('.json.gz.tmp')) bodies++
       if (String(path).startsWith(sourceDir + '/') && String(path).endsWith('.json.tmp') && ++metadataWrites === failAt) {
         throw Object.assign(new Error('test metadata write failure'), { code: 'EIO' })
       }
@@ -267,7 +272,8 @@ test('property: a turn syncs source metadata together and publishes only verifie
     }
     try {
       submit()
-      assert.equal(parentSyncs, count + 1, 'each gzip precedes its metadata and one final directory sync closes the turn')
+      assert.equal(parentSyncs, 2)
+      assert.deepEqual(barriers, [[count, 0], [count, count]], 'all compressed bodies precede the metadata and the last sync closes the turn')
       const withoutFailed = texts.filter((_, i) => i + 1 !== failAt)
       const readback = intake => intake.sourceIds.map(id => readSource(directory, id)?.text)
       assert.deepEqual(readback(readTurnIntakes(directory).intakes[0]), withoutFailed)

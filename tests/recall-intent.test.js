@@ -95,3 +95,41 @@ test('code handoff summaries leave real questions, previous decisions and person
     assert.equal(localCodeTask(query), false, query)
   }
 })
+
+test('post-edit test summaries stay local without hiding independent questions about tests or memories', async () => {
+  const {localCodeQuery} = await import('../host/recall-intent.js')
+  for (const work of ['修复记忆插件的缓存模块', '优化长期记忆插件', '修改 src/net.ts']) {
+    for (const report of ['最后简要告诉我改了什么、跑了哪些测试。','改完后说明改了哪些文件，做了哪些验证。','最后列出改了什么和测试结果。']) {
+      assert.ok(localCodeQuery(work + '，' + report)?.includes(work))
+      for (const extra of ['之前为什么这么写？','上次跑了哪些测试？','谁决定的？','哪项测试不稳定？','沿用我的习惯','记忆里说什么？']) {
+        assert.equal(localCodeQuery(work + '，' + report + extra), null)
+      }
+    }
+  }
+  assert.ok(localCodeQuery('Fix src/api.ts. Report what you changed and which tests you ran.'))
+  assert.equal(localCodeQuery('Fix src/api.ts. Which tests failed yesterday?'),null)
+})
+
+test('task attribute grounding survives subject expansion without crossing an explicit subject boundary', async () => {
+  const {resolvePastWork} = await import('../host/work-recall.js')
+  const projectKey = 'test-project', now = Date.now()
+  for (const name of ['编译', '订单迁移', '缓存修复', '支付重构']) {
+    for (const label of ['代号', '编号', '名称']) for (const field of ['工具', '策略', '模型', '方案', '分支', '环境', '模式']) {
+      const ask = '上次这个项目的' + name + '任务' + label + '是什么？当时用的是什么' + field + '？'
+      const plans = recallQueryPlan(ask).filter(p => p.role === 'subquestion').map(p =>
+        ({...p, timeIntent:recallTimeIntent(p.query,now)}))
+      const row = { id:'mem_identity',scope:'project',projectKey,kind:'fact',status:'active',
+        content:'本次' + name + '任务' + label + '为 ID-77，' + field + '为青竹。' }
+      const recall = rows => resolvePastWork(plans, { now, projectKey,
+        allowed: r => r.projectKey === projectKey && r.status === 'active',
+        lexicalSearch: (_,opts) => rows.filter(r => opts.acceptRanked(r)).map(record => ({record})),
+      })
+      assert.deepEqual(recall([row])?.map(h => h.record.id), [row.id,row.id], ask)
+      for (const other of [[{...row,status:'candidate'}],[{...row,projectKey:'foreign'}],
+        [row,{...row,id:'mem_ambiguous'}],[{...row,content:row.content.replace('，','，其他任务')}],
+        [{...row,content:row.content.replace('青竹','未知')}]]){
+        assert.equal(recall(other), null, ask)
+      }
+    }
+  }
+})

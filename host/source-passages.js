@@ -107,12 +107,12 @@ export function hasSourceRecallGrant(root, sourceId, projectKey) {
   return sourcePattern.test(sourceId ?? '') && readGrantedSource(root, sourceId, projectKey) !== null
 }
 
-export function readGrantedSource(root, sourceId, projectKey, allowBlocked = false) {
+export function readGrantedSource(root, sourceId, projectKey, allowBlocked = false, maxTextBytes) {
   if (!isValidProjectKey(projectKey) || !sourcePattern.test(sourceId) || (!allowBlocked && !canReadSource(root, sourceId))) return null
   try {
     const grant = JSON.parse(readFileSync(join(directory(root, projectKey), sourceId + '.json'), 'utf8'))
     if (grant.version !== 1 || grant.sourceId !== sourceId || grant.projectKey !== projectKey) return null
-    const source = readSource(root, sourceId, { includeVerifiedHash: true })
+    const source = readSource(root, sourceId, { includeVerifiedHash: true, maxTextBytes })
     if (source?.projectKey !== projectKey || source.textHash !== grant.textHash || !permitted(source)) return null
     return { ...source, remembered: grant.remembered === true || explicitRememberText(source.text) !== null }
   } catch { return null }
@@ -128,6 +128,21 @@ function sourcePassage(source, from, to, sourceHash, timing) {
     ...(sourcePattern.test(source.previousUserSourceId ?? '') ? { previousUserSourceId: source.previousUserSourceId } : {}),
     evidenceRole: 'user', remembered: source.remembered, sourceRefs: [{ sourceId: source.id, sessionId: source.sessionId,
       messageId: source.messageId, role: 'user', sourceKind: 'user', from, to, ...timing, excerpt: content }] }
+}
+
+// Receipts may refer to an original passage, including an expanded sentence.
+// Rebuild only its exact range, under the current grant, without indexing it.
+export function readReceiptPassage(root, id, projectKey, now) {
+  const match = /^source:(src_[a-f0-9]{24}):(\d{1,16}):(\d{1,16})$/u.exec(id)
+  if (!match) return null
+  const from = Number(match[2]), to = Number(match[3])
+  if (from >= to || !Number.isSafeInteger(to)) return null
+  const source = readGrantedSource(root, match[1], projectKey)
+  if (!source || to > source.text.length || from < sessionBodyOffset(source.text)) return null
+  const timing = sourceTimeReference(source)
+  if (!sourceAvailableAt(timing, now)) return null
+  const record = sourcePassage(source, from, to, source.textHash, timing)
+  return record.id === id ? record : null
 }
 
 function passages(source) {
@@ -477,6 +492,19 @@ export class SourcePassageIndex {
       return true
     }
     return null
+  }
+
+  // A small speculative batch must never expand a long archive or create a grant.
+  shortPassage(sourceId, projectKey) {
+    if (!sourcePattern.test(sourceId ?? '') || !isValidProjectKey(projectKey)) return null
+    try {
+      const file = join(originalDirectory(this.#root), sourceId + '.json')
+      if (statSync(file).size > 8192 || statSync(file + '.gz', { throwIfNoEntry:false })?.size > 8192) return null
+      const source = readGrantedSource(this.#root, sourceId, projectKey, false, 1680)
+      if (!source || source.text.length > 420) return null
+      const record = passages(source)[0]
+      return record && sourceAvailableAt(record.sourceRefs[0], Date.now()) ? record : null
+    } catch { return null }
   }
 
   hasProjection(projectKey) { return Boolean(this.#projects.get(projectKey)?.projection) }

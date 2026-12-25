@@ -77,3 +77,36 @@ test('a changed source cannot keep a person handoff relation alive', async t=>{
   writeFileSync(join(root,'capture','sources',`${source.id}.json`),'{}\n')
   assert.doesNotMatch(await ask(),/周岚/u)
 })
+
+test('past file constraints require co-located user grants, even for two records in one capture', async t => {
+  for (const scenario of ['shared', 'different message', 'revoked', 'negative']) {
+    const root = mkdtempSync(join(tmpdir(), 'task-join-'))
+    t.after(() => rmSync(root,{recursive:true,force:true}))
+    const cwd = join(root,'A'), projectKey = projectIdentity(cwd).key
+    const task = 'cap_718294647890143686233523', sessionId = 'prior-task'
+    const clauses = ['帮我修复支付模块，订单存在空值。', (scenario === 'negative' ? '不得' : '') + '直接改 src/payment.js，保持测试文件不变。']
+    const sources = (scenario === 'different message' ? clauses : [clauses.join('')]).map((text,i) => ({
+      text, messageId: 'msg'+i, id: saveSource(root,{sessionId,messageId:'msg'+i,sourceKind:'user',role:'user',text,projectKey}).id,
+    }))
+    writeCaptureTask(root, {id:task,projectKey,sessionId,sourceIds:sources.map(s => s.id),
+      segment:{entries:sources.map(s => ({sourceId:s.id,from:0,to:s.text.length}))},status:'done'})
+    const store = new MemoryStore({root}).open()
+    const grants = clauses.map((excerpt,i) => {
+      const s = sources[i] ?? sources[0], from = s.text.indexOf(excerpt), to = from + excerpt.length
+      const r = store.write({scope:'project',projectKey,kind:'fact',confidence:.98,evidenceRole:'user',captureTaskId:task,
+        captureKey:task+':'+i+':check',content:i ? '该任务只改 src/payment.js。' : '支付模块需处理订单空值。',
+        sourceRefs:[{sessionId,messageId:s.messageId,sourceId:s.id,sourceKind:'user',role:'user',from,to,excerpt}]})
+      assert.ok(r.ok)
+      return {id:r.record.id,revision:r.record.revision,hash:r.record.contentHash,sourceId:s.id,from,to}
+    })
+    updateCaptureTask(root, task, {sourceGrants:scenario === 'revoked' ? grants.slice(0,1) : grants})
+    const handlers = {}, cleanups = []
+    apply({get:()=>undefined,on:(k,v)=>{handlers[k]=v},effect:f=>{const d=f();if(typeof d==='function')cleanups.push(d)},logger:{warn(){},debug(){}}},
+      {dataDir:root,capture:{enabled:false},maintenance:{enabled:false},obsidian:{autoSync:false}},{semantic:{enabled:false}})
+    t.after(()=>cleanups.reverse().forEach(fn=>fn()))
+    const messages = [{role:'user',source:{kind:'user'},content:'上次支付模块修复时，约定只能修改哪个源文件？'}]
+    const result = await handlers['agent/pre-step']({agent:{session:{id:'other',header:{cwd}}},messages},async()=>({kind:'enter',messages}))
+    const block = result.messages.filter(m=>m.source?.kind==='memory').flatMap(m=>m.content.map(b=>b.text)).join(' ')
+    assert.equal(block.includes('src/payment.js'), scenario === 'shared', scenario)
+  }
+})

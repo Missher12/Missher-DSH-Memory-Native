@@ -1,6 +1,6 @@
 /** Store complete records in compressed blocks; parse individual records on use. */
 import { newestRows } from './lexical-rebuild.js'
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 
 export const CACHE_FILE = 'derived-index-v1.bin'
@@ -9,7 +9,7 @@ const BLOCK_SIZE = 128 * 1024
 const lazy = new WeakMap()
 const authority = new WeakMap()
 const DEFERRED = Symbol('unloaded record field')
-const digest = (text) => `\0${createHash('sha256').update(text).digest('base64')}`
+const digest = (text) => `\0${hash('sha256', text, 'base64')}`
 
 // The normal record shape is created in its authority order so filling it in
 // does not change enumeration order or turn the search metadata into a slow
@@ -155,6 +155,13 @@ const handler = {
 
 /** Pack every current authority revision; index/graph use ordinal references. */
 export function packRecords(scopes, index, graph) {
+  return packRecordChunks(scopes, index, graph, false).next().value
+}
+
+// A host with an already-built index can share it during initial packing.
+// The caller abandons the iterator on any intervening authority change.
+export function* packRecordChunks(scopes, index, graph, cooperative = true) {
+  let deadline = performance.now() + 5
   const all = [], packedScopes = [], ordinals = new Map()
   for (const [key, state] of scopes) {
     const start = all.length
@@ -167,16 +174,22 @@ export function packRecords(scopes, index, graph) {
   const buckets = new Uint32Array(all.length)
   const blockIds = new Uint32Array(all.length), starts = new Uint32Array(all.length), lengths = new Uint32Array(all.length)
   const compressed = [], blockOffsets = [0]
-  let chunks = [], bytesInBlock = 0
+  // Keep one bounded scratch block. Encoding every row into its own
+  // Buffer and then joining the block duplicates the full corpus in churn.
+  let staging = null, bytesInBlock = 0
   const flush = () => {
-    if (chunks.length === 0) return
-    const block = deflateRawSync(Buffer.concat(chunks, bytesInBlock), { level: 1 })
+    if (!bytesInBlock) return
+    const block = deflateRawSync(staging.subarray(0, bytesInBlock), { level: 1 })
     compressed.push(block)
     blockOffsets.push(blockOffsets.at(-1) + block.length)
-    chunks = []
     bytesInBlock = 0
+    if (staging.length > BLOCK_SIZE) staging = null
   }
   for (let i = 0; i < all.length; i += 1) {
+    if (cooperative && !(i % 64) && performance.now() >= deadline) {
+      yield
+      deadline = performance.now() + 5
+    }
     const record = all[i], info = lazy.get(record), object = info?.target ?? record
     // Direct object edits are not committed revisions. Never persist them in a
     // derived snapshot that would then disagree with the unchanged JSONL.
@@ -195,7 +208,7 @@ export function packRecords(scopes, index, graph) {
       if (id === undefined) { id = column.values.length + 1; column.ids.set(value, id); column.values.push(value) }
       column.refs[i] = id
     }
-    let bytes
+    let bytes, remember = false
     if (info) {
       bytes = bytesOf(info)
       if (info.loaded) {
@@ -212,15 +225,19 @@ export function packRecords(scopes, index, graph) {
       if (!matches) {
         throw new Error('record changed without an authority revision')
       }
-      if (!original.startsWith('\0')) authority.set(record, digest(json))
-      bytes = Buffer.from(json)
+      remember = !original.startsWith('\0')
+      bytes = json
     }
-    if (bytesInBlock > 0 && bytesInBlock + bytes.length > BLOCK_SIZE) flush()
+    const size = typeof bytes === 'string' ? Buffer.byteLength(bytes) : bytes.length
+    if (bytesInBlock && bytesInBlock + size > BLOCK_SIZE) flush()
+    if (!staging || staging.length < size) staging = Buffer.allocUnsafe(Math.max(BLOCK_SIZE, size))
     blockIds[i] = compressed.length
     starts[i] = bytesInBlock
-    lengths[i] = bytes.length
-    chunks.push(bytes)
-    bytesInBlock += bytes.length
+    lengths[i] = size
+    const written = typeof bytes === 'string' ? staging.write(bytes, bytesInBlock, size) : bytes.copy(staging, bytesInBlock)
+    if (written !== size) throw new Error('incomplete record encoding')
+    if (remember) authority.set(record, digest(staging.subarray(bytesInBlock, bytesInBlock + size)))
+    bytesInBlock += size
   }
   flush()
   const references = (records, source) => Int32Array.from(records, (record) => {
@@ -323,14 +340,17 @@ export function unpackRecords(data) {
       if (refs[i] > values.length) throw new Error('invalid cached metadata')
     }
   }
-  function hotAt(i) {
+  function hotAt(i, scratch = null) {
     if (targets[i]) return targets[i]
-    const target = recordTarget()
+    // A one-pass filter never retains a row. Only readers that ask for an
+    // actual record should allocate a permanent target for its proxy.
+    const target = scratch ?? recordTarget()
     for (let j = 0; j < columns.length; j++) {
       const ref = columns[j].refs[i]
       if (ref) target[META_FIELDS[j]] = columns[j].values[ref - 1]
+      else if (scratch) target[META_FIELDS[j]] = undefined
     }
-    return targets[i] = target
+    return scratch ?? (targets[i] = target)
   }
   function recordAt(i) {
     if (records[i]) return records[i]

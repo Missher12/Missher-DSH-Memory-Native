@@ -10,21 +10,48 @@ import { EMBEDDING_MODEL, LocalEmbedding } from './embedding.js'
 import { RECALL_LOOKUP_BATCH_SIZE } from './recall.js'
 
 const digest = text => createHash('sha256').update(text).digest('hex')
-const encode = vector => Buffer.from(new Float32Array(vector).buffer).toString('base64')
+// Cache bytes are Float32. Validate the same representation in memory without
+// a Base64 round trip. Keep query precision and the left-to-right sum unchanged.
+const vectorKey = (record, contentHash, offset, text) =>
+  digest(`${record.id}\0${record.revision}\0${contentHash}\0${offset}\0${text}`)
+const DIMENSIONS = 384
+const encode = vector => Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength).toString('base64')
+function dot(a, b) {
+  let sum = 0
+  for (let i = 0; i < DIMENSIONS; i++) sum += a[i] * b[i]
+  return sum
+}
+
+function validVector(vector) {
+  if (vector.length !== DIMENSIONS) return null
+  let squared = 0
+  for (let i = 0; i < DIMENSIONS; i++) squared += vector[i] * vector[i]
+  const norm = Math.sqrt(squared)
+  // NaN and either infinity fail these comparisons.
+  return norm > .99 && norm < 1.01 ? vector : null
+}
+
+function modelVector(values) {
+  if (values?.length !== DIMENSIONS) return null
+  return validVector(new Float32Array(values))
+}
+
 function decode(text) {
   if (typeof text !== 'string' || text.length !== 2048) return null
   const bytes = Buffer.from(text, 'base64')
   if (bytes.length !== 1536) return null
-  const vector = new Float32Array(new Uint8Array(bytes).buffer)
-  const norm = Math.sqrt(vector.reduce((sum, v) => sum + v * v, 0))
-  return vector.every(Number.isFinite) && norm > .99 && norm < 1.01 ? vector : null
+  return validVector(new Float32Array(new Uint8Array(bytes).buffer))
 }
 
 const eligible = (record, projectKey) => record.scope === 'global' ||
   record.scope === 'project' && record.projectKey === projectKey
+// Share only a global memory's numeric projection inside this profile.
+// Notes and source passages carry their own per-project grants.
+const shareable = record => record?.scope === 'global' && record.kind !== 'knowledge' && record.kind !== 'source'
 const indexable = (record, projectKey) => eligible(record, projectKey) &&
   ['active', 'superseded'].includes(record.status) && !record.quoted
 export const STRONG_SEMANTIC_SCORE = 0.8
+const PASSAGE_BATCH = 4
 
 function* passageWindows(section, keepStatements) {
   for (let start = 0; start < section.length;) {
@@ -45,6 +72,8 @@ export class SemanticRecallIndex {
   #engineFactory
   #enabled
   #projects = new Map()
+  #global
+  #globalKeys
   #running = null
   #preparing = null
   #prepareGeneration = 0
@@ -55,6 +84,11 @@ export class SemanticRecallIndex {
   #retryAt = 0
   #recovering = false
   #preparedChunks = 0
+  #warming = null
+  #prefetched = new Map()
+  #prefetchTail = Promise.resolve()
+  #prefetching = new Set()
+  #speculation = new AbortController()
 
   constructor(root, options = {}) {
     this.#root = root
@@ -80,10 +114,17 @@ export class SemanticRecallIndex {
 
   status() {
     let indexed = 0, total = 0, queued = 0
+    const counted = new Set()
     for (const scope of this.#projects.values()) {
-      total += scope.entries.size
-      queued += scope.pending.size
-      for (const key of scope.entries.keys()) if (scope.vectors.has(key)) indexed++
+      for (const [key, entry] of scope.entries) {
+        if (shareable(entry.record)) {
+          if (counted.has(key)) continue
+          counted.add(key)
+        }
+        total++
+        if (scope.vectors.has(key)) indexed++
+        else if (scope.pending.has(key)) queued++
+      }
     }
     return { model: EMBEDDING_MODEL, state: !this.#enabled ? 'disabled'
       : this.#preparing ? (this.#prepareAction === 'import' ? 'importing' : 'preparing')
@@ -94,8 +135,79 @@ export class SemanticRecallIndex {
       error: this.#error || this.#engine.error ? 'model-preparation-failed' : null }
   }
 
+  async warmLocal() {
+    if (!this.#enabled || this.#disposed || this.#preparing || this.#error) return
+    if (this.#warming) return this.#warming
+    if (this.#engine.state === 'ready') return
+    this.#warming = Promise.resolve().then(() => this.#engine.warmLocal?.()).catch(() => {})
+      .finally(() => { this.#warming = null })
+    return this.#warming
+  }
+
+  // Only the ids of memories just delivered may enter the queue. Speculation
+  // cannot populate a search corpus, write to disk or start a model download.
+  prefetch(projectKey, ids, sessionId) {
+    if (!this.#enabled || this.#disposed || !ids?.length || !isValidProjectKey(projectKey) ||
+        !this.#engine.warmLocal || !this.#options.warmRecords || this.#prefetching.has(projectKey) ||
+        this.#prefetching.size >= 4) return
+    const selected = ids.slice(0, 4), {signal} = this.#speculation
+    this.#prefetching.add(projectKey)
+    this.#prefetchTail = this.#prefetchTail.then(async () => {
+      await this.#warming
+      await yieldToHost()
+      if (signal.aborted || this.#disposed || this.#running || this.#preparing || this.#error ||
+          this.#engine.state !== 'ready') return
+      const batch = new Map()
+      const scope = this.#projects.get(projectKey)
+      for (const row of this.#options.warmRecords(projectKey, selected, sessionId)) {
+        if (row.scope !== 'project' || row.status !== 'active' || !row.content || row.content.length > 420 ||
+            !this.#live(row, projectKey)) continue
+        const key = vectorKey(row, row.contentHash ?? digest(row.content), 0, row.content)
+        if (!scope?.vectors.has(key) && !this.#prefetched.has(projectKey + ':' + key)) batch.set(key, row)
+        if (batch.size === 4) break
+      }
+      if (!batch.size) return
+      const output = await this.#engine.embed([...batch.values()].map(row => row.content), 'passage', {signal})
+      if (signal.aborted || this.#disposed) return
+      let i = 0
+      for (const [key, row] of batch) {
+        const v = modelVector(output[i++])
+        if (v && this.#live(row, projectKey)) this.#prefetched.set(projectKey + ':' + key, v)
+      }
+      while (this.#prefetched.size > 32) this.#prefetched.delete(this.#prefetched.keys().next().value)
+    }).catch(() => {}).finally(() => this.#prefetching.delete(projectKey))
+    return this.#prefetchTail
+  }
+
+  clearPrefetch() {
+    this.#stopPrefetch()
+    this.#prefetched.clear()
+  }
+
+  #stopPrefetch() {
+    if (!this.#prefetching.size) return
+    this.#speculation.abort()
+    this.#speculation = new AbortController()
+  }
+
+  async #passageVectors(batch, projectKey) {
+    const missing = [], result = []
+    for (const [key, entry] of batch) {
+      // Another project may have completed this batch while we waited.
+      const cached = shareable(entry.record) ? this.#global.vectors.get(key)
+        : this.#prefetched.get(projectKey + ':' + key)
+      if (!cached) missing.push(entry.text)
+      result.push(cached)
+    }
+    if (!missing.length) return result
+    const output = await this.#engine.embed(missing, 'passage')
+    let i = 0
+    return result.map(v => v ?? modelVector(output[i++]))
+  }
+
   prepare({ action = 'prepare', sourceDir } = {}) {
     if (!this.#enabled || this.#disposed) throw new Error('本地语义召回当前不可用')
+    this.clearPrefetch()
     if (action === 'cancel') {
       this.#prepareGeneration++
       this.#engine.cancel?.()
@@ -143,12 +255,19 @@ export class SemanticRecallIndex {
     this.#pump()
   }
 
-  async #scope(projectKey) {
+  #scope(projectKey) {
     if (this.#projects.has(projectKey)) return this.#projects.get(projectKey)
-    const file = join(this.#root, '.cache', 'semantic', EMBEDDING_MODEL, projectKey + '.jsonl')
-    const scope = { file, entries: new Map(), records: new Map(), vectors: new Map(), pending: new Map(), queue: [], datedSearches: new Set(),
-      queueCursor: 0, queueDead: 0, reconciled: false, loading: null, persistTail: Promise.resolve(), tombstones: 0, bytes: 0 }
+    const dir = join(this.#root, '.cache', 'semantic', EMBEDDING_MODEL)
+    this.#global ??= this.#cache(join(dir, 'shared', 'global.jsonl'))
+    const scope = this.#cache(join(dir, projectKey + '.jsonl'))
+    Object.assign(scope, { entries: new Map(), records: new Map(), pending: new Map(), queue: [], datedSearches: new Set(),
+      readers: 0, waiting: new Map(), queueCursor: 0, queueDead: 0, reconciled: false })
     this.#projects.set(projectKey, scope)
+    return scope
+  }
+
+  #cache(file) {
+    const scope = { file, vectors: new Map(), persistTail: Promise.resolve(), tombstones: 0, bytes: 0 }
     scope.loading = (async () => {
       try {
         const info = await stat(file)
@@ -166,7 +285,6 @@ export class SemanticRecallIndex {
         }
       } catch (error) { if (error.code !== 'ENOENT') scope.cacheError = error.message }
     })()
-    await scope.loading
     return scope
   }
 
@@ -175,8 +293,13 @@ export class SemanticRecallIndex {
     const data = rows.map(row => JSON.stringify(row) + '\n').join('')
     scope.persistTail = scope.persistTail.catch(() => {}).then(async () => {
       if (this.#disposed) return
-      await mkdir(join(scope.file, '..'), { recursive: true, mode: 0o700 })
-      await appendFile(scope.file, data, { mode: 0o600 })
+      // Most batches append to an existing cache. Recover if it was evicted.
+      try { await appendFile(scope.file, data, { mode: 0o600 }) }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        await mkdir(join(scope.file, '..'), { recursive: true, mode: 0o700 })
+        await appendFile(scope.file, data, { mode: 0o600 })
+      }
       scope.bytes += Buffer.byteLength(data)
     })
     await scope.persistTail
@@ -187,7 +310,8 @@ export class SemanticRecallIndex {
     scope.tombstones += keys.length
     await this.#append(scope, keys.map(key => ({ key, deleted: true })))
     if (scope.tombstones < 256 || this.#disposed) return
-    const compacted = [...scope.vectors].map(([key, vector]) => ({ key, vector: encode(vector) }))
+    const compacted = [...scope.vectors].filter(([key]) => !shareable(scope.entries?.get(key)?.record))
+      .map(([key, vector]) => ({ key, vector: encode(vector) }))
     scope.persistTail = scope.persistTail.catch(() => {}).then(async () => {
       if (this.#disposed) return
       await mkdir(join(scope.file, '..'), { recursive: true, mode: 0o700 })
@@ -225,7 +349,7 @@ export class SemanticRecallIndex {
     for (const key of previous.keys) {
       scope.entries.delete(key)
       if (scope.pending.delete(key)) scope.queueDead++
-      if (scope.vectors.delete(key)) retired.push(key)
+      if (scope.vectors.delete(key) && !shareable(previous.record)) retired.push(key)
     }
     scope.records.delete(id)
     this.#compactQueue(scope)
@@ -241,7 +365,7 @@ export class SemanticRecallIndex {
     return null
   }
 
-  #reconcile(scope, records, projectKey, partial) {
+  #reconcile(scope, records, projectKey, partial, promoted) {
     const seen = new Set(), retired = []
     for (const record of records) {
       if (!indexable(record, projectKey)) continue
@@ -270,10 +394,22 @@ export class SemanticRecallIndex {
         const section = typeof part === 'string' ? part : part.text
         const datedOnly = typeof part !== 'string' && part.datedOnly === true
         for (const [from, text] of passageWindows(section, knowledge)) {
-          const key = digest(`${record.id}\0${record.revision}\0${contentHash}\0${offset + from}\0${text}`)
+          const key = vectorKey(record, contentHash, offset + from, text)
           const entry = { record, text, datedOnly }
           keys.push(key)
           scope.entries.set(key, entry)
+          if (shareable(record)) {
+            this.#globalKeys.add(key)
+            const cached = this.#global.vectors.get(key)
+            const legacy = scope.vectors.get(key)
+            if (cached) scope.vectors.set(key, cached)
+            else if (legacy && this.#live(record, projectKey)) {
+              this.#global.vectors.set(key, legacy)
+              promoted.push({ key, vector: encode(legacy) })
+            }
+            // Retire old project-local copies lazily, after loading their value.
+            if (legacy) retired.push(key)
+          }
           if (knowledge && from > 0) later.push(key)
           else this.#enqueue(scope, key, entry)
           this.#preparedChunks++
@@ -312,13 +448,34 @@ export class SemanticRecallIndex {
   }
 
   #takeBatch() {
+    // A live lookup gets the next batch ahead of background catch-up.
+    // Rotate peers after each batch so two foreground projects share turns.
     const scopes = [...this.#projects.entries()]
+    if (scopes.length > 1) scopes.sort((a, b) => (b[1].readers > 0) - (a[1].readers > 0))
     const cleanup = []
     for (const [projectKey, scope] of scopes) {
       const retired = []
       const batch = []
-      while (scope.queueCursor < scope.queue.length && batch.length < 4) {
-        const key = scope.queue[scope.queueCursor++], entry = scope.pending.get(key)
+      // A foreground reader may be waiting behind thousands of unrelated
+      // historical passages in this same project. Keep the original queue for
+      // catch-up and pull at most one eligible batch ahead of it.
+      const next = new Set()
+      fill: for (const lane of ['first', 'remaining']) {
+        for (const waiter of scope.waiting.values()) {
+          for (const key of waiter[lane]) {
+            if (scope.pending.has(key)) next.add(key)
+            else waiter[lane].delete(key)
+            if (next.size === PASSAGE_BATCH) break fill
+          }
+        }
+      }
+      const priority = next.values()
+      while (batch.length < PASSAGE_BATCH) {
+        let key = priority.next().value
+        if (key) scope.queueDead++
+        else if (scope.queueCursor < scope.queue.length) key = scope.queue[scope.queueCursor++]
+        else break
+        const entry = scope.pending.get(key)
         if (!entry) continue
         scope.pending.delete(key)
         if (scope.entries.get(key) !== entry || scope.vectors.has(key)) continue
@@ -331,7 +488,13 @@ export class SemanticRecallIndex {
       }
       this.#compactQueue(scope)
       if (retired.length) cleanup.push({ scope, keys: retired })
-      if (batch.length) return { scope, projectKey, batch, cleanup }
+      if (batch.length) {
+        if (scopes.length > 1) {
+          this.#projects.delete(projectKey)
+          this.#projects.set(projectKey, scope)
+        }
+        return { scope, projectKey, batch, cleanup }
+      }
     }
     return cleanup.length ? { cleanup } : null
   }
@@ -348,8 +511,7 @@ export class SemanticRecallIndex {
         const { scope, projectKey, batch } = work
         let vectors
         try {
-          const output = await this.#engine.embed(batch.map(([, entry]) => entry.text), 'passage')
-          vectors = batch.map((_, i) => decode(encode(output[i])))
+          vectors = await this.#passageVectors(batch, projectKey)
           if (vectors.some(vector => !vector)) throw new Error('本地语义模型返回无效向量')
         }
         catch (error) {
@@ -357,7 +519,7 @@ export class SemanticRecallIndex {
           throw error
         }
         if (this.#disposed) return
-        const rows = [], retired = []
+        const rows = [], shared = [], retired = []
         for (let i = 0; i < batch.length; i++) {
           const [key, entry] = batch[i]
           if (scope.entries.get(key) !== entry || !this.#live(entry.record, projectKey)) {
@@ -366,10 +528,16 @@ export class SemanticRecallIndex {
           }
           const vector = vectors[i]
           scope.vectors.set(key, vector)
-          rows.push({ key, vector: encode(vector) })
+          if (shareable(entry.record)) {
+            if (!this.#global.vectors.has(key)) {
+              this.#global.vectors.set(key, vector)
+              shared.push({ key, vector: encode(vector) })
+            }
+          } else rows.push({ key, vector: encode(vector) })
         }
-        try { await this.#append(scope, rows) }
+        try { await Promise.all([this.#append(scope, rows), this.#append(this.#global, shared)]) }
         catch (error) {
+          for (const { key } of shared) this.#global.vectors.delete(key)
           for (const [key, entry] of batch) {
             if (scope.entries.get(key) !== entry) continue
             scope.vectors.delete(key)
@@ -382,8 +550,15 @@ export class SemanticRecallIndex {
             if (scope.vectors.delete(key)) retired.push(key)
           }
         }
+        const withdrawn = shared.filter(row => retired.includes(row.key)).map(row => row.key)
+        for (const key of withdrawn) this.#global.vectors.delete(key)
+        await this.#tombstone(this.#global, withdrawn)
         await this.#tombstone(scope, [...new Set(retired)])
-        await new Promise(resolve => setTimeout(resolve, 0))
+        for (const [wake, { first, remaining }] of scope.waiting) {
+          for (const [key] of batch) remaining.delete(key)
+          if (!remaining.size || !scope.pending.size || batch.some(([key]) => first.has(key))) wake(scope.pending.size > 0)
+        }
+        await yieldToHost()
       }
     })().catch(error => {
       this.#fail(error)
@@ -415,6 +590,7 @@ export class SemanticRecallIndex {
   async search(queries, records, { projectKey, signal, waitMs = 6000, eligibleForQuery, recordForQuery,
     partial = false, deferCorpus = false } = {}) {
     if (!this.#enabled || this.#disposed || signal?.aborted || !isValidProjectKey(projectKey)) return queries.map(() => [])
+    this.#stopPrefetch()
     if (this.#error && Date.now() >= this.#retryAt) {
       this.#engine.dispose?.()
       this.#engine = this.#engineFactory()
@@ -428,25 +604,48 @@ export class SemanticRecallIndex {
     const positions = queries.map((_, index) => index).filter(index =>
       !eligibleForQuery || corpus.some(record => indexable(record, projectKey) && eligibleForQuery(record, index)))
     if (partial && (corpus.length === 0 || positions.length === 0)) return queries.map(() => [])
-    const scope = await this.#scope(projectKey)
-    await scope.loading
+    const scope = this.#scope(projectKey)
+    await Promise.all([scope.loading, this.#global.loading])
     if (signal?.aborted || this.#disposed) return queries.map(() => [])
-    // Passage vectors are shared. Each request keeps its own authorized date view.
-    const notes = new Map()
+    // Only the numeric vectors are shared. A concurrent partial reconciliation
+    // can introduce a row or replace a revision while a query is embedding.
+    const requestedRows = new Map()
     let hasDatedNotes = false
     for (const record of corpus) {
-      if (record.kind !== 'knowledge' || !indexable(record, projectKey)) continue
-      notes.set(record.id, record)
-      hasDatedNotes ||= record.noteReferenceTimes?.some(Number.isFinite) === true
+      if (!indexable(record, projectKey)) continue
+      requestedRows.set(record.id, record)
+      hasDatedNotes ||= record.kind === 'knowledge' && record.noteReferenceTimes?.some(Number.isFinite) === true
     }
     const requestedRecord = record => {
-      if (record?.kind !== 'knowledge') return record
-      const requested = notes.get(record.id)
-      return requested?.revision === record.revision && requested.contentHash === record.contentHash ? requested : null
+      if (!record) return null
+      const requested = requestedRows.get(record.id)
+      if (!requested || requested === record) return requested
+      return requested.revision === record.revision && requested.contentHash === record.contentHash &&
+        requested.kind === record.kind && requested.status === record.status && requested.scope === record.scope &&
+        (requested.contentHash || requested.content === record.content) ? requested : null
     }
-    if (hasDatedNotes) scope.datedSearches.add(notes)
+    scope.readers++
+    if (hasDatedNotes) scope.datedSearches.add(requestedRows)
     try {
-      const retired = this.#reconcile(scope, corpus, projectKey, partial)
+      this.#globalKeys ??= new Set(this.#global.vectors.keys())
+      const promoted = [], withdrawn = []
+      const retired = this.#reconcile(scope, corpus, projectKey, partial, promoted)
+      if (!partial) {
+        // Only a complete authoritative view can retire global revisions.
+        for (const key of this.#globalKeys) {
+          if (shareable(scope.entries.get(key)?.record)) continue
+          this.#globalKeys.delete(key)
+          if (this.#global.vectors.delete(key)) withdrawn.push(key)
+          // Invalidate references and queued work in other open projects.
+          // The next lookup supplies its own authorized replacement record.
+          for (const peer of this.#projects.values()) {
+            const record = peer.entries.get(key)?.record
+            if (shareable(record)) this.#removeRecord(peer, record.id, [])
+          }
+        }
+      }
+      if (promoted.length) await this.#append(this.#global, promoted)
+      if (withdrawn.length) await this.#tombstone(this.#global, withdrawn)
       await this.#tombstone(scope, retired)
       if (!scope.entries.size || this.#error || positions.length === 0 || signal?.aborted || this.#disposed) return queries.map(() => [])
       const keys = partial ? [...new Set(corpus.flatMap(record =>
@@ -464,50 +663,67 @@ export class SemanticRecallIndex {
       }
       return signal?.aborted || this.#disposed ? queries.map(() => []) : hits
     } finally {
-      if (hasDatedNotes) scope.datedSearches.delete(notes)
+      scope.readers--
+      if (hasDatedNotes) scope.datedSearches.delete(requestedRows)
     }
   }
 
   async #rankQueryBatch({ queries, positions, hits, scope, projectKey, signal, waitMs,
     eligibleForQuery, recordForQuery, keys, requestedRecord }) {
+    const batch = new AbortController()
     let timer, stopWaiting
     const timeout = new Promise(resolve => {
-      stopWaiting = () => resolve(null)
+      stopWaiting = () => { resolve(null); batch.abort() }
       timer = setTimeout(stopWaiting, waitMs)
     })
     signal?.addEventListener?.('abort', stopWaiting, { once: true })
     try {
       const vectors = await Promise.race([
-        this.#engine.embed(positions.map(index => queries[index]), 'query').catch(error => {
-          this.#fail(error)
+        this.#engine.embed(positions.map(index => queries[index]), 'query', { signal: batch.signal }).catch(error => {
+          if (!batch.signal.aborted) this.#fail(error)
           return null
         }),
         timeout,
       ])
       if (!vectors || signal?.aborted || this.#disposed) return
-      if (positions.some((_, i) => !decode(encode(vectors[i])))) {
+      if (positions.some((_, i) => !modelVector(vectors[i]))) {
         this.#fail(new Error('invalid query vector'))
         return
       }
       this.#restored()
-      const rank = () => positions.forEach((queryIndex, index) => {
-        hits[queryIndex] = this.#rank(scope, vectors[index], projectKey,
-          eligibleForQuery && ((record, datedOnly) => eligibleForQuery(record, queryIndex, datedOnly)), keys,
-          recordForQuery && (record => recordForQuery(record, queryIndex)), requestedRecord)
-      })
-      rank()
-      const missing = positions.filter(index => !hits[index].some(hit => hit.score >= STRONG_SEMANTIC_SCORE))
       const indexing = this.#running
-      if (!indexing || !missing.length) return
-      for (const key of keys ?? scope.entries.keys()) {
-        const entry = scope.entries.get(key)
-        const requested = requestedRecord(entry?.record)
-        if (!requested || scope.vectors.has(key) ||
-            (eligibleForQuery && !missing.some(index => eligibleForQuery(requested, index, entry.datedOnly)))) continue
-        // Reuse any time left in this batch while its first passages finish.
-        await Promise.race([indexing, timeout])
-        if (!signal?.aborted && !this.#disposed) rank()
-        break
+      // Decide readiness separately for each query. A cached global vector
+      // or an ineligible historical row says nothing about current local work.
+      const rank = () => {
+        const first = new Set(), remaining = new Set()
+        positions.forEach((queryIndex, index) => {
+          const progress = indexing && { ready: false, local: false, pending: [], pendingLocal: [] }
+          const ranked = this.#rank(scope, vectors[index], projectKey,
+            eligibleForQuery && ((record, datedOnly) => eligibleForQuery(record, queryIndex, datedOnly)), keys,
+            recordForQuery && (record => recordForQuery(record, queryIndex)), requestedRecord, progress)
+          hits[queryIndex] = ranked
+          if (!progress?.pending.length) return
+          const needsLocal = progress.pendingLocal.length && !progress.local
+          if (!needsLocal && ranked.some(hit => hit.score >= STRONG_SEMANTIC_SCORE)) return
+          // Weak results still wait for the rest of their eligible set. They
+          // neither wake on each batch nor wait for other queries' passages.
+          for (const key of progress.pending) remaining.add(key)
+          if (!progress.ready || needsLocal) {
+            for (const key of needsLocal ? progress.pendingLocal : progress.pending.slice(0, PASSAGE_BATCH)) first.add(key)
+          }
+        })
+        return remaining.size ? { first, remaining } : null
+      }
+      let pending = rank()
+      while (pending) {
+        const ready = Promise.withResolvers()
+        scope.waiting.set(ready.resolve, pending)
+        let more
+        try { more = await Promise.race([ready.promise, indexing, timeout]) }
+        finally { scope.waiting.delete(ready.resolve) }
+        if (signal?.aborted || this.#disposed) return
+        pending = rank()
+        if (!more) break
       }
     } finally {
       clearTimeout(timer)
@@ -515,23 +731,36 @@ export class SemanticRecallIndex {
     }
   }
 
-  #rank(scope, vector, projectKey, eligibleForQuery, keys, recordForQuery, requestedRecord) {
+  #rank(scope, vector, projectKey, eligibleForQuery, keys, recordForQuery, requestedRecord, progress) {
     const hits = new Map()
-    for (const key of keys ?? scope.vectors.keys()) {
+    for (const key of keys ?? scope.entries.keys()) {
       const candidate = scope.vectors.get(key)
+      if (!candidate && !progress) continue
       const entry = scope.entries.get(key)
       const requested = requestedRecord(entry?.record)
-      if (!candidate || !requested || eligibleForQuery && !eligibleForQuery(requested, entry.datedOnly)) continue
-      const score = candidate.reduce((sum, value, i) => sum + value * vector[i], 0)
+      if (!requested || eligibleForQuery && !eligibleForQuery(requested, entry.datedOnly)) continue
+      if (!candidate) {
+        progress.pending.push(key)
+        if (requested.scope === 'project' && progress.pendingLocal.length < PASSAGE_BATCH) progress.pendingLocal.push(key)
+        continue
+      }
+      if (progress) {
+        progress.ready = true
+        progress.local ||= requested.scope === 'project'
+      }
+      const score = dot(candidate, vector)
       if (score < .7 || (hits.get(entry.record.id)?.score ?? 0) >= score) continue
-      const record = recordForQuery ? recordForQuery(requested) : requested
-      hits.set(record.id, { record: { ...record, recallContent: entry.text },
-        score, semantic: true, matched: [], termScores: [] })
+      // Rank one winning passage per record. Materialize only the batches
+      // that need an authority check, including refills after stale results.
+      hits.set(entry.record.id, { requested, text: entry.text, score })
     }
     const ranked = [...hits.values()].sort((a, b) => b.score - a.score)
     const live = []
     for (let offset = 0; offset < ranked.length && live.length < 20; offset += 24) {
-      const batch = ranked.slice(offset, offset + 24)
+      const batch = ranked.slice(offset, offset + 24).map(({ requested, text, score }) => {
+        const record = recordForQuery ? recordForQuery(requested) : requested
+        return { record: { ...record, recallContent: text }, score, semantic: true, matched: [], termScores: [] }
+      })
       const current = this.#liveMany(batch, projectKey)
       for (const hit of batch) if (current.has(hit)) live.push(hit)
     }
@@ -543,5 +772,5 @@ export class SemanticRecallIndex {
     await preparation?.catch(() => {})
     await this.#running
   }
-  dispose() { this.#disposed = true; this.#prepareGeneration++; this.#preparing = null; this.#engine.dispose?.() }
+  dispose() { this.clearPrefetch(); this.#disposed = true; this.#prepareGeneration++; this.#preparing = null; this.#engine.dispose?.() }
 }

@@ -240,3 +240,37 @@ test('property: panel snapshots track latest revisions, reject stale retries and
   fs.rmSync(turns)
   assert.deepEqual(pipeline.status().intakes, { total: 0, pending: 0, corrupt: 0 })
 })
+
+test('startup reads an unchanged capture journal once and rechecks a concurrent revision or replacement', t => {
+  const { root, tasks } = fixture(t)
+  const first = { id: taskId(1), status: 'done', revision: 1, automaticCalls: 2, automaticCallDay: dayKey(NOW), automaticCallAt: NOW }
+  const next = { ...first, revision: 2, automaticCalls: 7 }
+  const read = fs.readFileSync
+  for (const action of ['unchanged', 'append', 'replace', 'damaged', 'transient']) {
+    fs.writeFileSync(tasks, encode([first]) + (action === 'damaged' ? 'broken\n' : ''))
+    let reads = 0
+    fs.readFileSync = function (file, ...args) {
+      const data = read.call(this, file, ...args)
+      if (file === tasks && ++reads === 1) {
+        if (action === 'append') fs.appendFileSync(tasks, encode([next]))
+        if (action === 'replace') {
+          const old = fs.statSync(tasks)
+          fs.writeFileSync(tasks + '.new', encode([next]))
+          fs.utimesSync(tasks + '.new', old.atime, old.mtime)
+          fs.renameSync(tasks + '.new', tasks)
+        }
+        if (action === 'transient') throw Object.assign(new Error('temporary read failure'), { code: 'EIO' })
+      }
+      return data
+    }
+    let pipeline
+    try {
+      syncBuiltinESMExports()
+      pipeline = new CapturePipeline({ store: { root }, config: resolveConfig(), clock: () => NOW })
+    } finally { fs.readFileSync = read; syncBuiltinESMExports() }
+    try {
+      assert.equal(pipeline.status().budget.used, ['append', 'replace'].includes(action) ? 7 : 2, action)
+      assert.equal(reads, action === 'unchanged' ? 1 : 2, action)
+    } finally { pipeline.dispose() }
+  }
+})

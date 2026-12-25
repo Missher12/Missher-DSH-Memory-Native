@@ -344,6 +344,7 @@ export function computeStats(backend, raw, trustedSessionProjectKey = null) {
     captureStorage: captureState?.storage ?? null,
     captureStorageState: captureState?.storageState ?? null,
     captureEnabled: backend.config?.capture?.enabled === true,
+    captureAutoRetry: backend.config?.capture?.autoRetry === true,
     injectEnabled: backend.config?.inject?.enabled === true,
     injectMaxTokens: backend.config?.inject?.maxTokens ?? null,
     injectOpeningProjectKey: backend.config?.inject?.openingProjectKey ?? null,

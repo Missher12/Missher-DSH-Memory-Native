@@ -2,26 +2,40 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { ensureEmbeddingModel } from './embedding.js'
 import * as ort from '../vendor/embedding/ort.wasm.min.mjs'
 
-ort.env.wasm.numThreads = 1
-ort.env.wasm.wasmPaths = {
-  mjs: new URL('../vendor/embedding/ort-wasm-simd-threaded.mjs', import.meta.url),
-  wasm: new URL('../vendor/embedding/ort-wasm-simd-threaded.wasm', import.meta.url),
+let tokenizer, session
+async function load() {
+  if (workerData.checkLocal) {
+    const found = await ensureEmbeddingModel(workerData.modelDir, { allowDownload: false }).catch(() => null)
+    if (!found) {
+      parentPort.postMessage({ missing: true })
+      return
+    }
+  }
+  ort.env.wasm.numThreads = 1
+  ort.env.wasm.wasmPaths = {
+    mjs: new URL('../vendor/embedding/ort-wasm-simd-threaded.mjs', import.meta.url),
+    wasm: new URL('../vendor/embedding/ort-wasm-simd-threaded.wasm', import.meta.url),
+  }
+  globalThis[Symbol.for('onnxruntime')] = ort
+  const { XLMRobertaTokenizer } = await import('../vendor/embedding/transformers.min.mjs')
+  tokenizer = new XLMRobertaTokenizer(JSON.parse(readFileSync(join(workerData.modelDir, 'tokenizer.json'))),
+    JSON.parse(readFileSync(join(workerData.modelDir, 'tokenizer_config.json'))))
+  session = await ort.InferenceSession.create(new Uint8Array(readFileSync(join(workerData.modelDir, 'model_quantized.onnx'))),
+    { executionProviders: ['wasm'], graphOptimizationLevel: 'all' })
+  parentPort.on('message', enqueue)
+  parentPort.postMessage({ ready: true })
 }
-globalThis[Symbol.for('onnxruntime')] = ort
-const { XLMRobertaTokenizer } = await import('../vendor/embedding/transformers.min.mjs')
-const tokenizer = new XLMRobertaTokenizer(JSON.parse(readFileSync(join(workerData.modelDir, 'tokenizer.json'))),
-  JSON.parse(readFileSync(join(workerData.modelDir, 'tokenizer_config.json'))))
-const session = await ort.InferenceSession.create(new Uint8Array(readFileSync(join(workerData.modelDir, 'model_quantized.onnx'))),
-  { executionProviders: ['wasm'], graphOptimizationLevel: 'all' })
 
-async function embed(text) {
+async function embed(text, cancelled) {
   const tokens = tokenizer(text, { truncation: false }), ids = tokens.input_ids.data
   const vector = new Float32Array(384)
   // Cover every token; unusually long Unicode input must not lose its tail.
   let windows = 0
   for (let from = 1; from < ids.length - 1; from += 448) {
+    if (Atomics.load(cancelled, 0)) return null
     const body = ids.slice(from, Math.min(ids.length - 1, from + 510))
     const inputIds = new BigInt64Array(body.length + 2)
     inputIds[0] = ids[0]; inputIds.set(body, 1); inputIds[inputIds.length - 1] = ids[ids.length - 1]
@@ -44,13 +58,18 @@ async function embed(text) {
 }
 
 let queue = Promise.resolve()
-parentPort.on('message', message => {
+function enqueue(message) {
   queue = queue.then(async () => {
     try {
-      const vectors = []
-      for (const text of message.texts) vectors.push(await embed(text))
-      parentPort.postMessage({ id: message.id, vectors })
+      const { id, texts, cancelled } = message
+      const vectors = [], batch = new Map()
+      for (const text of texts) {
+        if (Atomics.load(cancelled, 0)) return
+        if (!batch.has(text)) batch.set(text, await embed(text, cancelled))
+        vectors.push(batch.get(text))
+      }
+      if (!Atomics.load(cancelled, 0)) parentPort.postMessage({ id, vectors })
     } catch (error) { parentPort.postMessage({ id: message.id, error: error.message }) }
   })
-})
-parentPort.postMessage({ ready: true })
+}
+await load()

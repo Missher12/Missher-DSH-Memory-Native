@@ -42,7 +42,7 @@
     const settingsDrafts = new WeakMap()
     function settingsKeys(group) {
       if (group==='obsidian') return ['obsidianAuto','obsidianVault','obsidianFolder']
-      if (group==='capture') return ['capture','inject','budget','retention','maintenance']
+      if (group==='capture') return ['capture','autoRetry','inject','budget','retention','maintenance']
       return []
     }
 
@@ -135,10 +135,10 @@
       if (!settingsDrafts.has(sessionStore)) settingsDrafts.set(sessionStore,savedDrafts)
       const [sharing,setSharing] = React.useState(null)
       const [currentDraft, setDraft] = React.useState({
-        capture: true, inject: true, budget: '360', retention: '90', maintenance: true,
+        capture: true, autoRetry: false, inject: true, budget: '360', retention: '90', maintenance: true,
         obsidianVault: '', obsidianAuto: false, obsidianFolder: 'DSH Memory',
       })
-      const { capture, inject, budget, retention, maintenance, obsidianVault, obsidianAuto, obsidianFolder } = currentDraft
+      const { capture, autoRetry, inject, budget, retention, maintenance, obsidianVault, obsidianAuto, obsidianFolder } = currentDraft
       const [baseline, setBaseline] = React.useState(null)
       const baselineRef = React.useRef(null)
       const draftRef = React.useRef(null)
@@ -178,6 +178,7 @@
             (stats.obsidianVaultPath !== null && typeof stats.obsidianVaultPath !== 'string') || typeof stats.obsidianFolder !== 'string') return
         const next = {
           capture: stats.captureEnabled,
+          autoRetry: stats.captureAutoRetry === true,
           inject: stats.injectEnabled,
           budget: String(stats.injectMaxTokens),
           retention: String(stats.retentionEpisodeDays),
@@ -284,7 +285,7 @@
         try {
           const submitted = snapshot()
           const fields = {
-            capture: 'captureEnabled', inject: 'injectEnabled', budget: 'injectMaxTokens', retention: 'retentionEpisodeDays',
+            capture: 'captureEnabled', autoRetry: 'captureAutoRetry', inject: 'injectEnabled', budget: 'injectMaxTokens', retention: 'retentionEpisodeDays',
             maintenance: 'maintenanceEnabled', obsidianAuto: 'obsidianAutoSync', obsidianVault: 'obsidianVaultPath', obsidianFolder: 'obsidianFolder',
           }
           const normalize = (key, value) => key === 'budget' ? Number(value) : key === 'retention' ? Number(value)
@@ -488,6 +489,7 @@
       const behavior = h(React.Fragment, null,
         groupSection('capture',
           switchRow(t('settings.capture'), capture, value => updateDraft('capture', value), null, 'capture'),
+          switchRow(t('settings.autoRetry'), autoRetry, value => updateDraft('autoRetry', value), t('settings.autoRetryHint')),
           switchRow(t('settings.inject'), inject, value => updateDraft('inject', value), null, 'injection'),
           numberRow(t('settings.budget'), budget, 'Token', 100, 8000, t('settings.budgetHint'), budgetError,
             event => updateDraft('budget', event.target.value))),

@@ -3,6 +3,7 @@ import { isValidProjectKey } from './paths.js'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { selectionReceipts } from './recall-journal.js'
 import { verifySelectionBatch } from './recall-selection.js'
+import { readReceiptPassage } from './source-passages.js'
 
 const CODES = new Set(['index-rebuilt', 'cache-rebuilt', 'rust-fallback', 'semantic-restored',
   'lexical-restored', 'injection-restored', 'obsidian-restored', 'storage-restored',
@@ -92,7 +93,10 @@ export class ReceiptReview {
         if (typeof ref?.id !== 'string' || !positive(ref.revision)) continue
         if (!(ref.scope === 'global' && ref.projectKey === null ||
               ref.scope === 'project' && isValidProjectKey(ref.projectKey))) continue
-        const record = store.find(ref.id, [{scope:ref.scope, projectKey:ref.projectKey}])
+        if (candidates.has(ref.id)) continue
+        const record = ref.id.startsWith('source:')
+          ? ref.scope === 'project' && ref.revision === 1 && readReceiptPassage(store.root, ref.id, ref.projectKey, now)
+          : store.find(ref.id, [{scope:ref.scope, projectKey:ref.projectKey}])
         if (record?.revision !== ref.revision || !eligible(record, ref.projectKey, {kind:'current',at:now}, now, store.root)) continue
         candidates.set(record.id, {record})
       }

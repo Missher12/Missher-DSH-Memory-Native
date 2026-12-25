@@ -4,9 +4,11 @@ import { sourceSentenceBreaks } from './sentences.js'
 export const MIN_CONTINUATION_CHARS = 1200
 export const MAX_CONTINUATION_DEPTH = 4
 export const MAX_COMPLETION_ROUNDS = 2
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-
-export const graphemeAt = (text, offset) => graphemes.segment(text).containing(offset)
+let graphemes
+export function graphemeAt(text, offset) {
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  return graphemes.segment(text).containing(offset)
+}
 
 // Keep a citable sentence in one prompt when possible. Work on a bounded
 // window, with room for abbreviation checks and a lookahead after a period.

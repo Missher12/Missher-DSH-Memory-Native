@@ -57,15 +57,25 @@ function clearTemporaryFile(file, fd) {
 }
 
 export function atomicWritePrivate(file, value) {
+  replacePrivate(file, value, true)
+}
+
+// For a disposable, validated cache only. The source must already be
+// durable and losing this file during a power failure must be harmless.
+export function replacePrivateCache(file, value) {
+  replacePrivate(file, value, false)
+}
+
+function replacePrivate(file, value, durable) {
   const temporary = temporaryName(file)
   let fd
   try {
     fd = openSync(temporary, 'wx', 0o600)
     writeAll(fd, value)
-    fsyncSync(fd)
+    if (durable) fsyncSync(fd)
     closeSync(fd); fd = undefined
     renameSync(temporary, file)
-    syncDirectory(dirname(file))
+    if (durable) syncDirectory(dirname(file))
   } finally {
     clearTemporaryFile(temporary, fd)
   }

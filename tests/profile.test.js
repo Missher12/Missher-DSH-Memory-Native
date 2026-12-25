@@ -97,3 +97,61 @@ test('deriveProfile keeps same-topic but unrelated preferences apart', () => {
   const profile = deriveProfile([group, tooltip])
   assert.equal(profile.total, 2)
 })
+
+test('profile preparation tokenizes each preference at most once, even when all topics are absent', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => {
+    const suffix = String.fromCodePoint(0x5300 + i)
+    return record({ topic: null, content: '偏好' + suffix.repeat(3) + '验' + suffix + '核' + suffix + '表' })
+  })
+  const normalize = String.prototype.normalize
+  const inputs = new Set(rows.map(row => row.content))
+  let calls = 0
+  try {
+    String.prototype.normalize = function (...args) {
+      if (inputs.has(String(this))) calls++
+      return normalize.apply(this, args)
+    }
+    const profile = deriveProfile(rows, { now: NOW, limit: rows.length })
+    assert.equal(profile.total, rows.length)
+  } finally { String.prototype.normalize = normalize }
+  assert.ok(calls <= rows.length, 'normalization count: ' + calls)
+})
+
+test('profile grouping preserves the earliest eligible cluster, missing topics and tokenless values', () => {
+  const lines = [
+    ['alpha beta gamma theta', '左'], ['alpha beta gamma delta', '右'],
+    ['alpha beta gamma theta delta', null], ['alpha beta gamma theta', '右'],
+    ['x', '左'], [' x ', '右'], ['z', '左'], ['启用与禁用同时显示', '状态'], ['启用与禁用同时显示', '状态'],
+  ]
+  const rows = lines.map(([content, topic], i) => ({ id: 'r' + i, content, topic, kind: 'preference',
+    status: 'active', updatedAt: NOW, confidence: 0.99 - i * .01 }))
+  const profile = deriveProfile(rows, { now: NOW, limit: rows.length })
+  assert.deepEqual(profile.traits.map(t => t.evidence.map(item => item.id)), [
+    ['r0', 'r2', 'r3'], ['r1'], ['r4', 'r5'], ['r6'], ['r7'], ['r8'],
+  ])
+})
+
+test('a common word outside the rare prefix still contributes to the exact Jaccard threshold', () => {
+  const rows = ['alpha beta gamma', 'beta gamma delta', 'gamma delta other']
+    .map((content, i) => ({ id: 'row' + i, content, kind: 'preference', topic: 'test',
+      status: 'active', updatedAt: NOW, confidence: .91 }))
+  const profile = deriveProfile(rows, { now: NOW })
+  assert.deepEqual(profile.traits.map(t => t.evidence.map(item => item.id)), [['row0', 'row1'], ['row2']])
+})
+
+test('disjoint numbered preferences keep their evidence without tokenizing singleton partitions', () => {
+  const rows = Array.from({length:180}, (_, i) => record({content:'项目优先保留 ' + (9000 + i) + ' 天的记录'}))
+  rows.push({ ...rows[70], id:'repeated', content:rows[70].content + '。' })
+  const normalize = String.prototype.normalize
+  const calls = []
+  try {
+    String.prototype.normalize = function (...args) {
+      calls.push(String(this))
+      return normalize.apply(this, args)
+    }
+    const profile = deriveProfile(rows, {now:NOW,limit:rows.length})
+    assert.equal(profile.total,180)
+    assert.deepEqual(profile.traits.find(t=>t.evidenceCount===2).evidence.map(e=>e.id),[rows[70].id,'repeated'])
+  } finally { String.prototype.normalize = normalize }
+  assert.equal(calls.length,2)
+})

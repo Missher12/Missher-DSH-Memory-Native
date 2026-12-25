@@ -166,3 +166,32 @@ test('a second writer pinning an episode after the scan wins over stale archival
   assert.equal(live.status, 'active')
   assert.equal(live.revision, 2)
 })
+
+test('archival uses bounded guarded commits and preserves a competing pin, edit and deletion', async t=>{
+  const {root,store,config}=setup(t), scopes=[{scope:'project',projectKey:KEY}]
+  const rows=Array.from({length:73},(_,i)=>writeEpisode(store,'等待过期归档的旧记录 '+i,{now:NOW-200*DAY}))
+  const other=new MemoryStore({root,clock:()=>NOW}).open()
+  const batch=store.updateBatch.bind(store), sizes=[]
+  store.updateBatch=(ids,...args)=>{
+    if(!sizes.length){
+      other.update(ids[0],{pinned:true},scopes)
+      other.update(ids[1],{content:'其他写入者确认了新内容，仍需生效。'},scopes)
+      other.remove(ids[2],scopes)
+    }
+    sizes.push(ids.length)
+    return batch(ids,...args)
+  }
+  const r=await runMaintenance({store,config,now:NOW})
+  assert.ok(sizes.length>=2&&sizes.length<=5)
+  assert.ok(sizes.every(n=>n<=64))
+  assert.equal(r.archived,70)
+  assert.equal(r.backupError,null)
+  const restored=new MemoryStore({root}).open()
+  for(const [i,row] of rows.entries()){
+    const live=restored.find(row.id,scopes)
+    assert.equal(live.revision,2)
+    assert.equal(live.status,i<2?'active':i===2?'deleted':'archived')
+    if(i===0)assert.equal(live.pinned,true)
+    if(i===1)assert.ok(live.content.includes('新内容'))
+  }
+})

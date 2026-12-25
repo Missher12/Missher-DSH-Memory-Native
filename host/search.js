@@ -21,8 +21,7 @@ const topicOf = record => typeof record.topic === 'string' && record.topic.trim(
 const K1 = 1.2
 const B = 0.75
 const MIN_WASM_RECORDS = 512
-const isUint8Or16 = values => values instanceof Uint8Array || values instanceof Uint16Array
-const isPackedUnsigned = values => isUint8Or16(values) || values instanceof Uint32Array
+const isPackedUnsigned = values => values instanceof Uint8Array || values instanceof Uint16Array || values instanceof Uint32Array
 
 function indexText(record) {
   if (record === null || typeof record !== 'object' || typeof record.id !== 'string') return null
@@ -37,6 +36,7 @@ export class MemoryIndex {
   #lengths = []
   #docTerms = []
   #docFreqs = []
+  #wideFrequencies = false
   #slotById = new Map()
   #termIds = new Map()
   #termNames = []
@@ -103,6 +103,7 @@ export class MemoryIndex {
     this.#lengths = []
     this.#docTerms = []
     this.#docFreqs = []
+    this.#wideFrequencies = false
     this.#slotById.clear()
     this.#termIds.clear()
     this.#termNames = []
@@ -121,7 +122,7 @@ export class MemoryIndex {
     const docOffsets = new Uint32Array(this.#slots.length + 1)
     for (let i = 0; i < this.#slots.length; i += 1) docOffsets[i + 1] = docOffsets[i] + (this.#termsFor(i)?.length ?? 0)
     const docTerms = new Int32Array(docOffsets.at(-1))
-    const docFreqs = new Uint16Array(docTerms.length)
+    const docFreqs = this.#wideFrequencies ? new Uint32Array(docTerms.length) : new Uint16Array(docTerms.length)
     for (let i = 0; i < this.#slots.length; i += 1) {
       const terms = this.#termsFor(i), freqs = this.#freqsFor(i)
       if (terms !== undefined && freqs !== undefined) {
@@ -172,13 +173,20 @@ export class MemoryIndex {
       !(data.slotById instanceof Map) || !(data.termIds instanceof Map) ||
       !Array.isArray(data.termNames) || !Array.isArray(data.df) ||
       !(data.docs?.offsets instanceof Uint32Array) || !(data.docs?.terms instanceof Int32Array) ||
-      !isUint8Or16(data.docs?.freqs) || !(data.postings?.offsets instanceof Uint32Array) ||
+      !isPackedUnsigned(data.docs?.freqs) || !(data.postings?.offsets instanceof Uint32Array) ||
       !isPackedUnsigned(data.postings?.slots) || !isPackedUnsigned(data.postings?.freqs) ||
       data.docs.offsets.length !== data.slots.length + 1 || data.postings.offsets.length !== data.termNames.length + 1 ||
       data.docs.terms.length !== data.docs.freqs.length || data.postings.slots.length !== data.postings.freqs.length ||
       data.docs.offsets.at(-1) !== data.docs.terms.length || data.postings.offsets.at(-1) !== data.postings.slots.length) {
       throw new Error('invalid derived index')
     }
+    // Previous caches could wrap frequencies only on the document side.
+    // Rebuild from the authority before exposing contradictory scores.
+    const wide = data.docs.freqs instanceof Uint32Array
+    if (!wide && data.postings.freqs instanceof Uint32Array && data.postings.freqs.some(n => n > 0xffff)) {
+      throw new Error('truncated document frequencies in derived index')
+    }
+    this.#wideFrequencies = wide
     this.#slots = data.slots
     this.#recordAt = data.recordAt ?? null
     this.#hotAt = data.hotAt ?? null
@@ -217,6 +225,23 @@ export class MemoryIndex {
     return packed.freqs.subarray(packed.offsets[slot], packed.offsets[slot + 1])
   }
 
+  // A refreshed file can change eligibility, provenance or the quoted flag
+  // without changing its revision. Always rebind the live object. Only the
+  // text, tag sequence and topic contribute to the BM25 document.
+  revise(record) {
+    const slot = this.#slotById.get(record.id)
+    if (slot === undefined || this.#encodeTerm) return this.upsert(record)
+    const old = this.#record(this.#slots[slot])
+    const tags = old.tags, next = record.tags
+    if (old.content !== record.content || old.topic !== record.topic ||
+        (tags !== next && (!Array.isArray(tags) || !Array.isArray(next) ||
+          tags.length !== next.length || tags.some((v,i) => v !== next[i])))) return this.upsert(record)
+    this.#invalidateRanks()
+    this.#slots[slot] = record
+    this.#hotSlots[slot] = hotRecord(record)
+    return this
+  }
+
   /** Add or replace one record. */
   upsert(record) {
     this.#invalidateRanks()
@@ -244,7 +269,7 @@ export class MemoryIndex {
     this.#totalLength += tokens.length
 
     const termIds = new Int32Array(frequencies.size)
-    const termFreqs = new Uint16Array(frequencies.size)
+    let termFreqs = new Uint16Array(frequencies.size)
     let index = 0
     for (const [term, frequency] of frequencies) {
       let termId = this.#termIds.get(term)
@@ -255,6 +280,10 @@ export class MemoryIndex {
         this.#df.push(0)
       }
       termIds[index] = termId
+      if (frequency > 0xffff && !(termFreqs instanceof Uint32Array)) {
+        termFreqs = new Uint32Array(termFreqs)
+        this.#wideFrequencies = true
+      }
       termFreqs[index] = frequency
       index += 1
       this.#df[termId] = (this.#df[termId] ?? 0) + 1
@@ -326,7 +355,7 @@ export class MemoryIndex {
     const cursor = offsets.slice(0, -1)
     const count = offsets.at(-1)
     const slots = this.#slots.length <= 65536 ? new Uint16Array(count) : new Uint32Array(count)
-    const freqs = new Uint16Array(count)
+    const freqs = this.#wideFrequencies ? new Uint32Array(count) : new Uint16Array(count)
     const base = docs.offsets.length - 1
     for (let slot = 0; slot < this.#slots.length; slot++) {
       if (this.#slots[slot] === null) continue
@@ -448,7 +477,7 @@ export class MemoryIndex {
    * An optional acceptRanked callback can check live authority just before a
    * candidate would enter the result set.
    * @param {string} query
-   * @param {{ statuses?: string[], scopes?: string[], projectKey?: string | null, kinds?: string[], topic?: string, now?: number, limit?: number, offset?: number, eligible?: (record: object) => boolean, acceptRanked?: (record: object) => boolean }} [options]
+   * @param {{ statuses?: string[], scopes?: string[], projectKey?: string | null, kinds?: string[], topic?: string, now?: number, limit?: number, offset?: number, exactProbe?: boolean, eligible?: (record: object) => boolean, acceptRanked?: (record: object) => boolean }} [options]
    * @returns {Array<{ record: object, score: number, matched: string[], termScores: Array<{term:string,idf:number,value:number}> }>}
    */
   search(query, options = {}) {
@@ -525,7 +554,14 @@ export class MemoryIndex {
     const topic = typeof options.topic === 'string' && options.topic !== '' ? options.topic : null
     const now = typeof options.now === 'number' ? options.now : Date.now()
     const eligible = typeof options.eligible === 'function' ? options.eligible : null
-    const termData = this.#termData(terms)
+    let termData = this.#termData(terms)
+    // Only for a required literal where the caller validates the whole
+    // name. Every match contains the rarest token. Avoid hydrating thousands
+    // of records just because they share one common character with it.
+    if (options.exactProbe && acceptRanked) {
+      if (termData.length !== terms.length) termData = []
+      else if (termData.length > 1) termData = [termData.reduce((best, t) => t.idf > best.idf ? t : best)]
+    }
     if (termData.length === 0) return { total: 0, hits: [], kindCounts: {}, topicCounts: {} }
 
     // Remember only slot rankings, never input text, permissions or rendered
@@ -556,8 +592,8 @@ export class MemoryIndex {
       }
       return true
     }
-    // Cache one numeric eligibility vector, never a callback or the text.
-    // Counts are computed for all matching slots before Rust selects a page.
+    // Only cache stable metadata. An authority/caller predicate always
+    // runs live and in the same encounter order as the JS reference.
     const rank = key ? (times, matches) => {
       const scopeKey = JSON.stringify([[...statuses], [...scopes], options.projectKey, options.includeExpired === true,
         kinds && [...kinds], topic, facets])
@@ -566,35 +602,29 @@ export class MemoryIndex {
         times.set(rows.values)
         until = rows.until
       } else {
-        rows = { key:scopeKey, at:now, kinds:facets ? new Array(times.length) : null, topics:facets ? new Array(times.length) : null }
+        const groups = facets ? new FacetIndex(times.length) : null
+        const scratch = {}
         times.fill(NaN)
         for (let i = 0; i < times.length; i++) {
-          const record = this.#metadata(i)
+          const entry = this.#hotSlots[i]
+          const record = typeof entry === 'number' ? this.#hotAt(entry, scratch) : entry
           if (!visible(record)) continue
-          if (facets && Object.hasOwn(MEMORY_KINDS, record.kind)) rows.kinds[i] = record.kind
+          if (groups) groups.kind(i, record.kind)
           if (kinds && !kinds.has(record.kind)) continue
           if (facets || topic !== null) {
             const name = topicOf(record)
-            if (facets) rows.topics[i] = name
+            if (groups) groups.topic(i, name)
             if (topic !== null && name !== topic) continue
           }
           const date = record.updatedAt ?? 0
           if (!Number.isFinite(date)) return null
           times[i] = date
         }
-        this.#rankDates = Object.assign(rows, { values:times.slice(), until })
+        groups?.seal()
+        this.#rankDates = rows = { key:scopeKey, at:now, values:times.slice(), until, groups }
       }
-      const result = { limit:offset + limit, kindCounts:{}, topicCounts:Object.create(null), total:0 }
-      if (facets) {
-        for (let i = 0; i < matches.length; i++) {
-          const slot = matches[i]
-          const kind = rows.kinds[slot], name = rows.topics[slot]
-          if (kind !== undefined) result.kindCounts[kind] = (result.kindCounts[kind] ?? 0) + 1
-          if (name !== undefined) result.topicCounts[name] = (result.topicCounts[name] ?? 0) + 1
-          if (!Number.isNaN(times[slot])) result.total++
-        }
-      }
-      return result
+      const counts = rows.groups?.count(matches, times) ?? { kindCounts:{}, topicCounts:Object.create(null), total:0 }
+      return { limit:offset + limit, ...counts }
     } : null
     const averageLength = this.#averageLength() || 1
     const native = this.#accelerateRebuild && this.#packedPostings && !this.#encodeTerm
@@ -628,7 +658,14 @@ export class MemoryIndex {
     const kindCounts = ranked?.kindCounts ?? {}
     const topicCounts = ranked?.topicCounts ?? Object.create(null)
     let total = ranked?.total ?? 0
-    for (const slot of touched) {
+    // A full result heap only gets better. A strictly lower score cannot
+    // enter it, even when every later record is rejected. The panel needs
+    // all counts and an eligible callback may observe every candidate.
+    const skipBelow = !facets && !eligible && !ranked
+    for (let pos = 0; pos < touched.length; pos++) {
+      const slot = touched[pos]
+      const score = ranked?.compactScores ? scores[pos] : scores[slot]
+      if (skipBelow && heap.length >= heapSize && score < heap[0].score) continue
       const record = this.#metadata(slot)
       if (!visible(record)) continue
       if (eligible && !eligible(record)) continue
@@ -640,7 +677,6 @@ export class MemoryIndex {
         if (topic !== null && recordTopic !== topic) continue
       }
       if (!ranked || !facets) total += 1
-      const score = scores[slot]
       if (score <= 0) continue
       if (heap.length >= heapSize) {
         const worst = heap[0]
@@ -673,3 +709,50 @@ export class MemoryIndex {
 
 /** Kind keys used by the panel; kept local to avoid a records.js dependency. */
 const MEMORY_KINDS = Object.freeze({ preference: true, fact: true, decision: true, episode: true })
+
+
+// A dense query can touch the same tens of thousands of labels repeatedly.
+// Intern them once for the visibility window. Count by integer ID, still
+// returning keys in the original order of first occurrence for each query.
+class FacetIndex {
+  constructor(n) {
+    this.kinds = new Uint8Array(n)
+    this.topics = new Uint32Array(n)
+    this.labels = [null]
+    this.ids = new Map()
+  }
+
+  kind(slot, value) {
+    if (Object.hasOwn(MEMORY_KINDS, value)) this.kinds[slot] = KIND_IDS[value]
+  }
+
+  topic(slot, value) {
+    let id = this.ids.get(value)
+    if (id === undefined) {
+      id = this.labels.length
+      this.labels.push(value)
+      this.ids.set(value, id)
+    }
+    this.topics[slot] = id
+  }
+
+  seal() { this.ids = null }
+
+  count(matches, times) {
+    const kc = new Uint32Array(KIND_NAMES.length), tc = new Uint32Array(this.labels.length)
+    const kinds = [], topics = []
+    let total = 0
+    for (let i = 0; i < matches.length; i++) {
+      const slot = matches[i], k = this.kinds[slot], name = this.topics[slot]
+      if (k && ++kc[k] === 1) kinds.push(k)
+      if (name && ++tc[name] === 1) topics.push(name)
+      if (!Number.isNaN(times[slot])) total++
+    }
+    const kindCounts = {}, topicCounts = Object.create(null)
+    for (const k of kinds) kindCounts[KIND_NAMES[k]] = kc[k]
+    for (const id of topics) topicCounts[this.labels[id]] = tc[id]
+    return { kindCounts, topicCounts, total }
+  }
+}
+const KIND_NAMES = [null, ...Object.keys(MEMORY_KINDS)]
+const KIND_IDS = Object.fromEntries(KIND_NAMES.map((key,i) => [key,i]))

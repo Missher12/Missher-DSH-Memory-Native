@@ -29,10 +29,17 @@ function readSnapshot(wasm, slots, slotById) {
   const buffer = wasm.memory.buffer
   const [version, documents, terms, entries, totalLength, namesAt, namesSize, lengthsAt, docOffsetsAt,
     docTermsAt, docFreqsAt, postOffsetsAt, postSlotsAt, postFreqsAt, dfAt, maxFrequency] = new Uint32Array(buffer, result, 16)
-  if (version !== 2 || documents !== slots.length) throw new Error('invalid lexical index layout')
+  if ((version !== 2 && version !== 3) || documents !== slots.length) throw new Error('invalid lexical index layout')
   const termNames = decoder.decode(new Uint8Array(buffer, namesAt, namesSize)).split('\0')
   if (termNames.pop() !== '' || termNames.length !== terms) throw new Error('invalid lexical index dictionary')
   const u32 = (offset, size) => new Uint32Array(buffer, offset, size)
+  // v2 published all intermediate columns as u32. v3 already uses
+  // the narrowest type that represents every value in the column.
+  const column = (at, maximum) => {
+    if (version === 2) return u32(at, entries)
+    const View = maximum <= 0xff ? Uint8Array : maximum <= 0xffff ? Uint16Array : Uint32Array
+    return new View(buffer, at, entries)
+  }
   const docOffsets = u32(docOffsetsAt, documents + 1)
   const postOffsets = u32(postOffsetsAt, terms + 1)
   if (docOffsets[0] !== 0 || postOffsets[0] !== 0 || docOffsets.at(-1) !== entries || postOffsets.at(-1) !== entries) {
@@ -47,13 +54,12 @@ function readSnapshot(wasm, slots, slotById) {
     docs: {
       offsets: docOffsets.slice(),
       terms: new Int32Array(buffer, docTermsAt, entries).slice(),
-      // Preserve the document table's original u16 limit on legacy records.
-      freqs: copyUnsigned(u32(docFreqsAt, entries), Math.min(maxFrequency, 0xffff)),
+      freqs: copyUnsigned(column(docFreqsAt, maxFrequency), maxFrequency),
     },
     postings: {
       offsets: postOffsets.slice(),
-      slots: copyUnsigned(u32(postSlotsAt, entries), documents - 1),
-      freqs: copyUnsigned(u32(postFreqsAt, entries), maxFrequency),
+      slots: copyUnsigned(column(postSlotsAt, documents - 1), documents - 1),
+      freqs: copyUnsigned(column(postFreqsAt, maxFrequency), maxFrequency),
     },
   }
 }
@@ -161,8 +167,16 @@ export function scorePacked(terms, packed, lengths, average, metrics, ranking) {
       count = wasm.leading_slots(ranked.limit)
       metrics.rustRanks++
     }
-    const result = {scores:values.slice(), touched:order.slice(0,count), ranked}
+    // Scratch is shared with reentrant queries. Copy just the selected
+    // scores when the ranker returned a short frontier, including all ties.
+    const touched = order.slice(0, count)
+    let scores
+    if (ranked && count * 4 < values.length) {
+      scores = new Float64Array(count)
+      for (let i = 0; i < count; i++) scores[i] = values[touched[i]]
+      ranked.compactScores = true
+    } else scores = values.slice()
     metrics.rustScores++
-    return result
+    return {scores, touched, ranked}
   }, Boolean(ranking))
 }

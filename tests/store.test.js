@@ -274,3 +274,21 @@ test('targeted history includes an escaped legacy ID and excludes mentions by an
   writeFileSync(file,older + '\ncorrupt line\n')
   assert.deepEqual(makeStore(root).history(id,scope),[later,first])
 })
+
+test('property: loading ordered and mixed JSONL keeps the first highest revision and stable creation order', async () => {
+  const {latestRevisions}=await import('../host/store.js')
+  let seed=76219
+  const pick=n=>(seed=(Math.imul(seed,1664525)+1013904223)>>>0)%n
+  for(let round=0;round<192;round++){
+    const rows=Array.from({length:1+pick(125)},(_,i)=>({
+      id:'row-'+(round%4===0?i:pick(19)), revision:1+pick(6), marker:i,
+      createdAt:round%4===0?i:round%4===1?42:pick(6)?pick(100):undefined,
+    }))
+    const expected=new Map()
+    for(const row of rows) if(!expected.has(row.id)||expected.get(row.id).revision<row.revision)expected.set(row.id,row)
+    const sorted=[...expected.values()].sort((a,b)=>(a.createdAt??0)-(b.createdAt??0))
+    const live=latestRevisions(rows)
+    assert.equal(live.length,sorted.length)
+    for(const [i,r] of live.entries()) assert.equal(r,sorted[i])
+  }
+})

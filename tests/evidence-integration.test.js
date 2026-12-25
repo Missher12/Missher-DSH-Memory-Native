@@ -12,6 +12,7 @@ import { projectIdentity } from '../host/paths.js'
 import { estimateTokens } from '../host/recall.js'
 import { blockSourceRecall, saveSource, readSource } from '../host/capture-journal.js'
 import { grantSourceRecall, SourcePassageIndex } from '../host/source-passages.js'
+import { SourceCandidateIndex } from '../host/source-index.js'
 import { recallReportSessionKey } from '../host/recall-reports.js'
 import { assessAnswerCoverage } from '../host/answer-coverage.js'
 import { calendarEventEvidence } from '../host/calendar-recall.js'
@@ -854,6 +855,30 @@ test('reason coverage strips repeated cause prefixes before comparing the source
   assert.equal(report.questions.length, 1)
   assert.equal(report.questions[0].detail, 'reason')
   assert.equal(report.questions[0].answerCoverage, 'covered')
+})
+
+test('a new subject or an explicitly withdrawn value cannot leak back through the full fallback', async t => {
+  const records = [
+    '云海快照已开启，银杏同步每天 04:20 执行。',
+    '白帆快照已开启，账单每天 03:08 执行。',
+    '墨竹快照已开启，实际每天 01:02 执行。',
+    '雨岸网关对外端口未开放，对内端口为 8012。',
+    '月桥归档保留 52 天的规则已撤销。',
+    '长亭归档不再保留 37 天，改为保留 63 天。',
+  ]
+  const { prepare, panel, key } = await setup(t, records.map(content => ({ content })), undefined, { semantic: { enabled: false } })
+  for (const [i, [query, expected]] of [
+    ['云海快照几点执行？', -1], ['白帆快照几点执行？', -1],
+    ['墨竹快照几点执行？', 2], ['雨岸网关对外端口是多少？', -1],
+    ['雨岸网关对内端口是多少？', 3], ['月桥归档现在保留多久？', -1],
+    ['长亭归档现在保留多久？', 5],
+  ].entries()) {
+    const { block, session } = await prepare(query, 'scope-check-' + i)
+    const report = (await panel('stats', { sessionId: session.id, projectKey: key })).lastRecall
+    const verified = report.questions.flatMap(question => question.injected).filter(hit => hit.verified)
+    assert.deepEqual(records.filter(text => block.includes(text)), expected < 0 ? [] : [records[expected]], query)
+    assert.equal(verified.length, Number(expected >= 0), query)
+  }
 })
 
 test('multi-question answer coverage is independent, and repeated question values do not collapse slots', async t => {
@@ -3599,4 +3624,803 @@ test('work report: keep the local project decision and user message without send
   }
   const mixed = await prepare('修复网关代码，网关监听端口是多少？最后告诉我改了什么。', 'mixed-value')
   assert.match(mixed.block, /4731/u)
+})
+
+test('local work skips unreachable vector and passage reads but a real question still searches', async t => {
+  const searches = [], reads = []
+  for (const [type, name, log] of [[SemanticRecallIndex, 'search', searches], [SourcePassageIndex, 'prepare', reads]]) {
+    const original = type.prototype[name]
+    t.mock.method(type.prototype, name, function (...args) {
+      log.push(name)
+      return original.apply(this, args)
+    })
+  }
+  const { prepare } = await setup(t, [
+    { id: 'mem_static_rule', kind: 'decision', pinned: true, content: '缓存模块的代码修改必须使用项目现有测试验证，保持导出方式不变。' },
+  ], undefined, { semantic: { enabled: false } })
+  for (const lead of ['', '原速模式。', 'DSH-f7e87016\n']) {
+    const query = lead + '帮我修复缓存模块，先看 README 和现有代码，直接改 src/cache.cjs，保持导出方式和测试文件不变。最后简要告诉我改了什么和测试结果。'
+    const { block, result } = await prepare(query, 'edit-' + lead.length)
+    assert.match(block, /保持导出方式不变/u)
+    assert.equal(result.messages.find(m => m.role === 'user').content, query)
+    assert.deepEqual([searches.length, reads.length], [0, 0])
+  }
+  await prepare('修复缓存模块，为什么上次把监控器从集群中移除了？', 'real-question')
+  assert.ok(searches.length && reads.length)
+})
+
+test('past task follow-ups keep both fields tied to one project event and never borrow another mode', async t => {
+  const subjects = ['缓存修复任务', '短信重构任务', '图标迁移任务']
+  const rows = subjects.map((name, i) => ({ id: 'mem_episode_' + i,
+    content: '本次' + name + '代号为 EVT-' + (80+i) + '，模式为方案' + (30+i) + '。' }))
+  const { ask, panel, cwd } = await setup(t, [...rows,
+    { id: 'mem_wrong_mode', content: '下载模式为默认光速模式。' },
+    { id: 'mem_present', content: '网关端口是 4689。' },
+    { id: 'mem_unreviewed', status: 'candidate', content: '本次缓存修复任务代号为 BAD-77，模式为错误模式。' },
+  ], undefined, { semantic: { enabled: false } })
+  for (const [i, topic] of subjects.entries()) {
+    const first = '上次这个项目的' + topic + '代号是什么？'
+    for (const suffix of ['当时用的是什么模式？', '当时使用了哪种模式？']) {
+      const id = 'past-event-' + i + '-' + suffix.length
+      const block = await ask(first + suffix, id)
+      assert.ok(block.includes('EVT-' + (80+i)) && block.includes('方案' + (30+i)), block)
+      assert.doesNotMatch(block, /光速|错误模式|BAD-77/u)
+      assert.equal(block.match(/EVT-/gu)?.length, 1)
+      const report = (await panel('stats', { sessionId: id, sessionOnly: true })).lastRecall
+      assert.deepEqual(report.questions.map(q => q.hits.length), [1,1])
+    }
+    assert.equal(await ask(first + '当时用的是什么模式？', 'foreign-' + i, {header:{cwd:join(cwd, 'foreign')}}), '')
+  }
+  for (const text of ['当时的网关端口是多少？', '网关端口以前是多少？', '之前的下载模式是什么？',
+    '2020-01-01 的缓存修复任务代号是什么？当时用的是什么模式？']) {
+    assert.doesNotMatch(await ask(text, 'strict-' + text.length), /4689|EVT-|光速/u)
+  }
+})
+
+test('ambiguous task identity, weak evidence and unrelated historical questions do not promote a current setting', async t => {
+  const { ask } = await setup(t, [
+    { id: 'mem_a1', content: '本次邮件修复任务代号为 RUN-10，模式为极速模式。' },
+    { id: 'mem_a2', content: '本次邮件修复任务代号为 RUN-11，模式为彩色模式。' },
+    { id: 'mem_a3', content: '本次图片压缩任务代号为 RUN-12。' },
+    { id: 'mem_a4', content: '本次系统清理任务代号为 RUN-13，模式为慢速模式。' },
+    { id: 'mem_a5', content: '图片压缩模式为极速模式。' },
+    { id: 'mem_a6', content: '排班算法当前配置文件是 src/today.js。' },
+  ], undefined, { semantic: { enabled: false } })
+  for (const [i,q] of ['上次邮件修复任务代号是什么？当时用的是什么模式？',
+    '上次图片压缩任务代号是什么？当时用的是什么模式？',
+    '上次系统清理任务代号是什么？当时邮件系统的模式是什么？',
+    '以前排班算法修改仅限哪个文件？'].entries()) {
+    assert.doesNotMatch(await ask(q, 'unsafe-' + i), /RUN-1[01]|慢速模式|极速模式|彩色模式|today\.js/u)
+  }
+})
+
+test('a past task can be identified even among many hits sharing the same words', async t => {
+  const records = [{ id:'mem_rare_job', content:'本次归档修复任务代号为 TASK-834，模式为兼容模式。' }]
+  for(let i=0;i<51;i++) records.push({id:'mem_other_job_'+i,content:'归档记录第 '+i+' 项已列入修复任务清单。'})
+  const {ask} = await setup(t,records,undefined,{semantic:{enabled:false}})
+  const block = await ask('上次归档修复任务代号是什么？当时采用了什么模式？')
+  assert.match(block,/TASK-834/u)
+  assert.doesNotMatch(block,/清单/u)
+})
+
+test('a named episode needs concrete evidence for the requested defect count', async t => {
+  const {ask} = await setup(t,[
+    {id:'mem_issues',kind:'episode',content:'账单统计的两个缺陷根因：分组重复计算，跨月取整错误。'},
+    {id:'mem_unconfirmed',kind:'episode',content:'首页渲染的两个缺陷根因：尚未查明。'},
+    {id:'mem_state_only',kind:'fact',content:'积分统计的两个缺陷根因：重复和取整。'},
+  ],undefined,{semantic:{enabled:false}})
+  assert.match(await ask('之前账单统计的两个缺陷是什么？','valid-episode'),/分组重复计算/u)
+  for (const [i,query] of ['之前账单统计的三个缺陷是什么？','之前首页渲染的两个缺陷是什么？',
+    '之前积分统计的两个缺陷是什么？','2020-01-01 账单统计的两个缺陷是什么？'].entries()) {
+    assert.doesNotMatch(await ask(query, 'other-episode-'+i),/缺陷根因/u)
+  }
+})
+
+test('a task identifier does not bind a neighbor, example, later edit or competing version', async t => {
+  const {ask} = await setup(t, [
+    {id:'mem_bind_other',content:'本次编译任务代号为 JOB-447，排班任务模式为多人模式。'},
+    {id:'mem_bind_quoted',content:'例如导出任务代号为 JOB-448，模式为普通模式。'},
+    {id:'mem_bind_edited',content:'同步任务代号为 JOB-449，模式为自动模式，后改为手动模式。'},
+    {id:'mem_bind_new',content:'本次拼接任务代号为 JOB-450，模式为即时模式。'},
+    {id:'mem_bind_before',status:'superseded',content:'本次拼接任务代号为 JOB-451，模式为兼容模式。'},
+  ],undefined,{semantic:{enabled:false}})
+  for (const name of ['编译','导出','同步','拼接']) {
+    const block = await ask('上次这个项目的'+name+'任务代号是什么？当时用的是什么模式？', 'bound-'+name)
+    assert.doesNotMatch(block,/JOB-44[789]|JOB-450/u)
+  }
+})
+
+test('execution mode is not a task identifier, but shared subjects, pinned rules and explicit history survive', async t => {
+  const { prepare } = await setup(t, [
+    { id:'mem_previous_job', kind:'fact', content:'本次编译修复任务代号为 EVT-73，模式为原速模式。' },
+    { id:'mem_policy', kind:'decision', pinned:true, content:'订单模块和编译模块的代码修改必须先跑单元测试，保持导出方式不变。' },
+  ], undefined, { semantic:{enabled:false} })
+  for (const [i, sep] of ['。','，','\n'].entries()) {
+    const text = '原速模式' + sep + '帮我修复订单模块，直接改 src/orders.js，保持导出方式不变。最后告诉我改了什么。'
+    const {block, result} = await prepare(text,'unrelated-'+i)
+    assert.match(block,/单元测试/u)
+    assert.doesNotMatch(block,/EVT-73/u)
+    assert.equal(result.messages.find(m=>m.role==='user').content,text)
+  }
+  const related = await prepare('原速模式。帮我修复编译模块，保持导出方式不变。','same-subject')
+  assert.match(related.block,/EVT-73/u)
+  const history = await prepare('上次这个项目的编译修复任务代号是什么？当时用的是什么模式？','historical')
+  assert.match(history.block,/EVT-73/u)
+})
+
+test('standalone writes and instructions skip only searches whose entire excerpt route is covered', async t => {
+  const calls = [], reads = []
+  t.mock.method(SemanticRecallIndex.prototype, 'search', async queries => {
+    calls.push('search')
+    return queries.map(() => [])
+  })
+  const prepare = SourcePassageIndex.prototype.prepare
+  t.mock.method(SourcePassageIndex.prototype, 'prepare', function (...args) {
+    reads.push('prepare')
+    return prepare.apply(this, args)
+  })
+  const engine = { state: 'idle', dispose() {} }
+  const { ask } = await setup(t, [{ content: '未关联项目的技术报告归档前先校对缩写。', scope: 'global', projectKey: null }],
+    undefined, { semantic: { enabled: true, engine } })
+  let id = 0
+  for (const state of ['idle', 'loading', 'ready']) {
+    engine.state = state
+    for (const lead of ['', 'DSH-a75cc284\n']) {
+      for (const statement of ['我们已决定，本项目的飞鹭归档保留 317 天。', '帮我整理这份导入清单，把异常项单独列出。',
+        'We decided to retain the Kestrel archive for 64 days.']) {
+        await ask(lead + statement, 'independent-' + ++id)
+        assert.equal(calls.length, 0, state + ' ' + statement)
+        assert.equal(reads.length, 0, state + ' ' + statement)
+      }
+      for (const lookup of ['飞鹭归档保留多久？', '按上次的要求整理这份清单', '我们已决定先回忆之前的设置。',
+        'What did we decide last week?', 'pnpm 依赖和 Node 版本', '归档规则和执行时段', 'Kestrel archive policy',
+        '整理上一轮的摘要。', '先整理清单，再核对原先的默认值。', '我们已决定先查昨天的交付记录。']) {
+        await ask(lead + lookup, 'lookup-' + ++id)
+        assert.ok(calls.splice(0).length, state + ' ' + lookup)
+        reads.length = 0
+      }
+    }
+  }
+})
+
+test('new decisions bound optional vector waits during startup without shortening history lookups', async t => {
+  // An incomplete excerpt index still requires the full fallback.
+  t.mock.method(SourceCandidateIndex.prototype, 'localCandidates', () => null)
+  const waits = []
+  t.mock.method(SemanticRecallIndex.prototype, 'search', async (queries, records, { waitMs }) => {
+    waits.push(waitMs)
+    return queries.map(() => [])
+  })
+  const engine = { state: 'idle', dispose() {} }
+  const { ask } = await setup(t, [], undefined, { semantic: { enabled: true, engine } })
+  const statement = '我们已决定，本项目的山麓归档保留期限定为 237 天。这条约定仅适用于当前项目，长期生效。'
+  let id = 0
+  for (const state of ['idle', 'preparing', 'loading', 'downloading', 'importing', 'ready']) {
+    engine.state = state
+    for (const [query, optional] of [
+      [statement, true], ['DSH-931c\n' + statement + '请只回复收到。', true],
+      ['本项目的山麓归档保留期限是多少天？', false],
+      ['请回忆上次我们已决定的山麓归档保留期限', false],
+      [statement + '同时回忆我们上次的归档方案。', false],
+    ]) {
+      await ask(query, 'startup-' + ++id)
+      assert.deepEqual(waits.splice(0), [optional && state !== 'ready' ? 160 : undefined], state + ' ' + query)
+    }
+  }
+})
+
+test('property: an unrelated global archive cannot answer a named project retention question', async t => {
+  let selections = 0, embeddings = 0
+  const llm = { async resolveModelInfo() { return {} }, async *stream() { selections++ } }
+  const engine = { state: 'ready', async embed(texts) {
+    embeddings++
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const records = ['青桥', '云杉', '红叶'].map((name, i) => ({
+    id: 'mem_archive_' + i, scope: 'global', projectKey: null, content: name + '归档保留期限为 ' + (310 + i) + ' 天。',
+  }))
+  const { ask } = await setup(t, records, llm, {
+    semantic: { enabled: true, engine }, config: () => ({ capture: { enabled: true } }),
+  })
+  const query = name => '本项目的' + name + '归档保留期限是多少天？只回答数字和单位，没有依据就说不知道。不要调用工具或查文件。'
+  for (const name of ['松篱', '黑岩', '蓝鲸']) assert.doesNotMatch(await ask(query(name), name), /31[012]/u)
+  assert.equal(selections, 0)
+  assert.equal(embeddings, 0)
+  for (const [i, name] of ['青桥', '云杉', '红叶'].entries()) {
+    assert.match(await ask(query(name), name), new RegExp(String(310 + i)))
+  }
+  assert.match(await ask('青桥归档保留多久、松篱归档保留多久？', 'multi'), /310/u)
+  await ask('处理例行岗位移交时该怎么办？', 'paraphrase')
+  assert.ok(embeddings > 0)
+})
+
+test('an earlier question with instructions is not a retention fact, a later answer still counts', async t => {
+  let calls = 0
+  const llm = { async resolveModelInfo() { return {} }, async *stream() { calls++ } }
+  const { ask, dataDir, key } = await setup(t, [
+    { scope: 'global', projectKey: null, content: '青桥归档保留期限为 310 天。' },
+  ], llm, { config: () => ({ capture: { enabled: true } }), semantic: { enabled: false } })
+  const grant = (messageId, text) => {
+    const source = readSource(dataDir, saveSource(dataDir, { sessionId: 'source', messageId,
+      projectKey: key, role: 'user', sourceKind: 'user', text }).id)
+    assert.ok(grantSourceRecall(dataDir, source, key))
+  }
+  const query = '本项目的松篱归档保留期限是多少天？只回答数字和单位，没有依据就说不知道。不要调用工具或查文件。'
+  grant('question', query)
+  assert.doesNotMatch(await ask(query, 'again'), /310/u)
+  assert.equal(calls, 0)
+  grant('answer', '本项目的松篱归档保留期限定为 7359 天。')
+  assert.match(await ask(query, 'answered'), /7359/u)
+})
+
+test('similar object suffixes cannot certify the wrong retention period at the root or any child', async t => {
+  const names = ['松帆', '柏帆', '白帆', '星帆', '银帆', '霁帆', '北帆', '落帆']
+  const { prepare, panel, key } = await setup(t, names.map((name, i) => ({
+    content: name + '归档保留期限为 ' + (301 + i) + ' 天。',
+  })))
+  for (const [i, name] of names.entries()) {
+    const { block, session } = await prepare(name + '归档保留期限是多少天？', 'archive-' + i)
+    assert.deepEqual(block.match(/\d+ 天/gu), [(301 + i) + ' 天'], name)
+    const { lastRecall } = await panel('stats', { projectKey: key, sessionId: session.id })
+    assert.equal(lastRecall.questions[0].injected.length, 1)
+    assert.equal(lastRecall.questions[0].injected[0].verified, true)
+  }
+  assert.equal((await prepare('霜帆归档保留期限是多少天？', 'unknown')).block, '')
+  const pair = await prepare('星帆归档保留多久，北帆归档保留多久？', 'pair')
+  const { lastRecall } = await panel('stats', { projectKey: key, sessionId: pair.session.id })
+  assert.deepEqual(lastRecall.questions.map(x => x.injected.map(m => m.text.match(/\d+ 天/u)?.[0])), [['304 天'], ['307 天']])
+})
+
+test('a multi-part receipt resolves each authorized reference once and respects a later invalidation', async t => {
+  const names = ['白沙', '青川', '鸣山', '星野', '碧波', '桐江']
+  const { key, prepare, panel, dataDir } = await setup(t, names.map((name, i) => ({
+    content: name + '归档保留期限为 ' + (401 + i) + ' 天。',
+    sourceRefs: [{ sourceId: 'src_' + String(i + 1).padStart(24, '0'), role: 'user', sourceKind: 'user' }],
+  })), undefined, { config: () => ({ inject: { maxTokens: 1000 } }) })
+  const query = names.map(name => name + '归档保留多久').join('，') + '？'
+  const original = fs.statSync
+  const file = join(dataDir, 'recall-reports', 'invalidated-references.json')
+  let reads = 0, first
+  try {
+    fs.statSync = (path, ...args) => {
+      if (path === file) reads++
+      return original(path, ...args)
+    }
+    syncBuiltinESMExports()
+    first = await prepare(query, 'receipts-first')
+  } finally { fs.statSync = original; syncBuiltinESMExports() }
+  const report = async sessionId => (await panel('stats', { sessionId, projectKey: key })).lastRecall
+  const refs = r => r.questions.flatMap(q => q.injected.flatMap(e => e.sourceRefs))
+  const before = refs(await report(first.session.id))
+  assert.equal(before.length, names.length)
+  const { invalidateStoredRecallReports } = await import('../host/recall-reports.js')
+  invalidateStoredRecallReports(dataDir, { sourceIds: [before[1].sourceId] })
+  const second = await prepare(query, 'receipts-next')
+  const after = refs(await report(second.session.id))
+  assert.equal(after.length, names.length - 1)
+  assert.ok(after.every(ref => ref.sourceId !== before[1].sourceId))
+  assert.ok(reads <= names.length + 3, 'duplicate checks on one receipt: ' + reads)
+})
+
+test('politeness, possessives and project headers preserve an archive identity without borrowing a neighbour’s value', async t => {
+  const corpus = [
+    '松帆归档保留期限为 381 天。',
+    '金松帆归档保留期限为 382 天。',
+    '松帆项目改用柏帆归档：归档保留期限为 383 天。',
+    '松帆归档暂停，柏帆归档改为只保存 384 天。',
+    '松帆归档暂停，柏帆归档保存期限为 385 天。',
+    '松帆归档暂停，柏帆归档保留期限为 386 天。',
+    '松帆已暂停，柏帆归档保留期限为 387 天。',
+    '青禾的归档保留期限为 388 天。',
+    '竹雨项目确认：归档保留期限为 389 天。',
+    '梨云归档停用而柏帆归档保留期限为 390 天。',
+  ]
+  const { key, prepare, panel } = await setup(t, corpus.map(content => ({ content })))
+  for (const [question, days] of [
+    ['请问松帆归档保留多久？', 381],
+    ['还记得松帆归档保留几天吗？', 381],
+    ['松帆的归档保留多久？', 381],
+    ['金松帆归档保留多久？', 382],
+    ['青禾归档保留多久？', 388],
+    ['竹雨归档保留多久？', 389],
+    ['梨云归档保留多久？', null],
+  ]) {
+    const { block, session } = await prepare(question, 'scope-' + question)
+    const { lastRecall } = await panel('stats', { projectKey: key, sessionId: session.id })
+    assert.deepEqual(block.match(/\d+ 天/gu) ?? [], days ? [days + ' 天'] : [], question)
+    assert.equal(lastRecall.questions[0].injected.length, days ? 1 : 0)
+    if (days) assert.ok(lastRecall.questions[0].injected[0].verified)
+  }
+})
+
+test('project qualifications bind to the clause and a whole name, including neutral prefixes', async t => {
+  const { prepare, panel, key } = await setup(t, [
+    { content: '北青湾项目归档保留 410 天。' },
+    { content: '白桦项目已关停，白松项目的归档保留 419 天。' },
+    { content: '当前西陵项目的归档保留 421 天。' },
+    { content: '关于桐山工程，桐山工程确认：归档保留 422 天。' },
+  ])
+  for (const [i, [question, value]] of [
+    ['青湾项目归档保留多久？', null],
+    ['北青湾项目归档保留多久？', 410],
+    ['白桦项目的归档保留多久？', null],
+    ['白松项目的归档保留多久？', 419],
+    ['请问西陵项目的归档保留几天？', 421],
+    ['还记得桐山工程的归档保留多久？', 422],
+  ].entries()) {
+    const { block, session } = await prepare(question, 'project-prefix-' + i)
+    const { lastRecall } = await panel('stats', { projectKey: key, sessionId: session.id })
+    assert.deepEqual(block.match(/\d+ 天/gu) ?? [], value ? [value + ' 天'] : [], question)
+    assert.equal(lastRecall.questions[0].injected.length, value ? 1 : 0)
+  }
+})
+
+test('an unambiguous current topic retrieves the actual decision or preference even if only the title matches', async t => {
+  const answer = '先生成校验清单，再允许覆盖旧文件。'
+  const style = '第一屏只写结论，细节放到后面。'
+  const { prepare, panel, key } = await setup(t, [
+    { id: 'mem_delivery', kind: 'decision', topic: '交付顺序', content: answer },
+    { kind: 'decision', topic: '新交付顺序', content: '先打印项目名。' },
+    { kind: 'decision', topic: '交付顺序', content: '记录另一组版本号。', projectKey: 'foreign' },
+    { id: 'mem_retired', kind: 'decision', topic: '交付顺序', content: '旧版直接覆盖。', status: 'superseded' },
+    { id: 'mem_reply', kind: 'preference', scope: 'global', topic: '日报版式', content: style },
+    { kind: 'preference', topic: '周报版式', content: '汇总用三段。' },
+  ], undefined, { semantic: { enabled: false } })
+  for (const [i, [question, id, text]] of [
+    ['关于「交付顺序」，我们有什么约定？', 'mem_delivery', answer],
+    ['交付顺序怎么定的？', 'mem_delivery', answer],
+    ['我们对交付顺序有什么要求？', 'mem_delivery', answer],
+    ['请按约定把交付顺序处理一下。', 'mem_delivery', answer],
+    ['我的日报版式偏好是什么？', 'mem_reply', style],
+    ['我偏好什么日报版式？', 'mem_reply', style],
+    ['关于“日报版式”，有什么约定？', 'mem_reply', style],
+  ].entries()) {
+    const { block, session } = await prepare(question, 'exact-topic-' + i)
+    assert.ok(block.includes(text), question + ' ' + block)
+    assert.doesNotMatch(block, /直接覆盖|另一组|用三段|先打印/u)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.equal(lastRecall.questions.length, 1)
+    assert.deepEqual(lastRecall.questions[0].injected.map(item => [item.id, item.verified]), [[id, true]])
+  }
+  assert.doesNotMatch((await prepare('交付顺序之前是怎么定的？', 'dated-title')).block, /生成校验清单/u)
+})
+
+test('a title cannot substitute a decision for a missing value, a forgotten item or a foreign policy', async t => {
+  const { ask } = await setup(t, [
+    { kind: 'decision', topic: '兰台归档', content: '发布前记录日期。' },
+    { kind: 'decision', projectKey: 'other', topic: '签字顺序', content: '付款人先签名。' },
+    { kind: 'preference', topic: '目录格式', content: '按月份分页。', quoted: true },
+  ])
+  assert.doesNotMatch(await ask('兰台归档保留几天？'), /记录日期/u)
+  assert.doesNotMatch(await ask('签字顺序怎么定的？'), /先签名/u)
+  assert.doesNotMatch(await ask('我的目录格式偏好是什么？'), /按月份分页/u)
+})
+
+test('titles retain the first character of 请求 and a single long answer can use the configured headroom', async t => {
+  const short = '每个来源每次只执行一项。'
+  const long = '先检查记录的归属与版本，' + '保留原件并核对来源。'.repeat(29) + '完成后统一归档。'
+  const rows = [
+    { kind: 'decision', topic: '请求调度', content: short },
+    { kind: 'decision', topic: '求调度', content: '每次执行九项。' },
+    { kind: 'decision', topic: '归档流程', content: long },
+  ]
+  assert.ok(estimateTokens(long) > 200)
+  const options = maxTokens => ({ semantic: { enabled: false }, config: () => ({ inject: { maxTokens } }) })
+  const { ask } = await setup(t, rows, undefined, options(900))
+  assert.ok((await ask('请求调度怎么定的？')).includes(short))
+  assert.ok((await ask('归档流程怎么定的？')).includes(long))
+  const limited = await setup(t, rows, undefined, options(200))
+  assert.equal(await limited.ask('归档流程怎么定的？'), '')
+})
+
+test('an everyday parameter question retrieves only the named object and field, without semantic or model help', async t => {
+  const rows = [
+    '桂溪网关监听端口为 8147。', '桂溪网关的请求超时为 42 秒。', '桂溪云网关监听端口为 9152。',
+    '青松队列重试上限为 4 次。', '青松队列重试间隔为 17 秒。', '青松队列有 9 个并发工作线程。',
+    '白鹭快照每天 05:22 执行。', '白鹭快照保留期限为 35 天。', '白鹭归档保留期限为 90 天。',
+    '夜航插件的分段按钮外圆角为 12px。', '夜航插件的单行控件高度统一为 32px。',
+    '夜航插件的子页面按 Esc 返回。', '夜航插件从详情返回后，焦点还给原触发行。',
+  ]
+  const { prepare, panel, key } = await setup(t, rows.map((content, i) => ({ content, kind: i < 9 ? 'fact' : 'decision' })),
+    undefined, { semantic: { enabled: false } })
+  for (const [i, [text, index]] of [
+    ['连桂溪要填几号口？', 0], ['桂溪那边请求最多等几秒才超时？', 1], ['桂溪云这个入口开放哪个端口？', 2],
+    ['青松失败后还能再试几回？', 3], ['青松出错后等几秒再试？', 4], ['青松同时能跑几个工作线程？', 5],
+    ['白鹭快照每晚是几点跑的？', 6], ['白鹭的快照多久才会被清掉？', 7], ['白鹭归档能放几天？', 8],
+    ['夜航分段按钮的外圆角多大？', 9], ['夜航插件里那排控件多高？', 10],
+    ['夜航子页怎么用键盘退回去？', 11], ['夜航从详情返回后光标应该给谁？', 12],
+  ].entries()) {
+    const { block, session } = await prepare(text, 'named-setting-' + i)
+    assert.deepEqual(rows.filter(row => block.includes(row)), [rows[index]], text + ' ' + block)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.equal(lastRecall.questions.length, 1)
+    assert.equal(lastRecall.questions[0].injected.length, 1)
+    assert.ok(lastRecall.questions[0].injected[0].verified)
+  }
+})
+
+test('a property name is not proof of the right object, unit, or affirmative value', async t => {
+  const { ask } = await setup(t, [
+    { content: '石河网关请求超时为 33 秒。' },
+    { content: '石河云网关的监听端口是 8883。' },
+    { content: '北石河网关的监听端口是 7784。' },
+    { content: '石河队列重试间隔为 14 秒。' },
+    { content: '石林快照每天 04:11 执行。' },
+    { content: '石林快照保留 28 天。' },
+    { content: '南池网关的端口尚未确认，计划改成 7773。' },
+    { content: '南池快照已经取消，西池快照保留 48 天。' },
+  ], undefined, { semantic: { enabled: false } })
+  for (const [i, q] of [
+    '石河的监听端口填几号？', '石河队列重试上限为多少次？', '石河队列超时设成几秒？',
+    '石林归档一般留多久？', '石林快照的压缩算法是什么？', '南池网关的端口是多少？',
+    '南池快照留多少天？', '北石河数据库端口是多少？',
+  ].entries()) assert.equal(await ask(q, 'unbound-' + i), '', q)
+})
+
+test('an unfinished suggestion, a denial or another time measurement never verifies a current setting', async t => {
+  const cases = [
+    ['雁桥网关的监听端口还在讨论，候选为 7618。', '雁桥网关监听端口是多少？'],
+    ['落星网关的端口不是 5513。', '落星网关的端口是多少？'],
+    ['长岭归档保留期尚未决定，建议保留 67 天。', '长岭归档保留多久？'],
+    ['飞霜队列每隔 13 秒上报一次心跳。', '飞霜队列超时设为几秒？'],
+    ['和风队列超时为 44 秒。', '和风队列失败后等几秒再重试？'],
+  ]
+  const { prepare, key, panel } = await setup(t, cases.map(([content]) => ({ content })))
+  for (const [i, [, question]] of cases.entries()) {
+    const { block, session } = await prepare(question, 'tentative-' + i)
+    assert.equal(block, '', question)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.ok(!lastRecall.questions.some(item => item.injected.some(row => row.verified)))
+  }
+})
+
+test('compound settings keep both owners and inherit only the missing part', async t => {
+  const rows = [
+    '翠谷网关的监听端口为 7345。', '翠谷网关的请求超时为 28 秒。',
+    '翠湖网关的监听端口为 5446。', '翠湖网关的请求超时为 33 秒。',
+    '春榆队列重试上限为 8 次。', '春榆队列重试间隔为 37 秒。', '秋榆队列重试间隔为 49 秒。',
+    '白石归档保留 55 天。', '黑石快照保留 86 天。', '白石归档每天 07:16 执行。',
+  ]
+  const { prepare, key, panel } = await setup(t, rows.map(content => ({ content })))
+  for (const [i, [text, indexes]] of [
+    ['翠谷网关的监听端口和请求超时分别是多少？', [0, 1]],
+    ['翠谷和翠湖两个网关用的监听端口分别是什么？', [0, 2]],
+    ['春榆队列重试上限是多少，重试间隔是多少？', [4, 5]],
+    ['白石归档和黑石快照分别保留多少天？', [7, 8]],
+    ['白石归档保留多久，黑石快照保留几天？', [7, 8]],
+  ].entries()) {
+    const { block, session } = await prepare(text, 'compound-named-' + i)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.deepEqual(rows.filter(row => block.includes(row)), indexes.map(n => rows[n]), text)
+    assert.deepEqual(lastRecall.questions.map(item => item.injected.filter(row => row.verified).map(row => row.text)),
+      indexes.map(n => ['- [事实] ' + rows[n]]), text)
+  }
+})
+
+test('two active settings disagree as a unit, including when the item budget can fit only one', async t => {
+  const rows = [
+    { id: 'mem_flag_a', content: '石松网关的监听端口为 7143。' },
+    { id: 'mem_flag_b', content: '石松网关的监听端口是 7289。' },
+    { id: 'mem_flag_old', content: '石松网关的监听端口为 7012。', status: 'superseded' },
+    { id: 'mem_other_project_port', content: '石松网关的监听端口为 7044。', projectKey: 'foreign' },
+  ]
+  for (const maxItems of [4, 1]) {
+    const { prepare, key, panel, handlers } = await setup(t, rows, undefined, {
+      config: () => ({ inject: { maxItems, maxTokens: 600 } }), semantic: { enabled: false },
+    })
+    const { block, session } = await prepare('石松网关的监听端口是多少？', 'port-conflict-' + maxItems)
+    assert.match(block, /现行来源不一致/u)
+    assert.doesNotMatch(block, /7012|7044|（）/u)
+    if (maxItems === 1) assert.doesNotMatch(block, /7143|7289/u)
+    else for (const row of rows.slice(0, 2)) assert.ok(block.includes(row.content))
+    completeAnswer(handlers, session, '当前端口是 7143。')
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.equal(lastRecall.questions[0].valueConflict, true)
+    assert.notEqual(lastRecall.questions[0].answerCoverage, 'covered')
+    assert.equal(lastRecall.questions[0].injected.length, maxItems === 1 ? 0 : 2)
+  }
+})
+
+test('an interval in milliseconds agreeing with one in seconds is not a conflict', async t => {
+  const { prepare } = await setup(t, [
+    { content: '飞桥队列重试间隔为 3000 毫秒。' }, { content: '飞桥队列重试间隔为 3 秒。' },
+    { content: '飞桥队列重试间隔尚未决定，候选为 8 秒。' },
+  ])
+  const { block } = await prepare('飞桥队列重试间隔为多少秒？')
+  assert.match(block, /3000 毫秒|3 秒/u)
+  assert.doesNotMatch(block, /现行来源不一致|8 秒/u)
+})
+
+test('a chosen plan can bind a reason without repeating the task, but cannot borrow another named project’s reason', async t => {
+  const { ask } = await setup(t, [
+    { kind: 'decision', content: '明溪项目的备份方式最终采用红杉方案。' },
+    { content: '选择红杉方案，是因为它可以分批传输。' },
+    { content: '南湖项目选择红杉方案，是因为它可以每小时同步。' },
+  ])
+  const block = await ask('明溪项目的备份方式最终采用哪个方案，为什么选这个方案？')
+  assert.match(block, /分批传输/u)
+  assert.doesNotMatch(block, /每小时同步/u)
+})
+
+test('a cold-cache refill never sends known-wrong settings to the model, but a paraphrase keeps its fallback', async t => {
+  let selections = 0, embeddings = 0
+  const llm = { async resolveModelInfo() { return {} }, async *stream() { selections++ } }
+  const engine = { state: 'ready', async embed(texts) {
+    embeddings++
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const rows = Array.from({ length: 96 }, (_, i) => ({
+    content: '批次' + (i + 400) + '归档保留期限为 ' + (517 + i) + ' 天。',
+  }))
+  rows.push({ content: '西风队列重试间隔为 54 秒。' }, { content: '金帆快照保留 39 天。' },
+    { content: '东风队列请求超时为 89 秒。' }, { content: '墨林归档的分卷阈值是 35 MiB。' })
+  const { ask } = await setup(t, rows, llm, {
+    semantic: { enabled: true, engine }, config: () => ({ capture: { enabled: true } }),
+  })
+  for (const [i, text] of ['霜帆归档保留期限是多少天？', '西风队列超时几秒？',
+    '金帆归档能留几天？', '东风队列重试间隔是几秒？'].entries()) {
+    assert.equal(await ask(text, 'strict-miss-' + i), '', text)
+  }
+  assert.equal(selections, 0, 'fallback records cannot undo field rejection')
+  assert.equal(embeddings, 0, 'no viable record or original in the whole eligible corpus')
+  assert.match(await ask('墨林归档分卷的话，每份多大？', 'one-field'), /35 MiB/u)
+  assert.equal(selections, 0)
+  await ask('换班需要通知哪个同事？', 'other-question')
+  assert.ok(embeddings > 0)
+})
+
+test('a common noun or time modifier is not an explicit project name', async t => {
+  const { ask } = await setup(t, [
+    { content: '后台队列重试上限为 2 次。' },
+    { content: '后台队列重试间隔是 44 秒。' },
+    { content: '每日数据库快照在 03:42 开始。' },
+  ])
+  const both = await ask('队列重试上限及重试间隔分别是多少？', 'generic-queue')
+  assert.match(both, /2 次/u)
+  assert.match(both, /44 秒/u)
+  assert.match(await ask('每天的数据库快照具体几点开始？', 'generic-clock'), /03:42/u)
+})
+
+test('a qualified field cannot borrow a value from another environment, time or unit', async t => {
+  const rows = [
+    '冬青网关的测试环境端口是 8621。', '冬青网关生产环境端口是 5193。',
+    '南溪快照每周 15:23 执行。', '南溪快照每天 08:57 结束。', '南溪快照每日 04:19 开始。',
+    '青野队列每 12 秒检查一次健康状态。', '青野队列的重试间隔为 21 秒。',
+    '晚舟网关的旧端口是 7011。', '晚舟网关端口还没敲定，先试 3421。',
+    '山岚备份已停用，山泉备份保留 32 天。',
+  ]
+  const { prepare } = await setup(t, rows.map(content => ({ content })), undefined, { semantic: { enabled: false } })
+  for (const [i, [query, answer]] of [
+    ['冬青网关生产环境端口是多少？', 1], ['冬青网关测试环境端口是多少？', 0],
+    ['冬青网关开发环境端口是多少？'], ['南溪快照每天几点开始？', 4], ['南溪快照每天几点结束？', 3],
+    ['青野队列多久重试一次？', 6], ['青野队列超时几秒？'], ['晚舟网关的端口是多少？'],
+    ['山岚备份能保留几天？'], ['山泉备份保存多久？', 9],
+  ].entries()) {
+    const { block } = await prepare(query, 'qualified-' + i)
+    assert.deepEqual(rows.filter(row => block.includes(row)), answer == null ? [] : [rows[answer]], query + ' ' + block)
+  }
+})
+
+test('compound parameters follow the owner, even after a change of subject or an omitted qualifier', async t => {
+  const rows = [
+    '松泉队列重试上限为 4 次。', '松泉队列重试间隔为 19 秒。', '松泉队列并发工作线程数为 7 个。',
+    '东溪队列重试上限为 9 次。', '东溪队列重试间隔为 13 秒。', '东溪队列并发工作线程数为 3 个。',
+    '池山快照每日 04:51 执行。', '池山快照每周 06:12 执行。', '池山快照保留 35 天。',
+    '竹叶网关的生产环境端口为 5861。', '竹叶网关的测试环境端口为 5032。', '竹叶网关管理端口为 7382。',
+    '东溪网关对外端口为 8234。', '东溪网关对内端口为 8032。', '东溪网关管理端口为 5531。',
+  ]
+  const { prepare, key, panel } = await setup(t, rows.map(content => ({ content })), undefined, { semantic: { enabled: false } })
+  for (const [i, [text, indexes]] of [
+    ['松泉队列最多重试几次，重试间隔是多久？', [0, 1]],
+    ['松泉队列的并发工作线程数、重试上限和重试间隔分别是多少？', [2, 0, 1]],
+    ['松泉那条队列累计能再跑几次？', [0]],
+    ['松泉队列重试上限，东溪队列重试上限、并发线程数分别是多少？', [0, 3, 5]],
+    ['松泉队列最多重试几次，东溪队列的重试间隔多长？', [0, 4]],
+    ['池山快照每天几点执行，保留多久？', [6, 8]],
+    ['池山快照每周几点执行，保留多久？', [7, 8]],
+    ['竹叶网关的生产环境和测试环境端口分别是多少？', [9, 10]],
+    ['东溪网关的外网端口、内网端口和管理端口是多少？', [12, 13, 14]],
+    ['东溪网关的对内端口和对外端口是多少？', [13, 12]],
+  ].entries()) {
+    const { block, session } = await prepare(text, 'compound-fields-' + i)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.deepEqual(rows.filter(row => block.includes(row)), rows.filter((_, n) => indexes.includes(n)), text)
+    assert.deepEqual(lastRecall.questions.map(item => item.injected.filter(row => row.verified).map(row => row.text)),
+      indexes.map(n => ['- [事实] ' + rows[n]]), text)
+  }
+  const none = await prepare('竹叶网关的开发环境和预发布环境端口是多少？', 'unrelated-environments')
+  assert.equal(none.block, '')
+})
+
+test('a disputed part of a compound lookup stays disputed even if another part has no answer', async t => {
+  const rows = ['澄海网关监听端口为 7601。', '澄海网关监听端口为 8925。', '澄海网关请求超时为 31 秒。']
+  const { prepare, key, panel } = await setup(t, rows.map(content => ({ content })), undefined, { semantic: { enabled: false } })
+  for (const [i, text] of [
+    '澄海网关的监听端口和请求超时分别是多少？',
+    '澄海网关监听端口、请求超时、重试上限分别是多少？',
+  ].entries()) {
+    const { block, session } = await prepare(text, 'compound-disputed-' + i)
+    const { lastRecall } = await panel('stats', { sessionId: session.id, projectKey: key })
+    assert.match(block, /现行来源不一致/u)
+    assert.ok(rows.every(row => block.includes(row)), text)
+    assert.equal(lastRecall.questions[0].valueConflict, true)
+    assert.equal(lastRecall.questions[0].injected.length, 2)
+    assert.ok(!lastRecall.questions[1].valueConflict)
+    assert.deepEqual(lastRecall.questions[1].injected.map(r => r.text), ['- [事实] ' + rows[2]])
+    if (i) assert.equal(lastRecall.questions[2].injected.length, 0)
+  }
+})
+
+test('an explicit phase belongs with the operation, not with incidental words before the object', async t => {
+  const rows = [
+    '发布前必须运行数据库迁移。', '发布后必须运行数据库校验。', '部署前需要执行数据库备份。',
+    '生产数据库使用 PostgreSQL 16。', '发布前必须保存网关快照。', '发布后必须运行数据库迁移。'
+  ]
+  const { ask } = await setup(t, rows.map(content => ({ content })))
+  let n = 0
+  for (const [query, targets] of [
+    ['发布前需要执行数据库迁移吗？', [0]], ['发布前数据库迁移', [0]],
+    ['发布前要对数据库做什么？', [0]],
+    ['发布后需要执行数据库迁移吗？', [5]],
+    ['部署前需要执行数据库备份吗？', [2]],
+    ['部署前需要执行数据库迁移吗？', []],
+    ['发布前需要执行青杏数据库迁移吗？', []],
+  ]) {
+    const result = await ask(query,'phase-query-'+n++)
+    assert.deepEqual(rows.flatMap((text,i)=>result.includes(text) ? [i] : []), targets, query+' '+result)
+  }
+})
+
+test('question wording about a numeric bound keeps its subject and excludes a display caption and another threshold', async t => {
+  const rows = ['用户画像只聚合置信度不低于 0.55 的偏好。', '面板显示用户画像卡，最多三行，带证据数与置信度。',
+    '近重复语句相似度不低于 0.9 时合并并提升置信度。', '归档摘要只采纳置信度不低于 0.71 的事实。']
+  const { ask } = await setup(t, rows.map(content => ({ content })))
+  let n = 0
+  for (const [query,target] of [
+    ['画像置信度阈值',0],['画像聚合偏好需要多高的置信度？',0], ['用户画像里置信度有最低要求吗？',0], ['用户画像的置信度阈值是多少？',0],
+    ['归档摘要里置信度有最低要求吗？',3], ['日报摘要里置信度有最低要求吗？',null]
+  ]) {
+    const result = await ask(query,'bound-query-'+n++)
+    assert.deepEqual(rows.flatMap((text,i)=>result.includes(text) ? [i] : []), target===null?[]:[target], query+' '+result)
+  }
+})
+
+test('the stage and the direction of a threshold survive changes of subject and question order', async t => {
+  const rows = ['部署前需要运行任务清理。','部署后需要运行任务校验。','发布后需要运行任务清理。','发布前需要运行任务校验。',
+    '金槐服务成功率不低于 95%。','金槐服务成功率不高于 99%。','水仙服务成功率须达到 83%。','水仙服务错误率不能超过 8%。',
+    '金槐服务成功率图表显示 15 个点。','交付报告的准确率要求至少 92%。', '交付报告的准确率要求 98% 以下。']
+  const { ask } = await setup(t, rows.map(content => ({ content })))
+  let n = 0
+  for (const [index, query] of [
+    [0,'部署前需要执行任务清理吗？'],[1,'部署后要运行任务校验吗？'],[2,'发布后要执行任务清理吗？'],[3,'发布前必须运行任务校验吗？'],
+    [null,'部署后要执行任务清理吗？'],[4,'金槐服务里成功率有最低要求吗？'],[5,'金槐服务里成功率有最高要求吗？'],
+    [6,'水仙服务里成功率有最低标准吗？'],[7,'水仙服务中错误率有最高要求吗？'],
+    [null,'金槐服务里错误率有最高要求吗？'],[9,'交付报告里准确率有最低要求吗？']
+  ]) {
+    const result = await ask(query, 'constraint-'+n++)
+    assert.deepEqual(rows.flatMap((text,i)=>result.includes(text) ? [i] : []), index===null?[]:[index], query+' '+result)
+  }
+})
+
+test('property: equal vector scores cannot lend an acceptance rule to an unrelated operating state', async t => {
+  const engine = {state: 'ready', async embed(texts) { return texts.map(() => [1, ...Array(383).fill(0)]) }, dispose() {}}
+  const { ask } = await setup(t, [
+    { id: 'mem_state_inactive', content: '维护后，未上报、离线或回退至 5.1 的设备需要人工复查。' },
+    { id: 'mem_state_healthy', content: '运行正常的设备完成自动验收。' },
+    { id: 'mem_state_service', content: '未上报或离线的服务登记工单。' },
+  ], undefined, { semantic: { enabled: true, engine } })
+  for (const prompt of ['离线或未上报的设备如何验收？', '未上报的设备需要怎么验收？', '离线设备要复查吗？']) {
+    const block = await ask(prompt)
+    assert.match(block, /人工复查/u, prompt)
+    assert.doesNotMatch(block, /自动验收|登记工单/u, prompt)
+  }
+  assert.doesNotMatch(await ask('星辰设备如何验收？'), /人工复查|登记工单|自动验收/u)
+})
+
+test('a named setting miss with unrelated free text does not consult the selector or borrow its value', async t => {
+  let sends = 0, embeddings = 0
+  const engine = { state: 'ready', async embed(texts) {
+    embeddings++
+    return texts.map(() => [1, ...Array(383).fill(0)])
+  }, dispose() {} }
+  const llm = { async *stream() { sends++ } }
+  const { ask } = await setup(t, [
+    { content: '开发时，调试代理的端口为 33221，每天 03:28 巡检，保留 93 天。', scope: 'global', projectKey: null },
+    { content: '记得更新交接文档。' },
+    { content: '青杭网关对外端口未开放，对内端口为 24671。' },
+    { content: '文档记录：海松网关内网端口为 8899。' },
+    { content: '南港网关已上线。外湖网关监听端口为 7832。' },
+    { content: '秋山同步服务的端口还在讨论，拟用 34371。' },
+    { content: '白川归档保留 431 天的规定已撤销。' },
+    { content: '南港网关监听端口为 8765。', projectKey: 'elsewhere' },
+  ], llm, { semantic: { enabled: true, engine }, config: () => ({ capture: { enabled: true } }) })
+  for (const [i, q] of ['青杭网关对外端口是多少？', '秋山同步服务正式端口是多少？',
+    '白川归档现在保留几天？', '南港网关监听端口是多少？', '泊山快照每天几点执行？',
+    '海松网关外网端口是多少？'].entries()) {
+    assert.equal(await ask(q, 'unrelated-' + i), '', q)
+  }
+  assert.equal(sends, 0)
+  assert.equal(embeddings, 0)
+  assert.match(await ask('青杭网关对内端口是多少？', 'real-setting'), /24671/u)
+  await ask('换班需要给谁发消息？', 'ordinary-question')
+  assert.ok(embeddings > 0 && sends > 0)
+})
+
+test('a changed assignment and a numeric listener survive the project pre-step without borrowing another interface', async t => {
+  const { ask } = await setup(t, [
+    { content: '记录如下：初霁网关公网监听 7771。' },
+    { content: '记录如下：初霁网关内网监听 8802。' },
+    { content: '部署笔记：秋岚网关对外端口已改为 8199。' },
+    { content: '部署笔记：远庭网关公网监听 12:30。' },
+    { content: '记录如下：星汀网关公网监听 4433。', projectKey: 'elsewhere' },
+    { content: '部署笔记：天野网关公网监听 7840。' },
+    { content: '天鹿网关公网端口使用的是 5588。' },
+    { content: '部署笔记：青潭网关公网端口为 5512。该端口已撤销。' },
+    { content: '云竹网关公网端口为 3573。内网端口已关闭。' },
+  ], undefined, { semantic: { enabled: false } })
+  const examples = [['初霁', 7771], ['秋岚', 8199], ['远庭', null], ['星汀', null],
+    ['天野', 7840], ['天鹿', 5588], ['青潭', null], ['云竹', 3573]]
+  for (const [i, [owner, expected]] of examples.entries()) {
+    const answer = await ask(owner + '网关对外端口是多少？', 'listener-' + i)
+    if (expected === null) assert.equal(answer, '')
+    else assert.ok(answer.includes(String(expected)), owner + ' / ' + answer)
+    assert.doesNotMatch(answer, /8802|12:30|4433|5512/u)
+  }
+})
+
+test('an exact model quote still needs the named owner and the right port in the same statement', async t => {
+  let wrongQuoteSelected = false
+  const wrong = '值班提示：代理的公网端口为 33221。'
+  const llm = { async *stream(request) {
+    const msg = request.messages.at(-1).content
+    const text = typeof msg === 'string' ? msg : msg.map(part => part.text).join('')
+    const { candidates } = JSON.parse(text.slice(text.indexOf('{"query"')))
+    const { id, revision, content } = candidates.find(row => row.content === wrong) ?? candidates[0]
+    if (content === wrong) wrongQuoteSelected = true
+    yield { type: 'text-delta', text: JSON.stringify({ selections: [{ slot: 0, id, revision, quote: content }], missing: [] }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } }
+  const { ask, root, key, panel } = await setup(t, [
+    { content: wrong, scope: 'global', projectKey: null },
+    { content: '青岑网关已上线。南江网关公网端口为 5519。' },
+    { content: '部署笔记：淮南网关内网端口为 4434。已启用。' },
+    { content: '部署笔记：青岚网关公网端口为 4435。已启用。' },
+  ], llm, { semantic: { enabled: false }, config: () => ({ capture: { enabled: true } }) })
+  const vaultPath = join(root, 'vault'), folder = 'Notes', dir = join(vaultPath, folder, 'knowledge')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'gateway.md'), [
+    '---', 'dsh_knowledge: true', 'scope: project', 'projectKey: ' + key,
+    'aliases: [碧华网关]', '---', '# 云杉网关', '', '云杉网关公网端口为 6512。', '青岑网关正在维护。',
+  ].join('\n'))
+  assert.equal((await panel('knowledgeSync', { direction: 'import', vaultPath, folder })).imported, 1)
+  for (const name of ['青岑', '淮南', '东湾']) {
+    assert.equal(await ask(name + '网关对外端口是多少？', name), '')
+  }
+  assert.ok(wrongQuoteSelected)
+  assert.match(await ask('碧华网关对外端口是多少？', 'alias'), /6512/u)
+  assert.match(await ask('青岚网关对外端口是多少？', 'right'), /4435/u)
+})
+
+test('a named plan in the possessive is a subject, but planning is not evidence of a value', async t => {
+  const { ask } = await setup(t, [
+    { content:'珊瑚计划的归档保留期限是 739 天。' },
+    { content:'水晶计划的归档拟定保留 218 天。' },
+    { content:'绿茶计划的网关对外端口为 41872。' },
+    { content:'雪峰计划的网关计划对外监听 31234。' },
+    { content:'云帆归档计划保留 195 天。' },
+  ])
+  for (const [i,[q,expected]] of [
+    ['珊瑚计划的归档保留期限是多少天？', '739'],
+    ['请问珊瑚计划的归档保留多久？', '739'],
+    ['水晶计划的归档保留多久？', null],
+    ['绿茶计划的网关对外端口是多少？', '41872'],
+    ['雪峰计划的网关对外端口是多少？', null],
+    ['云帆归档保留多久？', null],
+    ['珊瑚归档保留多久？', null],
+  ].entries()) {
+    const block = await ask(q,'plan-owner-'+i)
+    if (expected) assert.ok(block.includes(expected),q+' / '+block)
+    else assert.equal(block,'',q)
+    assert.doesNotMatch(block,/218|31234|195/u)
+  }
 })

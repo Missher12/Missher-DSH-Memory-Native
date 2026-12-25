@@ -248,9 +248,11 @@ export function createPanelBackend(options) {
  * Marking first keeps a failed binding from registering a half-service.
  * @param {object} ctx Cordis context owning the service
  * @param {object} backend contract operations
+ * @param {AbortSignal} [signal] Disposed activation
  */
-export async function bindTypertRemote(ctx, backend) {
+export async function bindTypertRemote(ctx, backend, signal) {
   const protocol = await import(TYPERT_PROTOCOL)
+  signal?.throwIfAborted()
   const { Remote, TypertRemoteService } = protocol
   if (typeof Remote !== 'function' || typeof TypertRemoteService !== 'function') {
     throw new Error(`${TYPERT_PROTOCOL} does not export Remote/TypertRemoteService`)
@@ -420,15 +422,17 @@ export function bindWebServerPanel(ctx, backend) {
  * the unavailable state in the browser.
  * @param {object} ctx
  * @param {{ store: object, index: object, config: object, root?: string }} options
+ * @param {AbortSignal} [signal] Disposed activation
  * @returns {Promise<{ transport: 'typert' | 'web-server' | 'unavailable', reason?: string }>}
  */
-export async function wirePanel(ctx, options) {
+export async function wirePanel(ctx, options, signal) {
   const backend = createPanelBackend(options)
   let typertError
   try {
-    await bindTypertRemote(ctx, backend)
+    await bindTypertRemote(ctx, backend, signal)
     return { transport: 'typert' }
   } catch (error) {
+    if (signal?.aborted) return { transport: 'unavailable', reason: 'disposed' }
     typertError = error
   }
   try {

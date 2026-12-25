@@ -35,16 +35,56 @@ const ANTONYM_PAIRS = Object.freeze([
 ])
 
 function bigramSet(text) {
-  return new Set(tokenize(text).filter((token) => token.length >= 2))
+  const words = new Set(tokenize(text).filter((token) => token.length >= 2))
+  // The original rule also joins identical, trimmed, tokenless statements.
+  if (!words.size) words.add('\0' + String(text).trim())
+  return words
 }
 
-function similarity(left, right) {
-  const a = bigramSet(left)
-  const b = bigramSet(right)
-  if (a.size === 0 || b.size === 0) return 0
+function similarity(a, b) {
   let shared = 0
   for (const token of a) if (b.has(token)) shared += 1
   return shared / (a.size + b.size - shared)
+}
+
+// With Jaccard >= t there must be at least ceil(t * |words|) shared
+// tokens. Skip at most that many minus one of the longest posting lists.
+// Score with the full sets and keep the first cluster in insertion order,
+// regardless of which posting found it. A cluster can acquire a topic later.
+function matchingTrait({ first, postings }, words, content, topic) {
+  const matches = row => {
+    const { statement, topic: stored } = row.trait
+    if (String(statement).trim() !== String(content).trim()) {
+      if (topic && stored && topic !== stored) return false
+      const required = topic && stored ? PROFILE_TOPIC_SIMILARITY : PROFILE_CROSS_SIMILARITY
+      if (similarity(row.words, words) < required) return false
+    }
+    return !profileConflicts(statement, content)
+  }
+  // A repeated preference usually has just one representative.
+  if (matches(first)) return first.trait
+  if (!postings) return
+  const lists = []
+  for (const word of words) {
+    const list = postings.get(word)
+    if (list) lists.push(list)
+  }
+  const minShared = Math.ceil(words.size * Math.min(PROFILE_TOPIC_SIMILARITY, PROFILE_CROSS_SIMILARITY))
+  if (lists.length < minShared) return
+  lists.sort((a, b) => a.length - b.length)
+  const seen = new Set()
+  let best
+  for (let i = 0; i <= lists.length - minShared; i++) {
+    for (const row of lists[i]) {
+      if (best && row.order >= best.order) break
+      if (seen.has(row)) continue
+      seen.add(row)
+      if (!matches(row)) continue
+      best = row
+      break
+    }
+  }
+  return best?.trait
 }
 
 function numbersOf(text) {
@@ -92,22 +132,13 @@ export function deriveProfile(records, options = {}) {
   const groups = new Map()
   for (const record of candidates) {
     const topic = typeof record.topic === 'string' && record.topic !== '' ? record.topic : null
-    const groupKey = JSON.stringify([NEGATION_PATTERN.test(record.content), [...numbersOf(record.content)].sort()])
-    let group = groups.get(groupKey)
-    if (group === undefined) groups.set(groupKey, group = [])
-    let cluster
-    for (const candidate of group) {
-      if (candidate.kind !== record.kind) continue
-      if (profileConflicts(candidate.statement, record.content)) continue
-      const same = similarity(candidate.statement, record.content)
-      const sameTopic = topic !== null && candidate.topic !== null && topic === candidate.topic
-      const topicMissing = topic === null || candidate.topic === null
-      const identical = String(candidate.statement).trim() === String(record.content).trim()
-      if (identical || (sameTopic && same >= PROFILE_TOPIC_SIMILARITY) || (topicMissing && same >= PROFILE_CROSS_SIMILARITY)) {
-        cluster = candidate
-        break
-      }
-    }
+    const groupKey = JSON.stringify([record.kind, NEGATION_PATTERN.test(record.content), [...numbersOf(record.content)].sort()])
+    const group = groups.get(groupKey)
+    // Disjoint numeric/polarity groups never compare. Wait until a
+    // second row reaches the same group to tokenize its representative.
+    const words = group && bigramSet(record.content)
+    if (group) group.first.words ??= bigramSet(group.first.trait.statement)
+    let cluster = group && matchingTrait(group, words, record.content, topic)
     if (cluster === undefined) {
       cluster = {
         id: `trait_${traits.length + 1}`,
@@ -122,16 +153,23 @@ export function deriveProfile(records, options = {}) {
         ...(options.profileView === true ? { undated: record.updatedAt == null && record.observedAt == null } : {}),
       }
       traits.push(cluster)
-      group.push(cluster)
+      // Confidence is sorted descending, so the representative is immutable.
+      const row = { trait: cluster, order: traits.length, words }
+      if (!group) {
+        groups.set(groupKey, { first: row })
+        continue
+      }
+      const postings = group.postings ??= new Map()
+      for (const word of words) {
+        const list = postings.get(word)
+        if (list) list.push(row)
+        else postings.set(word, [row])
+      }
       continue
     }
     if (options.profileView === true && record.updatedAt == null && record.observedAt == null) cluster.undated = true
     cluster.evidence.push({ id: record.id, content: record.content, updatedAt: record.updatedAt ?? record.observedAt ?? now,
       ...(options.profileView === true ? { undated: record.updatedAt == null && record.observedAt == null, order: cluster.evidence.length } : {}) })
-    if ((record.confidence ?? 0) > cluster.confidence) {
-      cluster.confidence = record.confidence
-      cluster.statement = record.content
-    }
     cluster.importance = Math.max(cluster.importance, record.importance ?? 0)
     const seen = record.updatedAt ?? record.observedAt ?? now
     if (seen > cluster.lastSeenAt) cluster.lastSeenAt = seen
@@ -145,7 +183,6 @@ export function deriveProfile(records, options = {}) {
     trait.evidence = seen
     trait.evidenceCount = seen.length
     trait.confidence = Math.round(Math.min(1, trait.confidence) * 100) / 100
-    trait.lastSeenAt = trait.lastSeenAt
     trait.score = Math.round(trait.confidence * decay(now - trait.lastSeenAt) * 1000) / 1000
   }
   traits.sort((left, right) => right.score - left.score || right.confidence - left.confidence)

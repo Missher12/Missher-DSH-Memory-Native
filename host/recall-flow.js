@@ -1,5 +1,7 @@
-import { exactPropertyHit } from './recall.js'
-import { focusRecall, isRecallQuestion, localCodeQuery } from './recall-intent.js'
+import { exactPropertyHit, recallEvidenceClauses } from './recall.js'
+import { focusRecall, isRecallQuestion, localCodeQuery, newCommitment, standaloneInstruction } from './recall-intent.js'
+import { resolveNamedPolicy, resolvePastWork, taskTopicFilter } from './work-recall.js'
+import { contradictsSetting, incompatibleSetting, resolveNamedSetting, settingField, settingRequest } from './setting-evidence.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { setImmediate as yieldLookupBatch } from 'node:timers/promises'
 import { hasForgottenRecordSource, recordSourceId } from './capture-journal.js'
@@ -381,17 +383,17 @@ async function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex,
   const validSourceHits = new Set(passageIndex.validateMany(
     lanesByAttempt.flat(2).filter(hit => hit.record.kind === 'source'), projectKey, { now },
   ))
-  const allowed = (hit, times) => {
+  const allowed = (hit, plan) => {
     const record = hit.record
-    return times.some(time => isSafeRecallRecord(record, projectKey, time, now, store.root)) &&
+    return !contradictsSetting(plan.setting, record) &&
+      isSafeRecallRecord(record, projectKey, plan.timeIntent, now, store.root) &&
       (record.kind !== 'knowledge' || knowledgeIndex.validate(hit, projectKey, now)) &&
       (record.kind !== 'source' || validSourceHits.has(hit))
   }
   const lists = lanesByAttempt.map((lanes, attemptIndex) => {
-    const times = [plans[attemptIndex].timeIntent]
     const fused = new Map()
     for (const lane of lanes) lane.forEach((hit, rank) => {
-      if (!allowed(hit, times)) return
+      if (!allowed(hit, plans[attemptIndex])) return
       const old = fused.get(hit.record.id)
       fused.set(hit.record.id, { ...hit, score: (old?.score ?? 0) + 1 / (60 + rank),
         semanticScore: hit.semantic ? hit.score : 0 })
@@ -412,11 +414,11 @@ async function recallCandidatePool({ plans, index, knowledgeIndex, passageIndex,
   })
   // Compatibility fallback while the local vector cache is still warming.
   if (byId.size < 48) {
-    const timeIntents = plans.map(plan => plan.timeIntent)
     for (const record of [...store.list('project', projectKey, { limit: 80 }), ...store.list('global', null, { limit: 80 })]) {
       if (byId.size >= 48) break
+      if (byId.has(record.id)) continue
       const hit = { record, score: -1, matched: [], termScores: [] }
-      if (!byId.has(record.id) && allowed(hit, timeIntents)) byId.set(record.id, hit)
+      if (plans.some(plan => allowed(hit, plan))) byId.set(record.id, hit)
     }
   }
   return [...byId.values()]
@@ -481,8 +483,83 @@ function supportsAdjacentProperty(plan, hit, anchors) {
     matchesRecallAttribute(candidate(referred), plan.query, plan.detail, [])
 }
 
+function coversSubject(content, subjects) {
+  const text = String(content).toLowerCase()
+  return subjects.filter(term => text.includes(term.toLowerCase())).length / subjects.length >= 0.6
+}
+
+// Use a name fragment only if the final evidence check also requires it.
+// Do not infer a subject from a generic setting or a historical follow-up.
+function requiredSettingName(slot) {
+  const name = slot.setting?.probe
+  return name && slot.timeIntent?.kind === 'current' &&
+    subjectOf(slot).anchors.some(term => term.startsWith(name)) ? name : null
+}
+
+// A verbatim quote cannot contain more subject terms than its full record.
+// Only prune a single strict property lookup. Notes, compound questions,
+// inferred references and ordinary paraphrases still follow the full path.
+function lacksPropertyEvidence(plans, records) {
+  if (plans.length !== 1 || !records.length) return false
+  const [slot] = plans
+  // A note's alias or heading may identify a subject missing from its body.
+  if (slot.setting && slot.timeIntent?.kind === 'current') {
+    const name = requiredSettingName(slot)
+    if (records.every(record => {
+      if (!name || record.kind === 'knowledge') return contradictsSetting(slot.setting, record)
+      const text = record.content
+      if (!text.normalize('NFKC').toLowerCase().includes(name)) return true
+      // A short stored fact is always verified as a whole, even if the model
+      // quotes a substring. Sources and long passages can prove one sentence.
+      if (record.kind === 'source' || contextualRecallQuote(text, text) !== text) return false
+      return !selectionFitsSlot(slot, { record }, text)
+    })) return true
+  }
+  if (!ADJACENT_PROPERTY_DETAILS.has(slot.detail) || slot.role !== 'subquestion' ||
+      slot.timeIntent?.kind !== 'current' || slot.requiresRelationTrace || slot.personalQuestion ||
+      slot.stateField || slot.declaredCount || slot.quantity || slot.timeMeasure ||
+      !slot.entityTerms?.length) return false
+  const anchors = recallAnchorTerms(slot.query)
+  if (anchors.length && slot.detail !== 'retention') return false
+  return records.every(record => {
+    // Previous questions can be archived together with reply instructions.
+    // A source without any retention value cannot supply a verbatim one.
+    if (record.kind === 'source') return slot.detail === 'retention' &&
+      !matchesRecallAttribute({ record }, slot.query, slot.detail, [])
+    return record.scope === 'global' && record.kind !== 'knowledge' &&
+      !(anchors.length ? matchesRecallEntity({ record }, anchors) : coversSubject(record.content, slot.entityTerms)) &&
+      !matchesResponseStylePreference(record, slot.query)
+  })
+}
+
+// Plans belong to the current query. Reuse only its parsed words, never
+// evidence, scope decisions or answers. A rewritten plan gets a fresh parse.
+const parsedSubjects = new WeakMap()
+function subjectOf(slot) {
+  const parsed = parsedSubjects.get(slot)
+  if (parsed && parsed.query === slot.query && parsed.role === slot.role) return parsed
+  const { query, role } = slot
+  const anchors = recallAnchorTerms(query)
+  const terms = { query, role, anchors, projects: recallNamedProjectTerms(query), field: settingField(query),
+    subjects: role === 'subquestion' || anchors.length ? [] : recallSubjectTerms(query) }
+  parsedSubjects.set(slot, terms)
+  return terms
+}
+
+function conflictsWithField(field, anchors, text, query) {
+  if (!field || !anchors.length) return false
+  // "A was disabled, B retains 30 days" only disqualifies A. Conversely a
+  // valid value for B cannot rescue a denial about A in the same passage.
+  if (/[,，;；。！？\n]./u.test(text)) {
+    const local = recallEvidenceClauses(text, anchors)
+    if (local.length) return incompatibleSetting(field, local.join('，'), query)
+  }
+  return incompatibleSetting(field, text, query)
+}
+
 export function slotEvidence(plan, hits, hasSubquestions) {
   return hits.filter(hit => {
+    if (plan.eventRecordId && plan.eventRecordId !== hit.record.id) return false
     const slot = knowledgeSlot(plan, hit.record)
     if (hit.candidateSlots?.includes(plan.query)) return false
     if (slot.stateField && hit.record.kind === 'source') return hit.selectedSlots?.includes(plan.query) === true
@@ -500,8 +577,11 @@ export function slotEvidence(plan, hits, hasSubquestions) {
     const effectiveKnowledge = hit.record.kind === 'knowledge' && asksForEffectiveKnowledge(slot)
     const dated = slot.timeIntent?.kind === 'as-of'
     const passages = hit.record.kind === 'knowledge' ? hit.record.notePassages ?? [] : []
-    const projectTerms = recallNamedProjectTerms(slot.query)
-    if (conflictsRecallProject(hit.record.kind === 'knowledge' ? evidence : hit, projectTerms)) return false
+    const { projects, anchors, field, subjects: rootSubjects } = subjectOf(slot)
+    if (contradictsSetting(slot.setting, hit.record)) return false
+    if (slot.timeIntent?.kind === 'current' && !slot.requiresRelationTrace &&
+        conflictsWithField(field, anchors, evidence.record.content, slot.query)) return false
+    if (conflictsRecallProject(hit.record.kind === 'knowledge' ? evidence : hit, projects)) return false
     if (slot.personalQuestion?.receivedGift) {
       const { kind, content, sourceRefs } = evidence.record
       return (kind !== 'source' || (sourceRefs?.length === 1 && sourceQuoteStartsAtSentence(sourceRefs[0], content) &&
@@ -527,13 +607,19 @@ export function slotEvidence(plan, hits, hasSubquestions) {
           slot.bridgeTerms.every(term => recallHasHandoffEvidence(clause, term))
       })
       if (!connected) return false
+      if (slot.relationType === 'decision-reason' && slot.relationSeedPlan && slot.relationSeedHit) {
+        // The question may inherit the object's name from the decision.
+        // The verified reason need only name that choice, not repeat its owner.
+        const seed = subjectOf(slot.relationSeedPlan)
+        if (conflictsRecallProject(evidence, seed.projects)) return false
+        if (anchors.every(term => seed.anchors.includes(term)) &&
+            sameRelationScope(slot.relationSeedHit.record, hit.record, slot.relationSeedHit.record.projectKey)) return true
+      }
       if (hit.selectedSlots?.includes(plan.query)) return true
-      const anchors = recallAnchorTerms(slot.query)
       return anchors.length === 0 || matchesRecallEntity(evidence, anchors)
     }
     if (hit.selectedSlots?.includes(plan.query)) return true
-    const anchors = recallAnchorTerms(slot.query)
-    const subjects = slot.role === 'subquestion' ? slot.entityTerms : recallSubjectTerms(slot.query)
+    const subjects = slot.role === 'subquestion' ? slot.entityTerms : rootSubjects
     const supports = evidenceHit => {
       if (slot.declaredCount) return declaredCountFacts(slot.declaredCount, evidenceHit.record.content).length > 0
       if (slot.quantity) return quantityEvidence(slot, evidenceHit.record.content) !== null
@@ -547,9 +633,8 @@ export function slotEvidence(plan, hits, hasSubquestions) {
       }
       if (supportsAdjacentProperty(slot, evidenceHit, anchors)) return true
       if (anchors.length === 0 && subjects.length > 0) {
-        const text = String(evidenceHit.record.content).toLowerCase()
-        const matched = subjects.filter(term => text.includes(term.toLowerCase())).length
-        if (matched / subjects.length < 0.6 && !matchesResponseStylePreference(evidenceHit.record, slot.query)) return false
+        if (!coversSubject(evidenceHit.record.content, subjects) &&
+            !matchesResponseStylePreference(evidenceHit.record, slot.query)) return false
       }
       return (anchors.length === 0 || matchesRecallEntity(evidenceHit, anchors)) &&
         matchesRecallAttribute(evidenceHit, slot.query, slot.detail, anchors)
@@ -563,7 +648,7 @@ export function slotEvidence(plan, hits, hasSubquestions) {
       const historical = isHistoricalKnowledgeSection(passage.section, dated ? hit.record.noteTitle : undefined)
       if ((effectiveKnowledge && historical) || (historicalNote && !historical)) return false
       const row = { ...evidence, record: { ...evidence.record, content: passage.quote } }
-      if (conflictsRecallProject(row, projectTerms)) return false
+      if (conflictsRecallProject(row, projects)) return false
       if (passage.question === plan.query) return true
       const tableValue = slot.detail === 'retention' ? passage.retention : slot.detail === 'reason' ? passage.tableReason : undefined
       if (passage.tableHeader && tableValue !== undefined) {
@@ -610,13 +695,16 @@ function sameRelationScope(left, right, projectKey) {
 
 function selectionFitsSlot(slot, candidate, quote) {
   const hit = { record: { ...candidate.record, content: quote } }
-  if (conflictsRecallProject(candidate, recallNamedProjectTerms(slot.query))) return false
+  const { projects, field, anchors } = subjectOf(slot)
+  if (conflictsRecallProject(candidate, projects)) return false
+  if (slot.timeIntent?.kind === 'current' && conflictsWithField(field, anchors, quote, slot.query)) return false
   if (slot.personalQuestion && (slot.personalQuestion.receivedGift || candidate.record.kind === 'source')) {
     const record = { ...candidate.record, recallQuote: quote }
     return slotEvidence(slot, [{ record }], true).length > 0
   }
   // A verbatim citation has to support the requested subject and property.
-  if (slot.detail && slot.detail !== 'event-date' && !slot.quantity && !slot.requiresRelationTrace) {
+  if (requiredSettingName(slot) ||
+      slot.detail && slot.detail !== 'event-date' && !slot.quantity && !slot.requiresRelationTrace) {
     const record = { ...candidate.record, recallQuote: quote, notePassages: [] }
     return slotEvidence(slot, [{ record }], true).length > 0
   }
@@ -903,9 +991,13 @@ function occurrenceRecallReport({ timeline, identity, query, turnKey, now, seman
   }
 }
 
-function verifiedKnowledgeConflicts(conflicts, hitsById) {
+function verifiedValueConflicts(conflicts, hitsById) {
   return conflicts.flatMap(({ query, entries }) => {
-    const current = entries.filter(({ hit }) => hitsById.get(hit.record.id)?.record.noteDigest === hit.record.noteDigest)
+    const current = entries.filter(({ hit: { record } }) => {
+      const live = hitsById.get(record.id)?.record
+      return live && (record.kind === 'knowledge' ? live.noteDigest === record.noteDigest
+        : live.revision === record.revision && live.contentHash === record.contentHash)
+    })
     const members = [...new Set(current.map(({ hit }) => hit.record.id))]
     const alternatives = new Map()
     for (const { hit, key, value, quote } of current) {
@@ -943,6 +1035,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       : { id: record.memoryId, scope: record.scope, projectKey: record.projectKey }
   }
   const invalidateReferences = targets => {
+    semanticIndex.clearPrefetch?.()
     const affected = recallReportStore?.invalidateReferences(targets) ?? new Set()
     for (const [sessionId, report] of lastRecallBySession) {
       if (affected.has(recallReportSessionKey(sessionId)) || recallReportReferences(report, targets)) lastRecallBySession.delete(sessionId)
@@ -1086,6 +1179,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
     const codeQuery = followUp ? null : localCodeQuery(query)
     const localWork = codeQuery !== null
     const retrieval = codeQuery ?? query
+    const onTopic = localWork ? taskTopicFilter(retrieval) : null
     const question = !localWork && isRecallQuestion(query)
     const intent = focusRecall(retrieval)
     if (!intent.text) return withoutPrevious
@@ -1113,6 +1207,10 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       const position = beforeQuestion
         ? retained.findLastIndex(message => isUserQuestionMessage(message) && textOf(message).trim() !== '') : -1
       deliveredBlock = block
+      // A large library may serve an explicit history hit with only lexical
+      // evidence. Prepare installed weights for a follow-up without any text.
+      if (question && index.size >= 8192 && policy.write && !activeTurn?.private &&
+          !controls.noSaveDirective && !privateRecallQuery(query)) void semanticIndex.warmLocal()
       return { ...decision, messages: position < 0 ? [...retained, context]
         : [...retained.slice(0, position), context, ...retained.slice(position)] }
     }
@@ -1271,6 +1369,40 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       }
     }
     const queryTimeIntent = recallTimeIntent(query, now)
+    const singleRequest = !followUp && !comparison && !eventWindow && !discount
+    const liveTime = { kind: 'current', at: now }
+    const workOptions = { root, store, projectKey: identity.key, now, lexicalSearch,
+      allowed: record => permittedRecord(record, identity.key, liveTime, now) }
+    const policyHit = singleRequest && !localWork && queryTimeIntent.kind === 'current' &&
+      resolveNamedPolicy(controls.questionText, workOptions)
+    const setting = !policyHit && singleRequest && question && queryTimeIntent.kind === 'current' &&
+      !queryPlan.some(item => item.requiresRelationTrace || item.quantity || item.timeMeasure || item.stateField ||
+        item.declaredCount || item.detail === 'reason') && settingRequest(controls.questionText)
+    let direct = policyHit ? { hits: [policyHit] } : resolveNamedSetting(setting, workOptions)
+    // Notes may provide independent evidence or contradict a stored value.
+    // Keep the normal comparison path if a relevant note is present.
+    if (direct && knowledgeIndex.search(policyHit ? policyHit.record.topic : setting.probe,
+      { projectKey: identity.key, now, limit: 1 }).length) direct = null
+    // A comma separating the title from its question does not create two
+    // independent questions. Use the same final authority checks as work hits.
+    if (direct) {
+      const type = setting?.field?.[0]
+      const detail = type === 'clock' || type === 'retention' ? type : null
+      const original = detail && queryPlan.find(item => item.detail === detail)
+      queryPlan = [{ role: 'root', query: controls.questionText, entityTerms: original?.entityTerms ?? [],
+        ...(detail ? { detail } : {}) }]
+      if (recallObserver !== null) traceRecall(recallObserver, { phase: 'search', query: controls.questionText,
+        ids: direct.hits.map(hit => hit.record.id) })
+    }
+    if (setting) for (const item of queryPlan) item.setting = setting
+    else if (singleRequest && question && queryTimeIntent.kind === 'current' && !direct) {
+      for (const item of queryPlan) {
+        if (item.role !== 'subquestion' || (item.detail && item.detail !== 'clock' && item.detail !== 'retention') ||
+            item.requiresRelationTrace || item.quantity || item.stateField || item.timeMeasure) continue
+        const request = settingRequest(item.query)
+        if (request) item.setting = request
+      }
+    }
     const historicalFollowUp = followUp && isHistoricalQuery(previousQuery)
     const carriedTime = historicalFollowUp ? recallTimeIntent(previousQuery, now) : queryTimeIntent
     const childPlans = queryPlan.filter(item => item.role === 'subquestion')
@@ -1299,24 +1431,63 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         item.timeIntent = { kind: 'current', at: Math.min(now, activeTurn?.questionAt ?? now) }
       }
     }
-    const slotTimes = slotPlans.map(item => item.timeIntent)
     const hasSubquestions = childPlans.length > 0
     const quantityQuestion = childPlans.some(plan => plan.quantity)
     const scopedQuantity = childPlans.some(plan => plan.quantity?.scope)
     const hasStateFields = slotPlans.some(plan => plan.stateField)
     const attempts = queryPlan.map(item => item.query)
     const hitsById = new Map()
-    const knownValueConflicts = []
+    const knownValueConflicts = direct?.entries?.length > 1
+      ? [{ query: slotPlans[0].query, entries: direct.entries }] : []
     let valueConflicts = []
     const relatedQuantities = new Map()
     const rootAcceptedById = new Map()
-    const subquestionPrimaryIds = []
+    const subquestionPrimaryIds = new Set()
     const qualifiedValueIds = []
     const relationSupportIds = []
     const grayById = new Map()
     let gateThresholds = null
     let readSupportingSource
     const sourceHits = new Map()
+    const workHits = direct ? direct.hits : question && singleRequest &&
+      queryTimeIntent.kind !== 'as-of' && resolvePastWork(slotPlans, workOptions)
+    const resolved = new Map()
+    if (direct) resolved.set(slotPlans[0], direct.hits)
+    else if (workHits) workHits.forEach((hit, i) => resolved.set(slotPlans[i], [hit]))
+    // Keep each field independent. A missing sibling must not turn two
+    // contradictory values into one arbitrary winner. Notes and unresolved
+    // parts still use the normal evidence search.
+    else if (slotPlans.length > 1 && slotPlans.every(plan =>
+      plan.setting && !plan.personalQuestion && !plan.requiresRelationTrace && plan.timeIntent.kind === 'current')) {
+      const notes = new Map()
+      for (const [i, plan] of slotPlans.entries()) {
+        if (i && i % RECALL_LOOKUP_BATCH_SIZE === 0) {
+          await yieldLookupBatch()
+          if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
+        }
+        const { probe } = plan.setting
+        if (!notes.has(probe)) notes.set(probe, knowledgeIndex.search(probe, { projectKey: identity.key, now, limit: 1 }).length)
+        if (notes.get(probe)) continue
+        const match = resolveNamedSetting(plan.setting, workOptions)
+        if (!match) continue
+        resolved.set(plan, match.hits)
+        if (match.entries.length > 1) knownValueConflicts.push({ query: plan.query, entries: match.entries })
+        if (recallObserver !== null) traceRecall(recallObserver, { phase: 'search', query: plan.query,
+          ids: match.hits.map(hit => hit.record.id) })
+      }
+    }
+    for (const [plan, group] of resolved) for (const evidence of group) {
+      plan.timeIntent = liveTime
+      const id = evidence.record.id
+      if (group.length === 1) plan.eventRecordId = id
+      if (evidence.sourceId) sourceHits.set(id, [evidence])
+      const selectedSlots = [...(hitsById.get(id)?.selectedSlots ?? []), plan.query]
+      const hit = { ...evidence, score: 1, selectedSlots }
+      hitsById.set(id, hit)
+      if (!hasSubquestions) rootAcceptedById.set(id, hit)
+      else subquestionPrimaryIds.add(id)
+    }
+    const slotTimes = slotPlans.map(item => item.timeIntent)
     const timeMeasurePlans = slotPlans.filter(plan => plan.timeMeasure && plan.timeIntent.kind === 'current')
     if ((timeMeasurePlans.length || eventWindow?.bounds) && !await prepareOriginals()) return withoutPrevious
     const latestTimeMeasure = timeMeasurePlans.find(plan => usesLatestTimeEvidence(plan.timeMeasure))?.timeMeasure.mode
@@ -1329,7 +1500,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       const saved = appendPassageEvidence(hitsById, hit, plan, verified)
       measuredQueries.add(plan.query)
       if (hasSubquestions) {
-        if (!subquestionPrimaryIds.includes(saved.record.id)) subquestionPrimaryIds.push(saved.record.id)
+        subquestionPrimaryIds.add(saved.record.id)
       } else rootAcceptedById.set(saved.record.id, saved)
     }
     if (eventWindow?.bounds) {
@@ -1353,13 +1524,14 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         rootAcceptedById.set(saved.record.id, saved)
       }
     }
-    for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex += 1) {
+    for (let attemptIndex = 0; resolved.size < slotPlans.length && attemptIndex < attempts.length; attemptIndex += 1) {
       if (attemptIndex > 0 && attemptIndex % RECALL_LOOKUP_BATCH_SIZE === 0) {
         await yieldLookupBatch()
         if (!isCurrentStep() || payload.signal?.aborted || activeTurn?.invalidated) return withoutPrevious
       }
       const attempt = attempts[attemptIndex]
       const planItem = queryPlan[attemptIndex]
+      if (resolved.has(planItem) || (resolved.size && planItem.role === 'root')) continue
       if (measuredQueries.has(attempt) || planItem.timeMeasure?.mode === 'race-best' ||
           (timeMeasurePlans.length > 1 && planItem.role === 'root') ||
           (incompleteLatestTime && usesLatestTimeEvidence(planItem.timeMeasure))) continue
@@ -1368,7 +1540,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           const fact = discountEvidence.candidates[planItem.purchasePrice === 'list' ? 0 : 1]
           for (const { hit, quote } of discountEvidenceRows(fact)) {
             const saved = appendPassageEvidence(hitsById, { ...hit, record: { ...hit.record, recallQuote: quote } }, planItem, true)
-            if (!subquestionPrimaryIds.includes(saved.record.id)) subquestionPrimaryIds.push(saved.record.id)
+            subquestionPrimaryIds.add(saved.record.id)
           }
         }
         continue
@@ -1384,7 +1556,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
             const quotes = [...new Set([...(previous?.record.recallQuote?.split('；') ?? []), hit.record.recallQuote])]
             hitsById.set(hit.record.id, { ...hit, record: { ...hit.record, recallQuote: quotes.join('；') } })
           }
-          if (!subquestionPrimaryIds.includes(hit.record.id)) subquestionPrimaryIds.push(hit.record.id)
+          subquestionPrimaryIds.add(hit.record.id)
         }
         continue
       }
@@ -1416,6 +1588,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       } else if (attemptTimes.some(time => time.kind === 'current')) {
         candidate = [...candidate, ...knowledgeIndex.search(attempt, options)]
       }
+      if (onTopic) candidate = candidate.filter(hit => onTopic(hit.record))
       candidate = candidate.filter(hit => attemptTimes.some(time => permittedRecord(hit.record, identity.key, time, now)))
       if (planItem.actionOnly) candidate = candidate.filter(({record, matched}) =>
         (record.kind === 'decision' || record.kind === 'preference' || record.pinned) &&
@@ -1518,11 +1691,11 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         const qualifiedPrimary = qualifiedGray.length ? normalizeHit(qualifiedGray[0], true) : undefined
         const primary = planItem.detail ? (autoHits[0] ?? qualifiedPrimary) : (qualifiedPrimary ?? autoHits[0])
         if (primary !== undefined) {
-          if (!subquestionPrimaryIds.includes(primary.record.id)) subquestionPrimaryIds.push(primary.record.id)
+          subquestionPrimaryIds.add(primary.record.id)
           keepRecallHit(hitsById, primary)
         }
         for (const hit of qualifiedHits) {
-          if (hit.record.id === primary?.record.id || subquestionPrimaryIds.includes(hit.record.id) || qualifiedValueIds.includes(hit.record.id)) continue
+          if (hit.record.id === primary?.record.id || subquestionPrimaryIds.has(hit.record.id) || qualifiedValueIds.includes(hit.record.id)) continue
           qualifiedValueIds.push(hit.record.id)
           keepRecallHit(hitsById, hit)
         }
@@ -1635,7 +1808,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           : [...links, { targetId, timeIntent: seedPlan.timeIntent }]
         hitsById.set(support.record.id, { ...existing, relationSupportFor })
         if (!relationSupportIds.includes(support.record.id)) relationSupportIds.push(support.record.id)
-        if (hasSubquestions && !subquestionPrimaryIds.includes(support.record.id)) subquestionPrimaryIds.push(support.record.id)
+        if (hasSubquestions) subquestionPrimaryIds.add(support.record.id)
       }
       if (!hitsById.has(support.record.id)) {
         addRelationSupport(connected[0].record.id)
@@ -1651,11 +1824,25 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         }
         hitsById.set(linked.record.id, linked)
         if (hasSubquestions) {
-          if (!subquestionPrimaryIds.includes(linked.record.id)) subquestionPrimaryIds.push(linked.record.id)
+          subquestionPrimaryIds.add(linked.record.id)
         } else rootAcceptedById.set(linked.record.id, linked)
       }
     }
-    let coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
+    // Recheck the current hit after every revision or withdrawal. A ranked
+    // pass may have removed duplicates by content hash.
+    const collectCoverage = (ordered = null) => {
+      const byId = ordered ? new Map(ordered.map(hit => [hit.record.id, hit])) : hitsById
+      let all = ordered
+      return slotPlans.map(plan => {
+        if (plan.eventRecordId) {
+          const hit = byId.get(plan.eventRecordId)
+          return hit ? slotEvidence(plan, [hit], hasSubquestions) : []
+        }
+        all ??= [...byId.values()]
+        return slotEvidence(plan, all, hasSubquestions)
+      })
+    }
+    let coverage = collectCoverage()
     let missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
     const deferredLookups = new Set()
     const skippedLookups = new Map()
@@ -1769,7 +1956,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           const saved = appendPassageEvidence(hitsById, hit, plan, true)
           if (!hasSubquestions) rootAcceptedById.set(saved.record.id, saved)
         }
-        coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
+        coverage = collectCoverage()
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
     }
@@ -1777,57 +1964,70 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         !timeMeasureScan?.matches.length && !incompleteLatestTime && latestTimeMeasure !== 'race-best' && missingSlots.length > 0) {
       const lookupPlans = missingSlots.map(entry => entry.plan)
       const keepGoing = () => isCurrentStep() && !payload.signal?.aborted && !activeTurn?.invalidated
-      const lookupQueries = lookupPlans.map(plan => plan.searchQuery ?? plan.query)
-      const datedOnly = lookupPlans.every(plan => plan.timeIntent.kind !== 'current')
-      if (!datedOnly && !await prepareOriginals()) return withoutPrevious
-      const partial = lookupPlans.some(plan => plan.timeIntent.kind !== 'current')
-      const noteTimes = lookupPlans.map(({ timeIntent }) => timeIntent.kind === 'current' ? null
-        : timeIntent.kind === 'as-of' ? timeIntent.at : undefined)
-      const eligibleForQuery = (record, position, datedSection = false) => {
-        if (record.kind !== 'knowledge') return matchesRecallTime(record, lookupPlans[position].timeIntent, now)
-        const at = noteTimes[position]
-        return at !== undefined && (!datedSection || at !== null) && record.noteReferenceTimes?.includes(at) === true
-      }
-      const relevant = datedOnly ? record => lookupPlans.some((_, index) => eligibleForQuery(record, index)) : null
-      const semanticCorpus = async () => {
-        const passages = datedOnly ? [] : await passageIndex.semanticCandidates(identity.key, { now, signal: payload?.signal })
-        if (!passages) return null
-        const referenceTimes = noteTimes.filter(at => at !== undefined)
-        const notes = referenceTimes.length > 0
-          ? knowledgeIndex.candidates(identity.key, { now, limit: Number.MAX_SAFE_INTEGER, referenceTimes }) : []
-        return [...store.list('project', identity.key), ...store.list('global', null),
-          ...notes.map(hit => hit.record), ...passages.map(hit => hit.record)]
-          .filter(record => (!relevant || relevant(record)) && !record.quoted && !looksSensitive(record.content))
-      }
-      let semanticLists = []
-      noteInFlightEvidence()
-      try {
-        // Keep the optional vector wait bounded across batches, including while
-        // indexing. Local source checks, capture and historical questions run normally.
-        const cold = ['idle', 'preparing', 'downloading', 'importing'].includes(semanticIndex.status().state)
-        const waits = 1 + Math.ceil(lookupQueries.length / RECALL_LOOKUP_BATCH_SIZE)
-        const waitMs = localWork ? Math.min(cold ? 160 : 350, Math.floor(800 / waits))
-          : cold && optionalDotLookup({ session, query, slots: lookupPlans }) ? 160 : undefined
-        semanticLists = await semanticIndex.search(lookupQueries, semanticCorpus, {
-          waitMs,
-          projectKey: identity.key, signal: payload?.signal,
-          eligibleForQuery, partial, deferCorpus: !datedOnly && passageIndex.hasProjection(identity.key),
-          recordForQuery: (record, index) => record.kind === 'knowledge'
-            ? { ...record, noteReferenceTimes: [noteTimes[index]] } : record,
+      // Non-questions never run the selector. Only skip the vector pool when
+      // the excerpt index proves that it cannot add a source to this turn.
+      const standalone = !question && !followUp && !intent.follows && handoffSubject === null &&
+        lookupPlans.every(plan => plan.timeIntent.kind === 'current')
+      const declaring = standalone && newCommitment(query)
+      const localSources = localWork || declaring || (standalone && standaloneInstruction(query, intent))
+        ? sourceIndex.localCandidates(lookupPlans, { projectKey: identity.key, now }) : null
+      if (localSources) {
+        if (keepGoing()) semanticIndex.warmLocal()
+      } else {
+        const lookupQueries = lookupPlans.map(plan => plan.searchQuery ?? plan.query)
+        const datedOnly = lookupPlans.every(plan => plan.timeIntent.kind !== 'current')
+        if (!datedOnly && !await prepareOriginals()) return withoutPrevious
+        const partial = lookupPlans.some(plan => plan.timeIntent.kind !== 'current')
+        const noteTimes = lookupPlans.map(({ timeIntent }) => timeIntent.kind === 'current' ? null
+          : timeIntent.kind === 'as-of' ? timeIntent.at : undefined)
+        const eligibleForQuery = (record, position, datedSection = false) => {
+          if (record.kind !== 'knowledge') return matchesRecallTime(record, lookupPlans[position].timeIntent, now)
+          const at = noteTimes[position]
+          return at !== undefined && (!datedSection || at !== null) && record.noteReferenceTimes?.includes(at) === true
+        }
+        const relevant = datedOnly ? record => lookupPlans.some((_, index) => eligibleForQuery(record, index)) : null
+        const semanticCorpus = async () => {
+          const passages = datedOnly ? [] : await passageIndex.semanticCandidates(identity.key, { now, signal: payload?.signal })
+          if (!passages) return null
+          const referenceTimes = noteTimes.filter(at => at !== undefined)
+          const notes = referenceTimes.length > 0
+            ? knowledgeIndex.candidates(identity.key, { now, limit: Number.MAX_SAFE_INTEGER, referenceTimes }) : []
+          const records = [...store.list('project', identity.key), ...store.list('global', null),
+            ...notes.map(hit => hit.record), ...passages.map(hit => hit.record)]
+            .filter(record => (!relevant || relevant(record)) && !record.quoted && !looksSensitive(record.content))
+          // null skips the lookup without reconciling a partial or empty index.
+          return question && lacksPropertyEvidence(lookupPlans, records) ? null : records
+        }
+        let semanticLists = []
+        noteInFlightEvidence()
+        try {
+          // Keep the optional vector wait bounded across batches, including while
+          // indexing. Local source checks, capture and historical questions run normally.
+          const cold = ['idle', 'preparing', 'loading', 'downloading', 'importing'].includes(semanticIndex.status().state)
+          const waits = 1 + Math.ceil(lookupQueries.length / RECALL_LOOKUP_BATCH_SIZE)
+          const waitMs = localWork || (cold && declaring) ? Math.min(cold ? 160 : 350, Math.floor(800 / waits))
+            : cold && optionalDotLookup({ session, query, slots: lookupPlans }) ? 160 : undefined
+          semanticLists = await semanticIndex.search(lookupQueries, semanticCorpus, {
+            waitMs,
+            projectKey: identity.key, signal: payload?.signal,
+            eligibleForQuery, partial, deferCorpus: !datedOnly && passageIndex.hasProjection(identity.key),
+            recordForQuery: (record, index) => record.kind === 'knowledge'
+              ? { ...record, noteReferenceTimes: [noteTimes[index]] } : record,
+          })
+        } catch (error) { ctx.logger?.warn?.(`[dsh-memory] semantic lookup unavailable: ${error.message}`) }
+        if (!keepGoing()) return withoutPrevious
+        candidatePool = await recallCandidatePool({
+          plans: lookupPlans,
+          index, knowledgeIndex, passageIndex, semanticLists, store, projectKey: identity.key,
+          now, keepGoing,
         })
-      } catch (error) { ctx.logger?.warn?.(`[dsh-memory] semantic lookup unavailable: ${error.message}`) }
-      if (!keepGoing()) return withoutPrevious
-      candidatePool = await recallCandidatePool({
-        plans: lookupPlans,
-        index, knowledgeIndex, passageIndex, semanticLists, store, projectKey: identity.key,
-        now, keepGoing,
-      })
-      if (!keepGoing()) return withoutPrevious
-      noteInFlightEvidence()
+        if (!keepGoing()) return withoutPrevious
+        noteInFlightEvidence()
+      }
       // Search original user passages only through current active memory source grants.
       // The source resolver checks task completion, scope, exact byte ranges, deletion,
       // opt-out, quotation and sensitive-content guards before it returns a quote.
-      if (missingSlots.some(entry => entry.plan.timeIntent.kind === 'current')) {
+      if (localSources ? localSources.size > 0 : missingSlots.some(entry => entry.plan.timeIntent.kind === 'current')) {
         readSupportingSource ??= sourceResolver(root, store, identity.key, now)
         const nonNoteCandidates = candidatePool.filter(item => item.record.kind !== 'knowledge')
         for (const [slot, entry] of missingSlots.entries()) {
@@ -1836,7 +2036,8 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
             if (!keepGoing()) return withoutPrevious
           }
           if (entry.plan.timeIntent.kind !== 'current') continue
-          const indexedCandidates = sourceIndex.search(entry.plan.searchQuery ?? entry.plan.query, {
+          if (localSources && !localSources.has(entry.plan)) continue
+          const indexedCandidates = localSources?.get(entry.plan) ?? sourceIndex.search(entry.plan.searchQuery ?? entry.plan.query, {
             projectKey: identity.key, now, limit: 40,
           })
           const sourceCandidatesById = new Map()
@@ -1845,7 +2046,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
             if (!sourceCandidatesById.has(hit.record.id)) sourceCandidatesById.set(hit.record.id, hit)
           }
           const sourceCandidates = [...sourceCandidatesById.values()]
-          const evidence = readSupportingSource(entry.plan, sourceCandidates)
+          const evidence = readSupportingSource(entry.plan, onTopic ? sourceCandidates.filter(hit => onTopic(hit.record)) : sourceCandidates)
           if (!evidence) continue
           if (conflictsRecallProject(evidence, recallNamedProjectTerms(entry.plan.query))) continue
           const hit = { ...evidence, score: Math.max(1, evidence.score ?? 0), matched: [], termScores: [] }
@@ -1854,11 +2055,11 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           sourceHits.set(hit.record.id, quotes)
           hitsById.set(hit.record.id, hit)
           if (hasSubquestions) {
-            if (!subquestionPrimaryIds.includes(hit.record.id)) subquestionPrimaryIds.push(hit.record.id)
+            subquestionPrimaryIds.add(hit.record.id)
           } else rootAcceptedById.set(hit.record.id, hit)
           if (recallObserver) traceRecall(recallObserver, { phase: 'source', id: hit.record.id, query: entry.plan.query })
         }
-        coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
+        coverage = collectCoverage()
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
       const needsSelection = entry => !localPassages.has(entry.plan.query)
@@ -1870,7 +2071,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           turnKey,
           query,
           slots: missingPlans,
-          candidates: candidatePool,
+          candidates: lacksPropertyEvidence(missingPlans, candidatePool.map(hit => hit.record)) ? [] : candidatePool,
           signal: payload?.signal,
           modelSelection: payload?.modelSelection,
           lookupStart,
@@ -1977,13 +2178,13 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
               hitsById.set(seed.record.id, { ...existingSeed, relationSupportFor: [...supportLinks,
                 { targetId: hit.record.id, timeIntent: hit.relationFromTimeIntent }] })
               if (!relationSupportIds.includes(seed.record.id)) relationSupportIds.push(seed.record.id)
-              if (hasSubquestions && !subquestionPrimaryIds.includes(seed.record.id)) subquestionPrimaryIds.push(seed.record.id)
+              if (hasSubquestions) subquestionPrimaryIds.add(seed.record.id)
             }
           }
           if (knowledge && !missingSlot.plan.requiresRelationTrace) keepRecallHit(hitsById, hit)
           else hitsById.set(selection.id, hit)
           if (hasSubquestions) {
-            if (!subquestionPrimaryIds.includes(selection.id)) subquestionPrimaryIds.push(selection.id)
+            subquestionPrimaryIds.add(selection.id)
           } else rootAcceptedById.set(selection.id, hitsById.get(selection.id))
         }
         for (const [id, quotes] of quoteListById) {
@@ -1992,7 +2193,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           const joined = quotes.join('；')
           hitsById.set(id, { ...hit, record: { ...hit.record, recallQuote: joined } })
         }
-        coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
+        coverage = collectCoverage()
         missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       }
       // The local scan has its own shared read budget. Its exact passages do
@@ -2043,7 +2244,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
             notePassages: [{ quote, section: '', question: plan.query, verified: false }] }
           keepRecallHit(hitsById, { ...candidate, record, candidateSlots: [plan.query] })
           if (!hasSubquestions) rootAcceptedById.set(record.id, hitsById.get(record.id))
-          else if (!subquestionPrimaryIds.includes(record.id)) subquestionPrimaryIds.push(record.id)
+          else subquestionPrimaryIds.add(record.id)
           continue
         }
         const old = hitsById.get(candidate.record.id)
@@ -2054,7 +2255,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           candidateSlots: [...new Set([...(old?.candidateSlots ?? []), plan.query])] }
         hitsById.set(hit.record.id, hit)
         if (hasSubquestions) {
-          if (!subquestionPrimaryIds.includes(hit.record.id)) subquestionPrimaryIds.push(hit.record.id)
+          subquestionPrimaryIds.add(hit.record.id)
         } else rootAcceptedById.set(hit.record.id, hit)
       }
     }
@@ -2080,20 +2281,23 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       })
       return describeQuantities(slotPlans, proofs)
     } : undefined
+    const refreshCoverage = () => {
+      coverage = collectCoverage()
+      missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
+    }
     const updateLastRecall = (injectedIds = [], quantityCheck = null, calendarCheck = null, calendarEvidence = null,
       renderedWindowLines = null) => {
-      const recovered = new Map()
-      const reportEvidence = hit => recallEvidenceReport(hit, sourceRefs => recallReportStore.filterSourceRefs(sourceRefs), noteAuthority, (record, refs) => {
-        if (!recovered.has(record.id)) {
-          const quote = refs.find(ref => verifyOriginalRef(root, ref, identity.key, now)) ??
-            resolveLegacyOriginal(root, record, identity.key, now)
-          recovered.set(record.id, quote)
-        }
-        return recovered.get(record.id)
-      })
-      coverage = slotPlans.map(plan => slotEvidence(plan, [...hitsById.values()], hasSubquestions))
-      missingSlots = slotPlans.map((plan, index) => ({ plan, index })).filter(entry => coverage[entry.index].length === 0)
       if (!isRecallQuestion(query) && hitsById.size === 0) return
+      // Only share evidence while synchronously rendering this final report.
+      // A later step (even the same turn) must recheck withdrawals and revisions.
+      const resolved = new Map()
+      const reportEvidence = hit => {
+        if (!resolved.has(hit)) resolved.set(hit, recallEvidenceReport(hit,
+          refs => refs.length ? recallReportStore.filterSourceRefs(refs) : [], noteAuthority, (record, refs) =>
+            refs.find(ref => verifyOriginalRef(root, ref, identity.key, now)) ??
+            resolveLegacyOriginal(root, record, identity.key, now)))
+        return resolved.get(hit)
+      }
       if (!completionReceipt && missingSlots.length) {
         const policyReason = activeTurn?.private || privateRecallQuery(query) ? 'privacy' : 'local-only'
         for (const {plan} of missingSlots) skippedLookups.set(plan.query, policyReason)
@@ -2107,8 +2311,16 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         query: plan.query,
         evidence: [...new Map(covered[index].map(hit => [hit.record.id, hit])).values()].map(reportEvidence),
       })).filter(item => item.evidence.length > 0)
+      const candidatesByQuery = new Map()
+      for (const hit of hitsById.values()) {
+        if (!hit.candidateSlots?.length) continue
+        for (const query of new Set(hit.candidateSlots)) {
+          if (!candidatesByQuery.has(query)) candidatesByQuery.set(query, [])
+          candidatesByQuery.get(query).push(hit)
+        }
+      }
       const questions = slotPlans.map((plan, index) => {
-        const candidateHits = [...hitsById.values()].filter(hit => hit.candidateSlots?.includes(plan.query))
+        const candidateHits = candidatesByQuery.get(plan.query) ?? []
         const related = [...new Map([...coverage[index], ...candidateHits].map(hit => [hit.record.id, hit])).values()]
         const deliveredHits = related.filter(hit => delivered.has(hit.record.id))
         const notInjected = coverage[index].filter(hit => !delivered.has(hit.record.id))
@@ -2194,8 +2406,8 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         ...(quantityCheck ? { quantityCheck } : {}),
         retrieved: reportItems(coverage),
         covered: reportItems(answerableCoverage),
-        candidates: slotPlans.map(plan => ({ query: plan.query, evidence: [...hitsById.values()]
-          .filter(hit => delivered.has(hit.record.id) && hit.candidateSlots?.includes(plan.query)).map(reportEvidence) }))
+        candidates: slotPlans.map(plan => ({ query: plan.query, evidence: (candidatesByQuery.get(plan.query) ?? [])
+          .filter(hit => delivered.has(hit.record.id)).map(reportEvidence) }))
           .filter(item => item.evidence.length > 0),
         missing: slotPlans.filter((_, index) => answerableCoverage[index].length === 0).map(plan => plan.query),
         unresolved: locationIncomplete ? [slotPlans[0].query] : missingSlots.map(entry => entry.plan.query),
@@ -2254,8 +2466,9 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
     }
     const deliverOpeningOnly = () => {
       const block = appendOpening(null, config.inject.maxItems)
+      refreshCoverage()
+      updateLastRecall(block?.ids)
       if (block === null) return withoutPrevious
-      updateLastRecall(block.ids)
       return deliver(block, { beforeQuestion: false, gate: { auto: 0, gray: 0 } })
     }
     if (relatedQuantities.size) {
@@ -2263,14 +2476,12 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       for (const [query, hit] of relatedQuantities) if (!authorized.has(hit)) relatedQuantities.delete(query)
       noteInFlightEvidence()
     }
-    updateLastRecall()
     const removeRecallHit = id => {
       const dependents = [...hitsById.values()].filter(hit => hit.relationFromId === id).map(hit => hit.record.id)
       hitsById.delete(id)
       rootAcceptedById.delete(id)
       sourceHits.delete(id)
-      const primaryIndex = subquestionPrimaryIds.indexOf(id)
-      if (primaryIndex >= 0) subquestionPrimaryIds.splice(primaryIndex, 1)
+      subquestionPrimaryIds.delete(id)
       const qualifiedIndex = qualifiedValueIds.indexOf(id)
       if (qualifiedIndex >= 0) qualifiedValueIds.splice(qualifiedIndex, 1)
       for (const [otherId, hit] of hitsById) {
@@ -2291,6 +2502,17 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       }
       return result
     }
+    // Only narrow the authority check when every slot is explicitly bound.
+    // Unbound and tentative matches still need the complete list of plans.
+    const boundPlans = new Map()
+    if (slotPlans.length > 1 && slotPlans.every(plan => plan.eventRecordId)) {
+      for (const plan of slotPlans) {
+        if (!boundPlans.has(plan.eventRecordId)) boundPlans.set(plan.eventRecordId, [])
+        boundPlans.get(plan.eventRecordId).push(plan)
+      }
+    }
+    const plansFor = hit => boundPlans.size && !hit.candidateSlots?.length
+      ? boundPlans.get(hit.record.id) ?? [] : slotPlans
     const validSourceHits = new Set(passageIndex.validateMany(
       [...hitsById.values()].filter(hit => hit.record.kind === 'source'), identity.key, { now },
     ))
@@ -2325,7 +2547,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           permittedRecord(current, identity.key, link.timeIntent, now)
       })
       if (!current || current.revision !== hit.record.revision || current.contentHash !== hit.record.contentHash ||
-          !slotPlans.some(plan => permittedRecord(current, identity.key, plan.timeIntent, now) &&
+          !plansFor(hit).some(plan => permittedRecord(current, identity.key, plan.timeIntent, now) &&
             (slotEvidence(plan, [hit], hasSubquestions).length > 0 || hit.candidateSlots?.includes(plan.query))) &&
           !validRelationSupport || !quotesValid || !linkedRelationValid) {
         removeRecallHit(id)
@@ -2348,9 +2570,10 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         removeRecallHit(id)
         continue
       }
-      const excerpts = quotes.filter(hit => slotPlans.some(plan => {
+      const excerpts = quotes.filter(hit => plansFor(hit).some(plan => {
         if (plan.timeIntent.kind !== 'current') return false
-        const fresh = revalidateSource(plan, [hit])
+        if (plan.eventRecordId && plan.eventRecordId !== id) return false
+        const fresh = revalidateSource(hit.sourceCheck ?? plan, [hit])
         return fresh?.sourceId === hit.sourceId && fresh.record.content === hit.record.content
       })).map(hit => hit.record.content)
       if (excerpts.length === 0) {
@@ -2362,6 +2585,11 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
         ...excerpts,
       ].filter(Boolean))].join('；')
       hitsById.set(id, {...accepted, record: {...original, recallQuote: quote}})
+    }
+    // Cross-record evidence is atomic. Revoking either grant invalidates
+    // the join, even when the other half would independently remain live.
+    if (workHits && workHits.some(h => !hitsById.has(h.record.id))) {
+      for (const h of workHits) removeRecallHit(h.record.id)
     }
     for (const [id, hit] of [...hitsById]) {
       if (hit.relationFromId === undefined) continue
@@ -2382,7 +2610,7 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       } else {
         const { relationSupportFor: _removed, ...withoutLinks } = hit
         hitsById.set(id, withoutLinks)
-        if (!slotPlans.some(plan => permittedRecord(hit.record, identity.key, plan.timeIntent, now) &&
+        if (!plansFor(hit).some(plan => permittedRecord(hit.record, identity.key, plan.timeIntent, now) &&
             slotEvidence(plan, [hit], hasSubquestions).length > 0)) removeRecallHit(id)
       }
     }
@@ -2415,11 +2643,13 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
           record: { ...hit.record, recallEffectiveAt: [...dates, at] } })
       }
     }
-    valueConflicts = verifiedKnowledgeConflicts(knownValueConflicts, hitsById)
-    updateLastRecall()
+    valueConflicts = verifiedValueConflicts(knownValueConflicts, hitsById)
     if (hitsById.size === 0 && relatedQuantities.size === 0) return deliverOpeningOnly()
+    refreshCoverage()
     const hits = [...hitsById.values()]
-    const budget = hasSubquestions ? availableMemoryTokens : adaptiveInjectionBudget(availableMemoryTokens, hits.length, followUp)
+    // A requested policy or a set of conflicting values is indivisible.
+    // Preserve the full evidence when it fits the user's budget.
+    const budget = hasSubquestions || direct ? availableMemoryTokens : adaptiveInjectionBudget(availableMemoryTokens, hits.length, followUp)
     contextBudget = budget
     const maxItems = followUp && !hasSubquestions ? Math.min(4, config.inject.maxItems) : config.inject.maxItems
     const topicCounts = new Map()
@@ -2442,21 +2672,22 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       now, minScore: 0, maxItems: rootAcceptedById.size,
       topicHint: topicHint !== undefined && topicHint[1] >= 2 ? topicHint[0] : null,
     }).map((hit) => hit.record.id)
-    const prioritizedIds = [...new Set([...relationSupportIds, ...subquestionPrimaryIds, ...rankedRootIds, ...qualifiedValueIds])]
-    const prioritized = prioritizedIds.map((id) => rankedById.get(id)).filter(Boolean)
-    const ranked = [...prioritized, ...rankedAll.filter((hit) => !prioritizedIds.includes(hit.record.id))]
+    const prioritizedIds = new Set([...relationSupportIds, ...subquestionPrimaryIds, ...rankedRootIds, ...qualifiedValueIds])
+    const prioritized = [...prioritizedIds].map((id) => rankedById.get(id)).filter(Boolean)
+    const ranked = [...prioritized, ...rankedAll.filter((hit) => !prioritizedIds.has(hit.record.id))]
     if (recallObserver !== null) traceRecall(recallObserver, {
-      phase: 'selection', primaryIds: subquestionPrimaryIds, rootAcceptedIds: rankedRootIds, qualifiedExtraIds: qualifiedValueIds,
+      phase: 'selection', primaryIds: [...subquestionPrimaryIds], rootAcceptedIds: rankedRootIds, qualifiedExtraIds: qualifiedValueIds,
     })
     if (recallObserver !== null) traceRecall(recallObserver, { phase: 'rank', ids: ranked.map((hit) => hit.record.id) })
     const preferenceIntent = attempts.some(isPreferenceQuery)
     const profile = preferenceIntent ? deriveProfile(hits.map(hit => hit.record).filter(record =>
       record.kind === 'preference' && record.unverifiedRecall !== true), { limit: 2, now }) : null
     const profileLines = profile === null ? [] : formatProfileLines(profile.traits, { limit: 2, maxChars: 300, compact: true })
-    const evidenceSlots = hasSubquestions ? slotPlans.map(plan => {
-      const confirmed = slotEvidence(plan, ranked.map(hit => hitsById.get(hit.record.id) ?? hit), true)
-      return (confirmed.length ? confirmed : hits.filter(hit => hit.candidateSlots?.includes(plan.query))).map(hit => hit.record.id)
-    }) : []
+    const evidenceSlots = hasSubquestions
+      ? collectCoverage(ranked.map(hit => hitsById.get(hit.record.id) ?? hit)).map((confirmed, i) => {
+        const matches = confirmed.length ? confirmed : hits.filter(hit => hit.candidateSlots?.includes(slotPlans[i].query))
+        return matches.map(hit => hit.record.id)
+      }) : []
     const occurrenceOrder = comparison?.order && comparison.language === 'en' && ['occur', 'task'].includes(comparison.action)
     const calendarSourceIds = occurrenceOrder ? coverage.flatMap(hits => {
       const evidence = hits.find(hit => hit.record.unverifiedRecall !== true)
@@ -2492,14 +2723,21 @@ export function createRecallFlow({ ctx, continuity, rules, getConfig, root, stor
       profileLines,
       skipCapture: controls.noSaveDirective,
     })
+    const originalBlock = block
     block = appendOpening(block, maxItems)
+    if (block !== originalBlock) refreshCoverage()
     updateLastRecall([...(block?.ids ?? []), ...(block?.profileIds ?? [])], block?.quantityCheck, block?.calendarCheck,
       block?.calendarEvidence, block?.renderedWindowLines)
     if (block === null) {
       if (recallObserver !== null) traceRecall(recallObserver, { phase: 'inject', status: 'budget-empty', ids: [], text: null, budget })
       return withoutPrevious
     }
-    return deliver(block, { beforeQuestion: occurrenceOrder, gate: { auto: hits.length, gray: grayById.size } })
+    const delivered = deliver(block, { beforeQuestion: occurrenceOrder, gate: { auto: hits.length, gray: grayById.size } })
+    if (localWork && deliveredBlock === block && sessionId && policy.write && !activeTurn?.private &&
+        !controls.noSaveDirective && !privateRecallQuery(query)) {
+      void semanticIndex.prefetch(identity.key, block.ids, sessionId)
+    }
+    return delivered
     }
     try {
       const result = await resolveRecall()

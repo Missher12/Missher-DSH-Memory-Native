@@ -19,6 +19,7 @@ export const SETTINGS_FILE = 'settings.json'
 // One mapping for on-disk keys, panel validation and nested host settings.
 export const SETTING_FIELDS = Object.freeze({
   captureEnabled: ['capture', 'enabled', 'boolean'],
+  captureAutoRetry: ['capture', 'autoRetry', 'boolean'],
   injectEnabled: ['inject', 'enabled', 'boolean'],
   injectMaxTokens: ['inject', 'maxTokens', 'number', { min: 100, max: 8000, fallback: 600 }],
   injectOpeningProjectKey: ['inject', 'openingProjectKey', 'project'],

@@ -6,6 +6,8 @@ struct Scratch {
     values: Vec<f64>,
     order: Vec<u32>,
     lengths: Vec<u32>,
+    factors: Vec<f64>,
+    average: f64,
     slots: Vec<u32>,
     frequencies: Vec<u32>,
     used: usize,
@@ -26,6 +28,7 @@ pub extern "C" fn numeric_prepare(n: usize, search: bool, rank: bool) -> *const 
         s.order.resize(n, 0);
         if search {
             s.lengths.resize(n, 0);
+            s.factors.resize(512 * 4, 0.);
             s.slots.resize(n, 0);
             s.frequencies.resize(n, 0);
             s.values.fill(0.);
@@ -46,20 +49,39 @@ pub extern "C" fn numeric_prepare(n: usize, search: bool, rank: bool) -> *const 
     })
 }
 
+#[inline]
+fn weight(length: f64, frequency: f64, average: f64) -> f64 {
+    let denominator = frequency + 1.2 * (1.0 - 0.75 + (0.75 * length) / average);
+    (frequency * 2.2) / denominator
+}
+
 // Match the JS reference's evaluation order exactly, including its IDF values.
 #[unsafe(no_mangle)]
 pub extern "C" fn score_postings(count: usize, idf: f64, average: f64) -> usize {
     WORK.with_borrow_mut(|s| {
+        // A dense query visits short documents repeatedly. The BM25 factor
+        // is independent of term, scope and visibility. Keep only 16 KiB of
+        // numeric weights for the most common lengths and frequencies.
+        if s.average != average {
+            for (i, factor) in s.factors.iter_mut().enumerate() {
+                *factor = weight((i % 512) as f64, (1 + i / 512) as f64, average);
+            }
+            s.average = average;
+        }
         for i in 0..count {
             let slot = s.slots[i] as usize;
-            let frequency = s.frequencies[i] as f64;
-            let length = s.lengths[slot] as f64;
-            let denominator = frequency + 1.2 * (1.0 - 0.75 + (0.75 * length) / average);
+            let frequency = s.frequencies[i];
+            let length = s.lengths[slot];
+            let factor = if length < 512 && (1..=4).contains(&frequency) {
+                s.factors[((frequency - 1) * 512 + length) as usize]
+            } else {
+                weight(length as f64, frequency as f64, average)
+            };
             if s.values[slot] == 0. {
                 s.order[s.used] = slot as u32;
                 s.used += 1;
             }
-            s.values[slot] += idf * ((frequency * 2.2) / denominator);
+            s.values[slot] += idf * factor;
         }
         s.used
     })
@@ -91,34 +113,54 @@ pub extern "C" fn newest_first(take: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn leading_slots(limit: usize) -> usize {
     WORK.with_borrow_mut(|s| {
+        // Find the worst item in the top k with a bounded min-heap. We
+        // only need a cutoff, so leave encounter order intact for JS.
+        let times = &s.times;
+        let values = &s.values;
+        let better = |a: u32, b: u32| {
+            let (i, j) = (a as usize, b as usize);
+            values[i] > values[j] || values[i] == values[j] && times[i] > times[j]
+        };
+        let heap = &mut s.slots[..limit.min(s.used)];
+        let mut filled = 0;
+        for &slot in &s.order[..s.used] {
+            if !times[slot as usize].is_finite() || heap.is_empty() {
+                continue;
+            }
+            if filled < heap.len() {
+                let mut i = filled;
+                filled += 1;
+                while i > 0 {
+                    let p = (i - 1) / 2;
+                    if !better(heap[p], slot) {
+                        break;
+                    }
+                    heap[i] = heap[p];
+                    i = p;
+                }
+                heap[i] = slot;
+            } else if better(slot, heap[0]) {
+                let mut i = 0;
+                while i * 2 + 1 < filled {
+                    let mut j = i * 2 + 1;
+                    if j + 1 < filled && better(heap[j], heap[j + 1]) {
+                        j += 1;
+                    }
+                    if !better(slot, heap[j]) {
+                        break;
+                    }
+                    heap[i] = heap[j];
+                    i = j;
+                }
+                heap[i] = slot;
+            }
+        }
         let mut n = 0;
         for i in 0..s.used {
             let slot = s.order[i];
-            if s.times[slot as usize].is_finite() {
-                s.slots[n] = slot;
+            if times[slot as usize].is_finite() && (filled == 0 || !better(heap[0], slot)) {
+                s.order[n] = slot;
                 n += 1;
-            }
-        }
-        s.order[..n].copy_from_slice(&s.slots[..n]);
-        if n > limit && limit != 0 {
-            let values = &s.values;
-            let times = &s.times;
-            let compare = |&a: &u32, &b: &u32| {
-                let (a, b) = (a as usize, b as usize);
-                values[b]
-                    .partial_cmp(&values[a])
-                    .unwrap()
-                    .then_with(|| times[b].partial_cmp(&times[a]).unwrap())
-            };
-            let pivot = *s.order[..n].select_nth_unstable_by(limit - 1, compare).1;
-            // Preserve encounter order even for legacy duplicated IDs.
-            let candidates = n;
-            n = 0;
-            for i in 0..candidates {
-                if !compare(&s.slots[i], &pivot).is_gt() {
-                    s.order[n] = s.slots[i];
-                    n += 1;
-                }
             }
         }
         n
@@ -160,5 +202,82 @@ mod tests {
         assert_eq!(score_postings(6, 1., 10.), 6);
         assert_eq!(leading_slots(3), 4);
         WORK.with_borrow(|s| assert_eq!(s.order[..4], [5, 3, 0, 1]));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    #[test]
+    fn cached_and_direct_weights_match_the_formula_bit_for_bit() {
+        let n = 4097;
+        for average in [103.0001, 103.0001, 0.01, 1., 75615.2345, 103.0001] {
+            numeric_prepare(n, true, true);
+            WORK.with_borrow_mut(|s| {
+                for i in 0..n {
+                    s.slots[i] = i as u32;
+                    s.lengths[i] = ((i + 1) % 513) as u32;
+                    s.frequencies[i] = [1, 2, 3, 4, 5, 65536, 100000][i % 7];
+                }
+            });
+            for idf in [0.001, 0.51, 8.051] {
+                let before = WORK.with_borrow(|s| s.values.clone());
+                assert_eq!(score_postings(n, idf, average), n);
+                WORK.with_borrow(|s| {
+                    for (i, b) in before.iter().enumerate() {
+                        let f = s.frequencies[i] as f64;
+                        let length = s.lengths[i] as f64;
+                        let expected = b + idf
+                            * ((f * 2.2) / (f + 1.2 * (1.0 - 0.75 + (0.75 * length) / average)));
+                        assert_eq!(s.values[i].to_bits(), expected.to_bits());
+                    }
+                });
+            }
+        }
+    }
+    #[test]
+    fn ranked_frontier_is_the_full_stable_cut_in_encounter_order() {
+        let mut seed = 53u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for size in [0, 1, 2, 6, 51, 256, 1025, 8193] {
+            for limit in [0, 1, 2, 11, 40, 127, 256, size + 1] {
+                for variety in [0, 1, 3, 103] {
+                    numeric_prepare(size, true, true);
+                    let expected = WORK.with_borrow_mut(|s| {
+                        s.used = size;
+                        for i in 0..size {
+                            s.order[i] = i as u32;
+                            s.order.swap(i, rand() as usize % (i + 1));
+                            s.times[i] = if variety == 0 || rand() % 7 == 0 {
+                                f64::NAN
+                            } else {
+                                (rand() % variety) as f64
+                            };
+                            s.values[i] = (rand() % variety.max(1)) as f64;
+                        }
+                        let mut keep: Vec<u32> = s
+                            .order
+                            .iter()
+                            .copied()
+                            .filter(|&i| s.times[i as usize].is_finite())
+                            .collect();
+                        let key =
+                            |i: u32| (s.values[i as usize] as u64, s.times[i as usize] as u64);
+                        if limit > 0 && keep.len() > limit {
+                            let mut full = keep.clone();
+                            full.sort_by_key(|&i| std::cmp::Reverse(key(i)));
+                            let bound = key(full[limit - 1]);
+                            keep.retain(|&i| key(i) >= bound);
+                        }
+                        keep
+                    });
+                    let n = leading_slots(limit);
+                    WORK.with_borrow(|s| assert_eq!(s.order[..n], expected));
+                }
+            }
+        }
     }
 }

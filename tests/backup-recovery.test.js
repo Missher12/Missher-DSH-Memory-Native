@@ -35,7 +35,7 @@ test('complete backup restores history, deletion, source barriers, unknown calls
   const { parent, root, store } = setup(t)
   const row = store.write({ kind: 'fact', scope: 'global', content: '备份恢复需要保留已遗忘的记录状态。', confidence: .9 }).record
   store.update(row.id, { status: 'deleted' }, [{ scope: 'global' }])
-  writeSettings(root, { captureEnabled: false, obsidianAutoSync: false })
+  writeSettings(root, { captureEnabled: false, obsidianAutoSync: false, captureAutoRetry:true })
   fs.mkdirSync(join(root, 'knowledge'), { recursive: true })
   fs.writeFileSync(join(root, 'knowledge', 'example.md'), '用户自己的完整知识笔记。')
   fs.mkdirSync(join(root, 'capture', 'sources'), { recursive: true })
@@ -52,6 +52,8 @@ test('complete backup restores history, deletion, source barriers, unknown calls
   assert.equal(fresh.find(row.id).status, 'deleted')
   assert.equal(fresh.history(row.id, [{ scope: 'global' }]).length, 2)
   assert.equal(readSettings(restored).captureEnabled, false)
+  assert.equal(readSettings(restored).captureAutoRetry,false)
+  assert.equal(readSettings(root).captureAutoRetry,true)
   assert.equal(readCaptureTasks(restored)[0].callState, 'unknown')
   for (const file of ['global/memories.jsonl', 'capture/sources/source.recall-blocked', 'knowledge/example.md']) {
     assert.deepEqual(fs.readFileSync(join(restored, file)), fs.readFileSync(join(root, file)))

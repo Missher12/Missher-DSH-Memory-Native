@@ -32,10 +32,10 @@
       const value = [...(stats.captureEnabled ? [] : [t('activity.off')]),
         ...[...states, 'stopped'].filter(state => displayCounts[state] > 0)
           .map(state => t('activity.queue.' + state, { count: displayCounts[state] }))].join(' · ') || t('activity.idle')
-      const inspect = async () => {
+      const inspect = async (quiet = false) => {
         if (!call) return
         const generation = ++inspectGeneration.current
-        setInspection(null)
+        if (quiet !== true) setInspection(null)
         try {
           const status = await call('captureStatus', {})
           if (generation === inspectGeneration.current) setInspection({ status })
@@ -43,6 +43,13 @@
           if (generation === inspectGeneration.current) setInspection({ error: messageOf(failure) })
         }
       }
+      // Follow the activity page's existing stats refresh. An open drill must
+      // drop recovered rows even when nobody clicks the refresh button.
+      React.useEffect(() => {
+        if (!open || retrying || !inspection?.status) return
+        const changed = states.some(state => (counts[state] ?? 0) !== (inspection.status.counts?.[state] ?? 0))
+        if (changed || captureTasks(inspection.status).some(task => task.repairAt <= Date.now())) void inspect(true)
+      }, [stats.capture, open])
       const retryCapture = async task => {
         if (!call || retrying || !task.recovery.eligible) return
         const confirmUnknown=task.recovery.requiresConfirmation===true
@@ -80,13 +87,18 @@
         review && tasks.length<total ? h('p',null,t('settings.captureRecentTasks',{shown:tasks.length,total})):null,
         review && !total?h('p',null,t('settings.captureNoTasks')):null,
         h('ul',{className:'dsh-memory-history'},tasks.slice(start,start+10).map(task=>{
-          const stopped=task.status==='partial'&&!task.recovery?.eligible
+          const repairTime=Number.isFinite(task.repairAt) ? new Date(task.repairAt).toLocaleString() : null
+          const stopped=task.status==='partial'&&!task.recovery?.eligible&&!repairTime&&!task.repairChild
+          const routeError=['UNKNOWN_MODEL','UNKNOWN_PROVIDER'].includes(task.resultFailureCode)||task.resultHttpStatus===404
           const state=stopped?'stopped':task.status
           const canRetry=task.recovery?.eligible===true&&!task.continuationTaskIds?.length
           const ref=[task.id,task.resultRequestId,task.resultFailureCode,task.resultHttpStatus].filter(Boolean).join(' · ')
           return h('li',{key:task.id,className:'dsh-memory-history-item'},
             h('strong',null,t('activity.queue.'+state,{count:1}),' · ',t('ui.task',{part:task.segmentIndex==null?'—':(task.segmentIndex+1)+'/'+task.total,tries:task.attempts})),
-            h('p',null,(stopped?task.recovery?.reason:task.reason)||task.recovery?.reason||t('settings.captureNoReason')),
+            h('p',null,task.repairChild?t('settings.repairChild'):routeError?t('settings.missingModel'):
+              repairTime?t(task.repairLocal?'settings.repairLocal':'settings.repairModel',{time:repairTime}):
+              (stopped?task.recovery?.reason:task.reason)||task.recovery?.reason||t('settings.captureNoReason')),
+            routeError&&repairTime?h('p',null,t('settings.repairModel',{time:repairTime})):null,
             h('p',{className:'dsh-memory-muted'},ref),
             canRetry?h('div',{className:'dsh-memory-pair'},t(task.recovery.localOnly?'settings.localCost':'settings.captureRetryCost'),
               h('button',{type:'button',className:'dsh-memory-button',disabled:retrying,onClick:()=>retryCapture(task)},

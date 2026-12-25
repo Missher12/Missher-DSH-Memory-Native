@@ -220,20 +220,28 @@ export function saveSource(root, input) {
 
 /** Durably publish a turn's verified sources before the intake can reference them. */
 export function saveTurnSources(root, inputs) {
-  const batch = { dirty: false }
-  try {
-    return inputs.map(input => {
-      try { return canReadSource(root, input.id) ? { source: persistSource(root, input, batch) } : {} }
-      catch (error) { return { error } }
-    })
-  } finally {
-    // Each gzip was synced before its metadata became visible. The last
-    // directory sync covers any metadata not already covered by the next gzip.
-    if (batch.dirty) fsyncDir(sourceDir(root))
+  // The files still receive their own fsync. Group only the directory
+  // barriers, keeping every verified gzip durable before any header appears.
+  const staged = new Map()
+  const results = inputs.map(input => {
+    try {
+      if (!canReadSource(root, input.id)) return {}
+      return persistSource(root, input, staged)
+    } catch (error) { return { error } }
+  })
+  if (staged.size) {
+    fsyncDir(sourceDir(root))
+    try {
+      for (const { result, publish } of staged.values()) {
+        try { result.source = publish() }
+        catch (error) { result.error = error }
+      }
+    } finally { fsyncDir(sourceDir(root)) }
   }
+  return results
 }
 
-function persistSource(root, input, batch) {
+function persistSource(root, input, staged) {
   const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : ''
   const text = typeof input?.text === 'string' ? input.text : ''
   const role = input?.role === 'user' ? 'user' : 'assistant'
@@ -247,6 +255,7 @@ function persistSource(root, input, batch) {
     ? normalizeClientTimeZone(input.timeZone) : undefined
   const identity = sourceIdentityOf({ ...input, messageId, role, text })
   const id = sourceIdOf({ ...input, messageId, role, text })
+  if (staged?.has(id)) return staged.get(id).result
   const previous = input.previousUserSourceId
   const file = join(sourceDir(root), `${id}.json`)
   const gzipFile = `${file}.gz`
@@ -260,34 +269,44 @@ function persistSource(root, input, batch) {
     projectKey: typeof input.projectKey === 'string' ? input.projectKey : null,
     compressed: true, textHash: createHash('sha256').update(text).digest('hex'), textBytes: Buffer.byteLength(text),
   }
-  if (!existsSync(file)) {
+  const fresh = !existsSync(file)
+  if (fresh) {
     // Compress the full original first, then publish metadata. A crash between
     // the two writes leaves an orphan .gz, never a metadata file that points
     // at missing text.
-    writeAtomic(gzipFile, gzipSync(Buffer.from(text, 'utf8'), { level: 6 }))
+    writeAtomic(gzipFile, gzipSync(Buffer.from(text, 'utf8'), { level: 6 }), !staged)
     const payloadBack = gunzipSync(readFileSync(gzipFile)).toString('utf8')
     if (payloadBack !== text) {
       try { unlinkSync(gzipFile) } catch { /* best effort */ }
       throw new Error('source gzip write-back verification failed')
     }
-    writeAtomic(file, `${JSON.stringify(payload)}\n`, batch === undefined)
-    if (batch) batch.dirty = true
   }
-  const back = readSource(root, id)
-  if (back === null || back.text !== text) throw new Error('source read-back verification failed')
-  return { id, sessionId, messageId, role, sourceKind, at, chars: text.length, identityKind: identity.kind, projectKey: back.projectKey ?? null }
+  function publish() {
+    if (fresh) writeAtomic(file, JSON.stringify(payload) + '\n', !staged)
+    const back = readSource(root, id)
+    if (back === null || back.text !== text) throw new Error('source read-back verification failed')
+    return { id, sessionId, messageId, role, sourceKind, at, chars: text.length, identityKind: identity.kind, projectKey: back.projectKey ?? null }
+  }
+  if (!staged) return publish()
+  if (!fresh) return { source: publish() }
+  const result = {}
+  staged.set(id, { result, publish })
+  return result
 }
 
 /** Read one source, or null when missing/corrupt. */
-export function readSource(root, id, { includeVerifiedHash = false } = {}) {
+export function readSource(root, id, { includeVerifiedHash = false, maxTextBytes } = {}) {
   if (typeof id !== 'string' || !SOURCE_ID_PATTERN.test(id)) return null
   try {
     const dir = sourceDir(root)
     const value = JSON.parse(readFileSync(join(dir, `${id}.json`), 'utf8'))
     if (value?.id !== id || typeof value.sessionId !== 'string') return null
+    if (maxTextBytes && typeof value.text === 'string' && Buffer.byteLength(value.text) > maxTextBytes) return null
     if (typeof value.text === 'string') return includeVerifiedHash ? { ...value, textHash: hash(value.text) } : value
     if (value.compressed !== true) return null
-    const text = gunzipSync(readFileSync(join(dir, `${id}.json.gz`))).toString('utf8')
+    if (maxTextBytes && value.textBytes > maxTextBytes) return null
+    const input = readFileSync(join(dir, `${id}.json.gz`))
+    const text = gunzipSync(input, maxTextBytes ? {maxOutputLength:maxTextBytes} : undefined).toString('utf8')
     const expectedHash = typeof value.textHash === 'string' ? value.textHash : undefined
     const verifiedHash = expectedHash !== undefined || includeVerifiedHash ? hash(text) : undefined
     if (expectedHash !== undefined && expectedHash !== verifiedHash) return null
@@ -781,7 +800,16 @@ export function claimCaptureTask(root, id) {
  * a completed-but-unpersisted result becomes `unknown`, never `not-sent`.
  */
 export function recoverCaptureTasks(root) {
-  const tasks = readCaptureTasks(root)
+  return prepareCaptureRecovery(root).recovered
+}
+
+// Startup also counts usage from these rows. Reuse them only in the same
+// constructor and only if neither recovery nor another writer changed the file.
+export function prepareCaptureRecovery(root) {
+  const file = tasksPath(root)
+  const stamp = journalFileStamp(file)
+  const { map, corrupt, readable } = readJournal(file, TASK_ID_PATTERN)
+  const tasks = sortedTasks(map)
   let recovered = 0
   for (const task of tasks) {
     if (task.status !== 'running' && !(task.status === 'failed' && task.callState === 'completed' &&
@@ -792,7 +820,8 @@ export function recoverCaptureTasks(root) {
       if (recoverInterruptedTask(root, task)) recovered++
     } finally { release() }
   }
-  return recovered
+  return { recovered, latest: () => stamp && !recovered && readable && !corrupt && journalFileStamp(file) === stamp
+    ? tasks : readCaptureTasks(root) }
 }
 
 function recoverInterruptedTask(root, task) {

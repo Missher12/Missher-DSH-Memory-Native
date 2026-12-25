@@ -1,7 +1,9 @@
 //! Disposable BM25 index tables. The host supplies already normalized text.
 //! There are no host imports, filesystem paths, or storage operations.
 
+mod column;
 mod query;
+use column::Column;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ struct Builder {
     lengths: Vec<u32>,
     offsets: Vec<u32>,
     document_terms: Vec<u32>,
-    document_frequencies: Vec<u32>,
+    document_frequencies: Column,
     total_length: u32,
 }
 
@@ -43,7 +45,7 @@ impl Builder {
             lengths: Vec::with_capacity(documents),
             offsets,
             document_terms: Vec::new(),
-            document_frequencies: Vec::new(),
+            document_frequencies: Column::zeros(0, 1),
             total_length: 0,
         }
     }
@@ -86,19 +88,29 @@ impl Builder {
     fn add_term(&mut self, id: usize, slot: usize) {
         let term = &mut self.terms[id];
         if term.last_slot == Some(slot) {
-            self.document_frequencies[term.last_entry] += 1;
+            self.document_frequencies.increment(term.last_entry);
         } else {
             term.last_slot = Some(slot);
             term.last_entry = self.document_terms.len();
             term.document_frequency += 1;
             self.document_terms.push(id as u32);
-            self.document_frequencies.push(1);
+            self.document_frequencies.push_one();
         }
         self.total_length = self.total_length.checked_add(1).expect("too many tokens");
     }
 
     fn add_document(&mut self, text: &str) {
         let slot = self.lengths.len();
+        // Estimate once after a short sample. Two large interleaved Vec
+        // growth sequences otherwise leave holes in wasm linear memory.
+        if slot == 64 && self.lengths.capacity() >= 1024 {
+            let entries = self.document_terms.len();
+            let estimate = (self.lengths.capacity() as u64 * entries as u64 / 60)
+                .min(8 * 1024 * 1024) as usize;
+            let extra = estimate.saturating_sub(entries);
+            self.document_terms.reserve_exact(extra);
+            self.document_frequencies.reserve_exact(extra);
+        }
         let before = self.total_length;
         let bytes = text.as_bytes();
         let mut characters = text.char_indices().peekable();
@@ -155,16 +167,15 @@ impl Builder {
         }
 
         let mut cursors = posting_offsets[..term_document_frequencies.len()].to_vec();
-        let mut posting_slots = vec![0; document_terms.len()];
-        let mut posting_frequencies = vec![0; document_terms.len()];
-        let mut max_frequency = 0;
+        let mut posting_slots =
+            Column::zeros(document_terms.len(), lengths.len().saturating_sub(1) as u32);
+        let max_frequency = document_frequencies.maximum();
+        let mut posting_frequencies = Column::zeros(document_terms.len(), max_frequency);
         for (slot, window) in offsets.windows(2).enumerate() {
             for entry in window[0] as usize..window[1] as usize {
                 let cursor = &mut cursors[document_terms[entry] as usize];
-                let frequency = document_frequencies[entry];
-                posting_slots[*cursor as usize] = slot as u32;
-                posting_frequencies[*cursor as usize] = frequency;
-                max_frequency = max_frequency.max(frequency);
+                posting_slots.set(*cursor as usize, slot as u32);
+                posting_frequencies.set(*cursor as usize, document_frequencies.get(entry));
                 *cursor += 1;
             }
         }
@@ -200,11 +211,11 @@ struct PackedIndex {
     lengths: Vec<u32>,
     offsets: Vec<u32>,
     document_terms: Vec<u32>,
-    document_frequencies: Vec<u32>,
+    document_frequencies: Column,
     total_length: u32,
     posting_offsets: Vec<u32>,
-    posting_slots: Vec<u32>,
-    posting_frequencies: Vec<u32>,
+    posting_slots: Column,
+    posting_frequencies: Column,
     term_document_frequencies: Vec<u32>,
     max_frequency: u32,
     layout: [u32; 16],
@@ -215,7 +226,7 @@ impl PackedIndex {
     // the existing snapshot layout and discards the instance.
     fn layout(&mut self) -> *const u32 {
         self.layout = [
-            2,
+            3,
             self.lengths.len() as u32,
             self.term_document_frequencies.len() as u32,
             self.document_terms.len() as u32,
@@ -225,10 +236,10 @@ impl PackedIndex {
             self.lengths.as_ptr() as u32,
             self.offsets.as_ptr() as u32,
             self.document_terms.as_ptr() as u32,
-            self.document_frequencies.as_ptr() as u32,
+            self.document_frequencies.ptr(),
             self.posting_offsets.as_ptr() as u32,
-            self.posting_slots.as_ptr() as u32,
-            self.posting_frequencies.as_ptr() as u32,
+            self.posting_slots.ptr(),
+            self.posting_frequencies.ptr(),
             self.term_document_frequencies.as_ptr() as u32,
             self.max_frequency,
         ];

@@ -303,3 +303,64 @@ test('foreground recall can use a prewarmed index before its derived cache finis
   assert.ok(await reopened.prepare(projectKey))
   assert.equal(reopened.hasProjection(projectKey), true)
 })
+
+test('idle preparation may reuse only short, currently granted, project-local user passages',t=>{
+  const {root,projectKey,save}=fixture(t)
+  const source=save('发布前先保留三个预览，项目资产必须归档。')
+  const index=new SourcePassageIndex(root)
+  const read=(key=projectKey)=>index.shortPassage(source.id,key)
+  assert.equal(read(),null)
+  assert.ok(grantSourceRecall(root,source,projectKey))
+  assert.equal(read().content,source.text)
+  assert.equal(read(projectIdentity('/other').key),null)
+  const long=save('发布前需要归档。'.repeat(80))
+  assert.ok(grantSourceRecall(root,long,projectKey))
+  assert.equal(index.shortPassage(long.id,projectKey),null)
+  blockSourceRecall(root,{sourceRefs:[{sourceId:source.id}]})
+  assert.equal(read(),null)
+})
+
+test('partial receipt audit verifies only live, granted original passages and never promotes them',async t=>{
+  const {root,projectKey,save}=fixture(t)
+  const {ReceiptReview}=await import('../host/recovery.js')
+  const {isSafeRecallRecord}=await import('../host/recall-flow.js')
+  const {recallSelectionId,writeRecallSelection,readRecallSelection}=await import('../host/recall-journal.js')
+  const {recallSelectionKey}=await import('../host/recall-selection.js')
+  const store=new MemoryStore({root}).open()
+  const source=save('DSH-12345678\n'+('本项目归档保留七天，每周核对记录。🙂\n'.repeat(86)))
+  assert.ok(grantSourceRecall(root,source,projectKey))
+  const items=new SourcePassageIndex(root).candidates(projectKey).map(x=>x.record)
+  assert.ok(items.length>3)
+  const refs=[]
+  function select(r, patch={}){
+    const quote=r.content.slice(0,12)
+    const row={id:r.id,revision:r.revision,slot:refs.length,projectKey,scope:'project',start:0,length:quote.length,...patch}
+    refs.push({...row,digest:recallSelectionKey({...row,quote})})
+  }
+  for(const r of items){
+    select(r)
+    select(r,{projectKey:'wrong-project'})
+    select(r,{scope:'global',projectKey:null})
+    select(r,{revision:2})
+    select(r,{start:source.text.length})
+    select(r,{id:r.id.replace(/:\d+$/,':999999999')})
+  }
+  select(items[0])
+  const id=recallSelectionId('audit','source')
+  const row={id,state:'partial',callState:'completed',slotCount:refs.length,selectionRefs:refs,
+    candidateRefs:refs.map(({id,revision})=>({id,revision}))}
+  writeRecallSelection(root,row)
+  const audit=new ReceiptReview()
+  const check=()=>audit.inspect(store,isSafeRecallRecord)
+  const result=await check()
+  assert.equal(result.verified,items.length+1)
+  assert.equal(result.unverified,items.length*5)
+  assert.equal(result.distinct,items.length)
+  assert.equal(result.partial,1)
+  assert(!JSON.stringify(result).includes(source.id))
+  assert(!JSON.stringify(result).includes('本项目归档'))
+  assert.deepEqual(store.listAll(),[])
+  blockSourceRecall(root,items[0],"forgotten")
+  assert.equal((await check()).verified,0)
+  assert.deepEqual(readRecallSelection(root,id),row)
+})

@@ -1,5 +1,6 @@
 import { hotRecord, hasExcerptOrigin } from './cache-records.js'
 import { isValidProjectKey } from './paths.js'
+import { matchesRecallAttribute } from './recall.js'
 import { directQuoteRef } from './records.js'
 import { MemoryIndex } from './search.js'
 
@@ -15,6 +16,48 @@ export class SourceCandidateIndex {
 
   search(query, { projectKey, now = Date.now(), limit = 40 } = {}) {
     if (!isValidProjectKey(projectKey)) return []
+    const cached = this.#ensure(projectKey)
+    return cached.index.search(query, { projectKey, scopes:['project'], statuses:['active'], now, limit })
+      .map(hit => ({ ...hit, record:cached.parents.get(hit.record.id) }))
+  }
+
+  // A negative result is useful only if every possible parent was checked.
+  // On large scopes stop probing early and use the full lookup as before.
+  maySupport(projectKey, accepts) {
+    if (!isValidProjectKey(projectKey)) return false
+    const { parents, index } = this.#ensure(projectKey)
+    if (!index.size) return false
+    if (parents.size > 40) return true
+    for (const record of parents.values()) {
+      if (!Array.isArray(record.sourceRefs)) continue
+      for (const ref of record.sourceRefs) {
+        if (directQuoteRef(ref) && accepts(ref, record)) return true
+      }
+    }
+    return false
+  }
+
+  // On a local coding turn the only fallback consumer is sourceResolver.
+  // Prove that every potentially useful excerpt is already in its first
+  // (indexed) lane. A null result preserves the full fusion path. The map
+  // is per-turn only and does not certify permissions or authorize a quote.
+  localCandidates(plans, { projectKey, now }) {
+    const candidates = new Map()
+    const needsPool = this.maySupport(projectKey, (ref, record) => {
+      for (const plan of plans) {
+        if (plan.timeIntent.kind !== 'current') continue
+        if (plan.personalQuestion || plan.detail || plan.quantity) return true
+        if (!matchesRecallAttribute({ record: { content: ref.excerpt } }, plan.query, null, plan.entityTerms)) continue
+        if (!candidates.has(plan)) candidates.set(plan,
+          this.search(plan.searchQuery ?? plan.query, { projectKey, now, limit: 40 }))
+        if (!candidates.get(plan).some(hit => hit.record.id === record.id)) return true
+      }
+      return false
+    })
+    return needsPool ? null : candidates
+  }
+
+  #ensure(projectKey) {
     let cached = this.#projects.get(projectKey)
     if (!cached) cached = { index: new MemoryIndex(), parents: new Map() }
     this.#projects.delete(projectKey)
@@ -27,8 +70,7 @@ export class SourceCandidateIndex {
       this.#refresh(cached, projectKey, view?.rows ?? this.#store.list('project', projectKey))
       cached.revision = view?.revision
     }
-    return cached.index.search(query, { projectKey, scopes:['project'], statuses:['active'], now, limit })
-      .map(hit => ({ ...hit, record:cached.parents.get(hit.record.id) }))
+    return cached
   }
 
   #refresh(cached, projectKey, records) {

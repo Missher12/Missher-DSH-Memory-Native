@@ -61,3 +61,33 @@ test('only a new scope revision can trigger a second excerpt scan',()=>{
     assert.equal(scans,before+1)
   }
 })
+
+test('source preflight follows every change of project, authority, quote and revision', () => {
+  const text = '木棉配置必须保留启动检查。'
+  const item = record('mem_preflight', text)
+  let view
+  const index = new SourceCandidateIndex({ excerptView: () => view })
+  for (const patch of [null, {}, { status: 'candidate' }, { quoted: true }, { evidenceRole: 'assistant' },
+    { captureKey: 'other:0:x' }, { projectKey: 'other' }, { sourceRefs: [] }, { revision: 2 }, { status: 'deleted' }, {}]) {
+    view = { revision: Symbol(), rows: patch ? [{ ...item, ...patch }] : [] }
+    const expected = index.search('木棉配置', { projectKey }).length > 0
+    assert.equal(index.maySupport(projectKey, ref => ref.excerpt === text), expected)
+    assert.equal(index.maySupport(projectKey, () => false), false)
+  }
+})
+
+test('an indexed excerpt can cover a local slot without the vector pool, and uncertainty falls back', () => {
+  let view
+  const index = new SourceCandidateIndex({excerptView:()=>view})
+  const plan = { query: '保留现有编译脚本', entityTerms: ['编译脚本'], timeIntent: {kind:'current'} }
+  const origin = record('mem_origin','编译脚本只改 build.sh。')
+  const lookup = () => index.localCandidates([plan], { projectKey, now:Date.now() })
+  view = { revision:Symbol(), rows:[origin] }
+  assert.equal(lookup().get(plan)[0].record.id, origin.id)
+  view = { revision:Symbol(), rows:[{...origin,status:'deleted'}] }
+  assert.equal(lookup().size,0)
+  view = { revision:Symbol(), rows:[origin] }
+  assert.equal(index.localCandidates([{...plan,searchQuery:'absent_keyword'}],{projectKey}),null)
+  view = { revision:Symbol(), rows:Array.from({length:60},(_,i)=>({...origin,id:'mem_source_'+i})) }
+  assert.equal(lookup(),null)
+})

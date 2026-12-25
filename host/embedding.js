@@ -191,22 +191,43 @@ export class LocalEmbedding {
   #disposed = false
   #generation = 0
   #modelDir
+  #warmAttempted = false
   state = 'idle'
   error = null
   progress = null
 
   constructor(options = {}) { this.#options = options; this.#modelDir = options.modelDir ?? defaultModelDirectory() }
 
-  async #start() {
+  // Verify and load installed weights in one worker, even while the host is
+  // busy starting. A foreground caller shares it and can still recover a miss.
+  async warmLocal() {
+    if (this.#warmAttempted || this.#disposed || this.#starting || this.state !== 'idle') return
+    this.#warmAttempted = true
+    if (!this.#options.ensureModel) return this.#start(this.#modelDir, true)
+    const generation = this.#generation
+    const ensure = this.#options.ensureModel ?? ensureEmbeddingModel
+    let directory
+    try { directory = await ensure(this.#modelDir, { allowDownload: false, signal: this.#abort.signal }) }
+    catch { return }
+    if (!directory || generation !== this.#generation || this.#disposed || this.state !== 'idle') return
+    await this.#start(directory)
+  }
+
+  async #start(directory, checkLocal = false) {
     if (this.#disposed) throw new Error('embedding disposed')
     if (this.state === 'ready' && this.#worker) return
-    if (this.#starting) return this.#starting
     const generation = this.#generation
+    if (this.#starting) {
+      const available = await this.#starting
+      if (generation !== this.#generation || this.#disposed) throw abortError()
+      if (available === false) return this.#start()
+      return
+    }
     this.state = 'preparing'
     this.error = null
     this.#starting = (async () => {
       const ensureModel = this.#options.ensureModel ?? ensureEmbeddingModel
-      const modelDir = await ensureModel(this.#modelDir, {
+      const modelDir = directory ?? await ensureModel(this.#modelDir, {
         allowDownload: this.#options.allowDownload, signal: this.#abort.signal,
         onState: value => {
           if (generation !== this.#generation) return
@@ -215,9 +236,9 @@ export class LocalEmbedding {
         },
       })
       if (generation !== this.#generation || this.#disposed) throw abortError()
-      await new Promise((resolve, reject) => {
-        const workerFactory = this.#options.workerFactory ?? ((directory) => new Worker(new URL('./embedding-worker.js', import.meta.url), { workerData: { modelDir: directory } }))
-        const worker = this.#worker = workerFactory(modelDir)
+      return new Promise((resolve, reject) => {
+        const workerFactory = this.#options.workerFactory ?? ((directory) => new Worker(new URL('./embedding-worker.js', import.meta.url), { workerData: { modelDir: directory, checkLocal } }))
+        const worker = this.#worker = workerFactory(modelDir, { checkLocal })
         worker.unref()
         this.state = 'loading'
         this.#workerTimer = setTimeout(() => { reject(new Error('本地语义模型加载超时')); worker.terminate() }, 30000)
@@ -227,7 +248,14 @@ export class LocalEmbedding {
           reject(error)
         }
         worker.on('message', message => {
-          if (generation !== this.#generation) return
+          if (generation !== this.#generation || worker !== this.#worker) return
+          if (checkLocal && message.missing) {
+            clearTimeout(this.#workerTimer); this.#workerTimer = null; this.#startupReject = null
+            this.#worker = null
+            this.state = 'idle'
+            resolve(false)
+            return
+          }
           if (message.ready) {
             clearTimeout(this.#workerTimer); this.#workerTimer = null; this.#startupReject = null
             this.state = 'ready'; this.progress = null; resolve(); return
@@ -238,7 +266,7 @@ export class LocalEmbedding {
           if (message.error) pending.reject(new Error(message.error)); else pending.resolve(message.vectors)
         })
         const fail = error => {
-          if (generation !== this.#generation) return
+          if (generation !== this.#generation || worker !== this.#worker) return
           clearTimeout(this.#workerTimer); this.#workerTimer = null
           this.#startupReject = null
           this.state = 'failed'; this.error = error.message; reject(error)
@@ -283,15 +311,34 @@ export class LocalEmbedding {
     this.state = 'idle'; this.error = null; this.progress = null
   }
 
-  async embed(texts, mode = 'passage') {
+  async embed(texts, mode = 'passage', { signal } = {}) {
+    checkAbort(signal)
     await this.#start()
+    checkAbort(signal)
     if (this.#disposed || this.state !== 'ready') throw new Error(this.error ?? 'embedding unavailable')
-    return new Promise((resolve, reject) => {
-      const id = ++this.#sequence
-      const timer = setTimeout(() => { this.#pending.delete(id); reject(new Error('本地语义计算超时')) }, 30000)
-      this.#pending.set(id, { resolve, reject, timer })
-      this.#worker.postMessage({ id, texts: texts.map(text => `${mode}: ${text}`) })
-    })
+    // WASM may be busy in a synchronous kernel. A per-request flag is visible
+    // between windows without waiting behind older worker port messages.
+    const cancelled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+    let onAbort
+    try {
+      return await new Promise((resolve, reject) => {
+        const id = ++this.#sequence
+        const stop = error => {
+          if (!this.#pending.delete(id)) return
+          Atomics.store(cancelled, 0, 1)
+          clearTimeout(timer)
+          reject(error)
+        }
+        const timer = setTimeout(() => stop(new Error('本地语义计算超时')), 30000)
+        this.#pending.set(id, { resolve, reject, timer })
+        onAbort = () => stop(abortError())
+        signal?.addEventListener('abort', onAbort, { once: true })
+        try { this.#worker.postMessage({ id, cancelled, texts: texts.map(text => `${mode}: ${text}`) }) }
+        catch (error) { stop(error) }
+      })
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
   }
 
   dispose() {

@@ -171,7 +171,7 @@ test('dirty settings on every other page are outside the save scope', () => {
   const loader = { load(module) { keys = module.factory(() => ({})).settingsKeys } }
   const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, settingsKeys }')
   runInNewContext(source, { window: { __ModuleLoader__: loader } })
-  const settings = ['capture','inject','budget','retention','maintenance','obsidianAuto','obsidianVault','obsidianFolder']
+  const settings = ['capture','autoRetry','inject','budget','retention','maintenance','obsidianAuto','obsidianVault','obsidianFolder']
   for (let mask = 0; mask < 1 << settings.length; mask++) {
     const changed = settings.filter((key, index) => mask & (1 << index))
     for (const page of ['capture','obsidian','data','unknown']) {
@@ -212,6 +212,7 @@ test('recovery always confirms the selected task and sends its revision regardle
       return [state[slot], value => { state[slot] = value }]
     },
     useRef: current => ({current}),
+    useEffect: effect => effect(),
   }
   const loader = { load(module) { render = module.factory(() => react).ExtractionStatus } }
   const source = assembleClient().replace('return { inject, apply }', 'return { inject, apply, ExtractionStatus }')

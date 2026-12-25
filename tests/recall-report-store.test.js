@@ -189,6 +189,67 @@ test('a session cache notices a report created or replaced by another process', 
   assert.equal(recent[0].sessionKey, createHash('sha256').update('shared-session').digest('hex'))
 })
 
+test('receipt publication keeps the durable body and fences out the old directory before publishing', t => {
+  const root = rootFor(t), dir = join(root, 'recall-reports')
+  const store = createRecallReportStore(root, PROFILE)
+  store.write('stable', PROJECT, report('stable', 'mem_stable', SOURCE_A))
+  const events = []
+  const { fsyncSync, renameSync } = fs
+  fs.fsyncSync = fd => {
+    events.push(fs.fstatSync(fd).isDirectory() ? 'directory' : 'file')
+    return fsyncSync(fd)
+  }
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('sessions-index.json')) events.push('index')
+    if (/[a-f0-9]{64}\.json$/u.test(String(to))) {
+      assert.equal(fs.existsSync(join(dir, 'sessions-index.json')), false)
+      events.push('body')
+    }
+    return renameSync(from, to)
+  }
+  syncBuiltinESMExports()
+  try { store.write('next', PROJECT, report('next', 'mem_next', SOURCE_B)) }
+  finally { Object.assign(fs, { fsyncSync, renameSync }); syncBuiltinESMExports() }
+  assert.deepEqual(events, ['directory', 'file', 'body', 'directory', 'index'])
+  assert.equal(createRecallReportStore(root, PROFILE).listRecent(PROJECT).length, 2)
+})
+
+test('property: every interrupted receipt fence preserves committed reports and permits recovery', t => {
+  for (const failure of [1, 2, 3]) {
+    const root = rootFor(t), writer = createRecallReportStore(root, PROFILE)
+    const stable = report('stable', 'mem_stable', SOURCE_A)
+    writer.write('stable', PROJECT, stable)
+    const original = fs.fsyncSync
+    let step = 0
+    fs.fsyncSync = fd => {
+      if (++step === failure) throw Object.assign(new Error('fence interrupted'), { code: 'EIO' })
+      return original(fd)
+    }
+    syncBuiltinESMExports()
+    const next = report('new', 'mem_next', SOURCE_B)
+    try { assert.throws(() => writer.write('new', PROJECT, next), /fence interrupted/u) }
+    finally { fs.fsyncSync = original; syncBuiltinESMExports() }
+    const reopened = createRecallReportStore(root, PROFILE)
+    assert.deepEqual(reopened.get('stable', PROJECT), stable)
+    assert.deepEqual(reopened.get('new', PROJECT), failure === 3 ? next : null)
+    assert.equal(reopened.listRecent(PROJECT).length, failure === 3 ? 2 : 1)
+    reopened.write('new', PROJECT, next)
+    assert.equal(reopened.listRecent(PROJECT).length, 2)
+    reopened.invalidateReferences({ recordIds: ['mem_next'] })
+    assert.deepEqual(createRecallReportStore(root, PROFILE).listRecent(PROJECT).map(r => r.report), [stable])
+  }
+})
+
+test('a parseable but torn session list is rebuilt without discarding live bodies', t => {
+  const root = rootFor(t), index = join(root, 'recall-reports', 'sessions-index.json')
+  const writer = createRecallReportStore(root, PROFILE)
+  for (let i = 1; i <= 3; i++) writer.write('s' + i, PROJECT, { ...report('q' + i, 'mem_' + i, SOURCE_A), at: i })
+  const saved = JSON.parse(fs.readFileSync(index))
+  saved.sessions.splice(1, 1)
+  fs.writeFileSync(index, JSON.stringify(saved))
+  assert.deepEqual(createRecallReportStore(root, PROFILE).listRecent(PROJECT).map(r => r.report.at), [3, 2, 1])
+})
+
 test('a report remains listable after its session-index write is interrupted', t => {
   const root = rootFor(t)
   const writer = createRecallReportStore(root, PROFILE)

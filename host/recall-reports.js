@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { atomicWritePrivate, syncDirectory, withFileLock } from './persistence.js'
+import { atomicWritePrivate, replacePrivateCache, syncDirectory, withFileLock } from './persistence.js'
 import { isValidProjectKey } from './paths.js'
 import { readAuthorityIntent } from './authority-intent.js'
 import { isKnowledgeFile, readKnowledgeSnapshot } from './knowledge.js'
@@ -195,15 +195,21 @@ function envelopeMatches(value, expectedKey, profileIdentity) {
   return validEnvelope(value, expectedKey, profileIdentity)
 }
 
+function indexBytes(sessions) {
+  const items = JSON.stringify(sessions)
+  return `{"version":${VERSION},"checksum":"${sessionKey(items)}","sessions":${items}}\n`
+}
+
 function readSessionIndex(file) {
   try {
     const value = JSON.parse(readFileSync(file, 'utf8'))
     if (!isObject(value) || value.version !== VERSION || !Array.isArray(value.sessions) ||
+        (value.checksum !== undefined && value.checksum !== sessionKey(JSON.stringify(value.sessions))) ||
         !value.sessions.every(item => isObject(item) && /^[a-f0-9]{64}$/u.test(item.sessionKey) &&
           isValidProjectKey(item.projectKey) && Number.isFinite(item.at))) throw new Error('recall report index is malformed')
     return value.sessions
   } catch (error) {
-    if (error?.code === 'ENOENT') return []
+    if (error?.code === 'ENOENT') return null
     throw error
   }
 }
@@ -268,7 +274,7 @@ export function createRecallReportStore(root, profileIdentity) {
   }
 
   /** Caller holds the report lock. A dirty marker makes this the one repair scan. */
-  function rebuildSessionIndexLocked() {
+  function scanSessionsLocked() {
     refreshInvalidations()
     const sessions = []
     const legacy = legacyNoteReader(root)
@@ -291,7 +297,12 @@ export function createRecallReportStore(root, profileIdentity) {
       }
     }
     sessions.sort((left, right) => right.at - left.at)
-    atomicWritePrivate(sessionIndexFile, `${JSON.stringify({ version: VERSION, sessions })}\n`)
+    return sessions
+  }
+
+  function rebuildSessionIndexLocked() {
+    const sessions = scanSessionsLocked()
+    atomicWritePrivate(sessionIndexFile, indexBytes(sessions))
     clearSessionIndexDirty()
     return sessions
   }
@@ -368,11 +379,14 @@ export function createRecallReportStore(root, profileIdentity) {
     return withFileLock(lockFile, () => {
       refreshInvalidations()
       if (isPending(value)) return false
-      if (sessionIndexDirty() || readSessionIndexIfPresent() === null) rebuildSessionIndexLocked()
       if (references(value, invalidated)) {
         cache.set(key, null)
         return false
       }
+      // Read the previous generation under the same lock as the write.
+      // Older writers use a separate dirty marker. A missing index is also
+      // a repair signal understood by both versions.
+      const sessions = (sessionIndexDirty() ? null : readSessionIndexIfPresent()) ?? scanSessionsLocked()
       // Read inside the writer lock. Old releases have just the most recent
       // detailed receipt, so only count what we can actually verify.
       try {
@@ -385,21 +399,21 @@ export function createRecallReportStore(root, profileIdentity) {
           serialized=next
         }
       } catch { /* A missing usage history must not block the primary receipt. */ }
-      if (!sessionIndexDirty()) atomicWritePrivate(sessionIndexDirtyFile, `${JSON.stringify({ version: VERSION })}\n`)
+      // First retire the previous index durably. A crash from here on can
+      // leave an absent cache, never a stale list hiding a committed body.
+      try { unlinkSync(sessionIndexFile) }
+      catch (error) { if (error?.code !== 'ENOENT') throw error }
+      syncDirectory(directory)
       atomicWritePrivate(join(directory, `${key}.json`), serialized)
       if (!pending && contextUsageDirectoryReady()) {
         try { unlinkSync(contextUsagePath(key)) }
         catch (error) { if (error?.code !== 'ENOENT') throw error }
       }
-      let sessions = readSessionIndexIfPresent()
-      if (sessions === null) sessions = rebuildSessionIndexLocked()
-      else {
-        sessions = sessions.filter(item => item.sessionKey !== key)
-        sessions.push({ sessionKey: key, projectKey, at: typeof value.at === 'number' ? value.at : Date.now() })
-        sessions.sort((left, right) => right.at - left.at)
-        atomicWritePrivate(sessionIndexFile, `${JSON.stringify({ version: VERSION, sessions })}\n`)
-        clearSessionIndexDirty()
-      }
+      const updated = sessions.filter(item => item.sessionKey !== key)
+      updated.push({ sessionKey: key, projectKey, at: typeof value.at === 'number' ? value.at : Date.now() })
+      updated.sort((left, right) => right.at - left.at)
+      replacePrivateCache(sessionIndexFile, indexBytes(updated))
+      clearSessionIndexDirty()
       cache.set(key, envelope)
       sessionStamps.delete(key)
       return true
@@ -548,9 +562,9 @@ export function createRecallReportStore(root, profileIdentity) {
         recordThrough: revisionLimits(recordThrough), sourceIds: uniqueStrings(sourceIds) }
       if (!targets.recordIds.length && !targets.recordRevisions.length && !targets.recordThrough.size && !targets.sourceIds.length) return new Set()
       ensureDirectory()
-      ensureSessionIndex()
       return withFileLock(lockFile, () => {
         refreshInvalidations()
+        const previous = (sessionIndexDirty() ? null : readSessionIndexIfPresent()) ?? rebuildSessionIndexLocked()
         for (const id of targets.recordIds) invalidated.recordIds.add(id)
         for (const { id, revision } of targets.recordRevisions) {
           if (!invalidated.recordRevisions.has(id)) invalidated.recordRevisions.set(id, new Set())
@@ -594,8 +608,8 @@ export function createRecallReportStore(root, profileIdentity) {
           }
         }
         if (removed.size > 0) {
-          const sessions = readSessionIndex(sessionIndexFile).filter(item => !removed.has(item.sessionKey))
-          atomicWritePrivate(sessionIndexFile, `${JSON.stringify({ version: VERSION, sessions })}\n`)
+          const sessions = previous.filter(item => !removed.has(item.sessionKey))
+          atomicWritePrivate(sessionIndexFile, indexBytes(sessions))
         }
         if (removed.size > 0) syncDirectory(directory)
         return removed

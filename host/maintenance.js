@@ -12,6 +12,7 @@
 import { readdirSync, readFileSync, lstatSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
+import { hotRecord, isPinned } from './cache-records.js'
 import { checkMaintenance } from './idle-maintenance.js'
 import { join } from 'node:path'
 import { hasBackupCheckpoint, readBackupManifest, verifyBackup } from './backup.js'
@@ -99,21 +100,40 @@ export async function runMaintenance(options) {
   if (episodeDays > 0) {
     const scopes = [{ scope: 'global', projectKey: null }]
     for (const projectKey of store.listProjects()) scopes.push({ scope: 'project', projectKey })
+    const eligible = record => {
+      const row = hotRecord(record)
+      return row.kind === 'episode' && row.status === 'active' && (row.confidence ?? 0.5) < 0.75 &&
+        now - (row.updatedAt ?? row.observedAt ?? now) > episodeDays * DAY_MS && !isPinned(record)
+    }
     for (const scope of scopes) {
+      const pending = new Map()
+      const current = record => pending.get(record.id) === record.revision && eligible(record)
+      const commit = () => {
+        if (!pending.size) return
+        checkMaintenance(shouldContinue)
+        if (pending.size === 1 || typeof store.updateBatch !== 'function') {
+          for (const [id, expectedRevision] of pending) {
+            if (store.update(id, { status:'archived' }, [scope], { expectedRevision, guard:current })) summary.archived++
+          }
+        } else {
+          const batch = store.updateBatch([...pending.keys()], scope.scope, scope.projectKey,
+            () => ({ status:'archived' }), { guard:current })
+          if (batch.revocationError) throw batch.revocationError
+          summary.archived += batch.records.length
+        }
+        pending.clear()
+      }
       for (const record of store.recordsInScope(scope.scope, scope.projectKey)) {
         if (++scanned % 32 === 0 || performance.now() - batchStart >= 12) {
           await yieldToHost()
           checkMaintenance(shouldContinue)
           batchStart = performance.now()
         }
-        if (record.kind !== 'episode' || record.status !== 'active') continue
-        if (record.pinned === true) continue
-        if ((record.confidence ?? 0.5) >= 0.75) continue
-        const age = now - (record.updatedAt ?? record.observedAt ?? now)
-        if (age <= episodeDays * DAY_MS) continue
-        const updated = store.update(record.id, { status: 'archived' }, [scope], { expectedRevision: record.revision })
-        if (updated !== undefined) summary.archived += 1
+        if (!eligible(record)) continue
+        pending.set(record.id, record.revision)
+        if (pending.size >= 64) commit()
       }
+      commit()
     }
   }
 

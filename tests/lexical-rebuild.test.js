@@ -81,3 +81,96 @@ test('cache writing borrows compact Rust index arrays before edits and forgets',
   assert.equal(index.remove('first'), true)
   assert.deepEqual(index.cacheSnapshot(), index.snapshot())
 })
+
+test('compact Rust postings match JS at frequency width transitions, including a legacy long field', () => {
+  for (const times of [1, 255, 256, 65535, 65536]) {
+    const input = Array.from({ length: 520 }, (_,i) => record('row-'+i,
+      i === 519 ? 'polar '.repeat(times) : 'polar archive ' + (i % 11)))
+    const native = new MemoryIndex({ accelerateRebuild:true }).rebuild(input)
+    const reference = new MemoryIndex().rebuild(input)
+    assert.equal(native.rebuildBackend, 'rust-wasm')
+    const packed = native.cacheSnapshot()
+    assert.equal(packed.postings.freqs.BYTES_PER_ELEMENT, times <= 255 ? 1 : times <= 65535 ? 2 : 4)
+    assert.equal(packed.postings.slots.BYTES_PER_ELEMENT, 2)
+    assert.deepEqual(native.searchPage('polar', options), reference.searchPage('polar', options))
+    assert.deepEqual(native.snapshot(),reference.snapshot())
+  }
+})
+
+test('a slot just above 65535 remains visible instead of aliasing the first document', () => {
+  const rows = Array.from({ length: 65537 }, (_,i) => record('wide-'+i, i===65536?'last_unique':'item'))
+  const index = new MemoryIndex({ accelerateRebuild:true }).rebuild(rows)
+  assert.equal(index.rebuildBackend, 'rust-wasm')
+  assert.ok(index.cacheSnapshot().postings.slots instanceof Uint32Array)
+  assert.deepEqual(index.search('last_unique',options).map(x=>x.record.id),['wide-65536'])
+  assert.equal(index.remove('wide-65536'),true)
+  assert.equal(index.search('last_unique',options).length,0)
+  assert.equal(index.size,65536)
+})
+
+test('dense facet windows and live predicates preserve filtering, ID order, scores and all boundary ties', () => {
+  const kinds=['preference','fact','decision','episode'], topics=['alpha','Beta','__proto__','constructor','one','',null]
+  let seed=72341
+  const rnd=n=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)%n)
+  const input=Array.from({length:3200},(_,i)=>record('tied-'+i,
+    'common '.repeat(1+rnd(3))+'归档 项目 资料 q'+rnd(60),{
+      kind:kinds[rnd(kinds.length)],topic:topics[rnd(topics.length)],updatedAt:options.now-rnd(4),
+      projectKey:i%4===0?OTHER:PROJECT,status:i%5===0?'archived':'active',
+      validFrom:i%8===2?options.now+8:null,validTo:i%9===3?options.now+15:null,
+    }))
+  const ref=new MemoryIndex().rebuild(input),fast=new MemoryIndex({accelerateRebuild:true}).rebuild(input)
+  for(let j=0;j<48;j++){
+    const request={...options,projectKey:j%4===1?OTHER:PROJECT,now:options.now+[0,8,15,-4,9,16][j%6],
+      limit:[1,7,21][j%3],offset:7*(j%4)}
+    if(j%3===1)request.kinds=['fact','decision']
+    if(j%5===2)request.topic=topics[j%5]
+    if(j%7===2)request.statuses=['archived','active']
+    if(j%8===3)request.includeExpired=true
+    const query='common 资料 q'+rnd(60)
+    const left=ref.searchPage(query,request),right=fast.searchPage(query,request)
+    assert.deepEqual(right,left)
+    assert.deepEqual(Object.keys(right.topicCounts),Object.keys(left.topicCounts))
+    assert.deepEqual(Object.keys(right.kindCounts),Object.keys(left.kindCounts))
+    for(const modulus of [2,5]){
+      const filter=r=>Number(r.id.split('-')[1])%modulus===1
+      const accepted=fast.search(query,{...request,acceptRanked:filter})
+      assert.deepEqual(accepted,ref.search(query,{...request,eligible:filter}))
+    }
+    if(j%10===0){
+      const i=rnd(input.length)
+      const r={...input[i],kind:'decision',status:'active',updatedAt:options.now+j,topic:'after-refresh'}
+      fast.revise(r);ref.upsert(r)
+    }
+  }
+  assert.ok(fast.queryMetrics.rustRanks>0)
+  assert.equal(fast.queryMetrics.fallbacks,0)
+})
+
+test('a long document keeps its exact score breakdown after restore and dropping more than 2048 stale postings', () => {
+  const tail = Array.from({length: 4300}, (_, i) => record('other-' + i, 'short text'))
+  for (const n of [65536, 70000]) {
+    const text = 'meteor '.repeat(n)
+    for (const accelerated of [false, true]) {
+      const create = () => new MemoryIndex({ accelerateRebuild: accelerated })
+      const index = create().rebuild([record('large', text), ...tail])
+      const verify = target => {
+        const hits = target.search('meteor', options)
+        assert.deepEqual(hits.map(hit => hit.record.id), ['large'])
+        assert.ok(hits[0].score > 0)
+        assert.equal(hits[0].termScores[0].value, hits[0].score)
+        const { docs, slotById } = target.cacheSnapshot()
+        assert.equal(docs.freqs[docs.offsets[slotById.get('large')]], n)
+      }
+      verify(index)
+      const reopened = create().restore(index.snapshot())
+      verify(reopened)
+      for (let i=0;i<2049;i++) reopened.remove('other-' + i)
+      verify(reopened)
+      reopened.upsert(record('large', text))
+      verify(reopened)
+      const invalid = reopened.snapshot()
+      invalid.docs.freqs = Uint16Array.from(invalid.docs.freqs)
+      assert.throws(() => create().restore(invalid), /truncated/)
+    }
+  }
+})

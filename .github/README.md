@@ -2,7 +2,9 @@
 
 <h1>DSH Memory · 本地长期记忆</h1>
 
-<p><strong>支持 DSH（0.3.0-rc.4）</strong> · <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.6/dsh-memory-2.0.6.tgz">下载 Memory 2.0.6 安装包</a></p>
+<p>2.0.8 实测 · 在 Intel Mac 上，5 万条合成记忆建好索引后，242 次检索从 1,658.26 毫秒缩短到 366.56 毫秒。相较本地优化版 2.0.7，耗时减少 77.9%。</p>
+
+<p><strong>支持 DSH（0.3.0-rc.4）</strong> · <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.8/dsh-memory-2.0.8.tgz">下载 Memory 2.0.8 安装包</a></p>
 <p>DSH 0.3.0-rc.4 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4">官方预发布版</a>。在 Intel Mac 的隔离 Web 宿主中验证了记忆写入、跨会话召回、项目隔离、批量更新、设置页搜索和索引重建。生成模型使用本地固定应答，未验证其他平台的桌面端。</p>
 
 **2.0.6** 缩短 Dot 日常对话等待记忆的时间。本地语义检索还在启动时，符合条件的对话只短暂等待，索引继续在后台准备。可选的模型补查最多等待约 2 秒，超时后仍会核对本地证据，已发送的请求不会自动重发。普通会话、历史追溯和后台提炼沿用原有流程。
@@ -16,7 +18,7 @@
 <p>把值得记住的内容留在本地，在需要时带回对话。</p>
 
 <p>
-  <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.6"><img src="https://img.shields.io/badge/%E6%AD%A3%E5%BC%8F%E7%89%88-2.0.6-4D6BFE?style=flat-square" alt="原生正式版: 2.0.6"></a>
+  <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.8"><img src="https://img.shields.io/badge/%E6%AD%A3%E5%BC%8F%E7%89%88-2.0.8-4D6BFE?style=flat-square" alt="原生正式版: 2.0.8"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Memory-Native"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87-4D6BFE?style=flat-square" alt="文档: 中文"></a>
 </p>
 
@@ -27,7 +29,7 @@
 ---
 
 <!-- current-source -->
-正式版 **2.0.6** · [维护分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式版下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest)
+正式版 **2.0.8** · [维护分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式版下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/latest)
 <!-- /current-source -->
 
 ## 功能一览
@@ -148,7 +150,7 @@ Memory 侧重事实、偏好、决定、来源和知识；MSE 侧重长期纠正
 
 ## 升级与数据
 
-当前原生正式版为 2.0.6，维护源码位于 codex/memory-evidence-navigation；main 保留 1.0.0 历史源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
+当前原生正式版为 2.0.8，维护源码位于 codex/memory-evidence-navigation；main 保留 1.0.0 历史源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
 <!-- /readme-expansion -->
 
 ## 详细文档

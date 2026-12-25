@@ -12,6 +12,7 @@
 
 import { isCjk, tokenize } from './tokenize.js'
 import { analyzeUserMessageControls } from './user-controls.js'
+import { bindSettingParts, settingField, startsOtherSchedule, statesPortValue } from './setting-evidence.js'
 import { focusRecall } from './recall-intent.js'
 import { calendarWindowPrompt, calendarComparison, calendarDateSearchLabel, calendarEventEvidence, calendarEventTerms, formatCalendarInterval, readDayCount } from './calendar-recall.js'
 import { quantityEvidence, quantityRecallPlan } from './quantity-recall.js'
@@ -292,8 +293,21 @@ function valueAttributeFamilies(text) {
 // cannot distinguish a precise, single-valued property from filler there.
 export function exactPropertyHit(plan, hit) {
   if (hit.record.kind !== 'fact' && hit.record.kind !== 'decision') return false
-  const families = valueAttributeFamilies(plan.query)
+  if (plan.entityTerms?.length === 2 && SCORE_QUESTION.test(plan.query) &&
+      plan.entityTerms[1] === SCORE_METRIC.exec(plan.query)?.[0]) {
+    return recallEvidenceClauses(hit.record.content, plan.entityTerms).some(clause =>
+      /\d/u.test(clause) && statedBound(clause, plan.query, plan.entityTerms[1]))
+  }
+  const portOwner = plan.setting?.field?.[0] === 'port' && plan.timeIntent?.kind === 'current' &&
+    plan.entityTerms?.length === 1 && plan.entityTerms[0].startsWith(plan.setting.probe)
+  // An object's name can itself contain a unit, e.g. “天野网关”.
+  const families = valueAttributeFamilies(portOwner ? plan.query.replace(plan.entityTerms[0], '') : plan.query)
   if (families.length !== 1) return false
+  // The object is the gateway, while “external” is a qualifier. A synonym
+  // for that qualifier must not become part of the required object name.
+  if (portOwner) {
+    return recallEvidenceClauses(hit.record.content, plan.entityTerms).some(clause => statesPortValue(clause, plan.query))
+  }
   const entity = entityResidueForPart(plan.query).replace(/(?:请求|监听)/gu, '').trim()
   if (entity.length < 2 || !matchesRecallEntity(hit, [entity])) return false
   return recallEvidenceClauses(hit.record.content, [entity]).some(clause =>
@@ -383,8 +397,55 @@ function joinedChineseEntity(entityTerms) {
   return entityTerms[0][0] + entityTerms.map(term => term[1]).join('')
 }
 
+const NAMED_OBJECT_KIND = '路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|日志|队列|容器|集群|接口|账号|归档|备份|网关'
+const QUALIFIED_NAME = new RegExp(String.raw`^([\p{Script=Han}]{2,}?)(${NAMED_OBJECT_KIND})$`, 'u')
+const OBJECT_ANCHORS = new RegExp(String.raw`[\p{Script=Han}]{1,6}(?:${NAMED_OBJECT_KIND})`, 'gu')
+const GENERIC_STORAGE = /^(?:数据(?:库)?|文档|文件|本地|远程|增量|全量|自动|离线|手动|服务|系统|定期|日志)(?:归档|备份|网关)$/u
+
+// A condition such as “离线或未响应的主机” is a list of states, not a
+// proper name. Only match states attached to the same noun in the original.
+const STATUS = '(?:离线|在线|失联|未上报|已上报|未响应|已响应|未连接|已连接)'
+const STATUSES = `(${STATUS}(?:[、或]${STATUS})*)`
+const STATUS_KIND = '(设备|主机|服务)'
+const STATUS_QUERY = new RegExp(`^(?:(?:安装|升级|部署|维护|更新)[前后][，,]?)?${STATUSES}的?${STATUS_KIND}`, 'u')
+const STATUS_TERM = new RegExp(`^${STATUSES}的${STATUS_KIND}$`, 'u')
+const STATUS_END = new RegExp(STATUS + '$', 'u')
+const STATUS_LIST = new RegExp(String.raw`(?<![\p{L}\p{N}_、])${STATUSES}(?:[、或](?:恢复|降级|回滚|回退)(?:到|至)\s*v?\d+(?:\.\d+)*\s*)?的?${STATUS_KIND}`, 'gu')
+
+function matchesStatus(content, term) {
+  const required = term[1].split('或')
+  for (const [, list, kind] of content.matchAll(STATUS_LIST)) {
+    if (term[2] !== kind) continue
+    const states = list.split(/[、或]/u)
+    if (required.every(state => states.includes(state))) return true
+  }
+  return false
+}
+
+const POLITE_QUESTION = /^\s*(?:请问(?:一下)?|想问(?:一下)?|(?:你|您)?还?记得|麻烦问一下)\s*/u
+const PROJECT_OBJECT = new RegExp(String.raw`([\p{Script=Han}]{2,10})(?:项目|工程)(?:的)?(?=(?:${NAMED_OBJECT_KIND}))`, 'gu')
+const OBJECT_POSSESSIVE = new RegExp(String.raw`([\p{Script=Han}]{2,6})的(?=(?:${NAMED_OBJECT_KIND}))`, 'gu')
+const NEW_OWNER = new RegExp(String.raw`(?:但是?|而|另(?:外)?|转用|改用|改成|换成|交给|、)(?=[\p{L}\p{N}]{1,8}(?:${NAMED_OBJECT_KIND}))`, 'gu')
+const STORAGE_MENTION = /[\p{L}\p{N}]+(?:归档|备份|网关)/u
+const NAME_LEAD = /(?:每[天日周月晚年]|定时|当前|现有|现在|这个|本次|该|本|的|对|由|为|使用|采用|确认|已定|运行|执行|决定|关于|来自|开启|启用|启动|修改|修复|优化|重构|开发|调整|改用|计划|之前|上次|当时|此前|原来|以前|以及|还有|和|与|及|把|将|在|给)$/u
+
+// A suffix match alone conflates a named object with a longer name.
+function containsObject(text, name) {
+  const counted = /^[零〇一二两三四五六七八九十百千万]+(?:个|套|台|组|份|条)/u.test(name)
+  const modifier = /^(?:按|按照|根据|沿用)?(?:现有|原有|已有|既有)/u.test(name)
+  for (let i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + name.length)) {
+    if (counted) {
+      if (i === 0 || !/[零〇一二两三四五六七八九十百千万\d]/u.test(text[i - 1])) return true
+      continue
+    }
+    if (modifier) return true
+    if (i === 0 || !/[\p{L}\p{N}_]/u.test(text[i-1]) || NAME_LEAD.test(text.slice(0, i))) return true
+  }
+  return false
+}
+
 function hasGrammaticalObjectBoundary(content, entity) {
-  const match = entity.match(/^([\p{Script=Han}]{2,}?)(路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|日志|队列|容器|集群|接口|账号)$/u)
+  const match = entity.match(QUALIFIED_NAME)
   if (!match) return false
   const phrases = [`${match[1]}的${match[2]}`]
   // A named owner can qualify a compound object such as 账本的方案快照.
@@ -396,38 +457,47 @@ function hasGrammaticalObjectBoundary(content, entity) {
 
 export function matchesRecallEntity(hit, entityTerms) {
   if (!Array.isArray(entityTerms) || entityTerms.length === 0) return false
-  const content = String(hit?.record?.content ?? '').toLowerCase()
-  const terms = new Set(tokenize(content))
+  const content = String(hit?.record?.content ?? '').normalize('NFKC').toLowerCase()
+  const joined = joinedChineseEntity(entityTerms)
+  // A name split into bigrams is still one object. Do not join fragments
+  // across unrelated clauses. Other terms retain ordinary token matching.
+  const named = joined && QUALIFIED_NAME.test(joined) && !GENERIC_STORAGE.test(joined)
+  const status = named && joined.includes('的') && STATUS_TERM.exec(joined)
+  if (status) return matchesStatus(content, status)
+  const wanted = named ? [joined] : entityTerms
+  let tokens
   const directlyMatches = term => {
+    if (named) return containsObject(content, term)
     const value = term.normalize('NFKC').toLowerCase()
-    if (terms.has(value)) return true
     // ASCII identifiers must match whole tokens: Vite and Vitest are different.
-    return !/^[a-z0-9_]+$/u.test(value) && content.includes(value)
+    if (!/^[a-z0-9_]+$/u.test(value)) return content.includes(value)
+    tokens ??= new Set(tokenize(content))
+    return tokens.has(value)
   }
-  if (entityTerms.every(directlyMatches)) return true
-  // A single known object boundary can be written with 的: “方案快照” and
-  // “方案的快照”. Reconstruct only contiguous Han anchors and require the
-  // named object suffix; the rest of the phrase must match exactly.
-  const joinedEntity = joinedChineseEntity(entityTerms)
-  if (joinedEntity && hasGrammaticalObjectBoundary(content, joinedEntity)) return true
+  if (wanted.every(directlyMatches)) return true
+  if (joined && /的|把|将/u.test(content) && hasGrammaticalObjectBoundary(content, joined)) return true
+  if (!/项目|工程/u.test(content)) return false
   // A project header may qualify a bare object: “青岩项目确认变更：快照…”.
   // Stay within the clause and reject another named object/project in between.
   // These aliases are only for matching; injected evidence remains verbatim.
   const aliases = [...content.matchAll(PROJECT_OBJECT_REFERENCE_PATTERN)]
-    .filter(([, , header]) => !/(?:项目|工程)/u.test(header) && !EXPLICIT_OBJECT_PATTERN.test(header))
+    .filter(([, , header]) => !/(?:项目|工程)/u.test(header) && !EXPLICIT_OBJECT_PATTERN.test(header) && !STORAGE_MENTION.test(header))
     .map(([, project, , object]) => `${project}${object}`)
-  return aliases.length > 0 && entityTerms.every(term => directlyMatches(term) ||
-    aliases.some(alias => alias.includes(term.toLowerCase())))
+  return aliases.length > 0 && wanted.every(term => directlyMatches(term) ||
+    aliases.some(alias => named ? containsObject(alias, term) : alias.includes(term.toLowerCase())))
 }
 
 const EXPLICIT_OBJECT_PATTERN = /[\p{L}\p{N}]+(?:设备|服务|任务|组件|快照|系统|作业|主机|模块|数据库|缓存|路由器|容器|集群|接口)/u
-const PROJECT_OBJECT_REFERENCE_PATTERN = /([\p{Script=Han}]{1,6})(?:项目|工程)(\s*的\s*|[^,，;；。!?？\n:：]{0,40}[：:]\s*)(路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|日志|队列|容器|集群|接口|账号)/gu
+const EXPLANATION = /^\s*(?:因为|由于|为(?:了)?|是为了|以便|避免|以免|防止|原因是|出于)/u
+const PROJECT_OBJECT_REFERENCE_PATTERN = new RegExp(String.raw`([\p{Script=Han}]{1,6})(?:项目|工程)(\s*(?:的\s*)?|[^,，;；。!?？\n:：]{0,40}[：:]\s*)(${NAMED_OBJECT_KIND})`, 'gu')
 
-const genericProjectNames = new Set(['本', '当前', '这个', '那个', '该', '此', '我们', '我的', '本次', '不同', '其他', '另一个', '所有'])
+const genericProjectNames = new Set(['本', '当前', '这个', '那个', '该', '此', '我们', '我的', '本次', '不同', '其他', '另一个', '所有', '按', '按照', '根据', '用', '在'])
+const currentProject = /(?:当前|这个|那个|本次|现有|所有|(?:按照?|根据|处理|修改|调整|在|对|为|要求|用)(?:本|该|此)|(?:要求|需要|应该|必须|请|只|直接)(?:按照?|根据|用|在|对|为|处理|修改|调整))$/u
 function namedProjectPhrases(text) {
   return [...String(text ?? '').normalize('NFKC').matchAll(/([\p{Script=Han}]{1,10})(?:项目|工程)/gu)]
-    .map(match => match[1].toLowerCase())
-    .filter(name => !genericProjectNames.has(name))
+    .map(match => match[1].replace(POLITE_QUESTION, '')
+      .replace(/^(?:当前|现有|这个|现在|关于|对于|针对|已经确认|确认|请查一下|本次|来自|目前|我们在|我们对|请?在|对|给|为)(?=\p{Script=Han}{2,}$)/u, ''))
+    .filter(name => name && !genericProjectNames.has(name) && !currentProject.test(name))
 }
 
 /** Explicitly named projects in the question, when the text mentions them. */
@@ -440,11 +510,21 @@ export function conflictsRecallProject(hit, projectTerms) {
   if (!Array.isArray(projectTerms) || projectTerms.length === 0) return false
   const named = namedProjectPhrases(hit?.record?.content)
   if (named.length === 0) return false
-  return !named.some(name => projectTerms.some(term => name.includes(term.toLowerCase()) || term.toLowerCase().includes(name)))
+  return !named.some(name => projectTerms.includes(name))
 }
 
+// A standalone withdrawal can refer back across a sentence boundary.
+// Never carry a positive claim or an unrelated service across that boundary.
+const RETRACTION_ACTION = /(?:现已|已经?)?(?:撤销|撤回|作废|废止|废弃|弃用|失效|停用|关闭|下线)/u
+const RETRACTION = new RegExp('^(?:(?:该|此|这个|这条|这项|上述|前述)(端口号?|监听|配置|设置|约定|规定|规则|决定|方案)|上一条)?' +
+  RETRACTION_ACTION.source + '了?$', 'u')
+const OTHER_RETRACTION = new RegExp('(?:代理|日志|笔记|队列|证书)' + RETRACTION_ACTION.source, 'u')
 function clausesWithEntityContext(content, entityTerms) {
-  const pieces = String(content ?? '').split(FACT_CLAUSE_CAPTURE)
+  const text = String(content ?? '')
+  const separator = entityTerms.length === 1 && STATUS_TERM.test(entityTerms[0])
+    ? (token, i) => token === '、' && STATUS_END.test(text.slice(0, i)) ? token : '；'
+    : '；'
+  const pieces = text.replace(NEW_OWNER, separator).split(FACT_CLAUSE_CAPTURE)
   const clauses = []
   let previousSeparator = ''
   let inherited = false
@@ -452,9 +532,14 @@ function clausesWithEntityContext(content, entityTerms) {
     const clause = pieces[index]
     const trimmed = clause.trim()
     const explicit = matchesRecallEntity({ record: { content: clause } }, entityTerms)
-    const competingObject = !explicit && EXPLICIT_OBJECT_PATTERN.test(clause)
+    // A cause like “因为要避开早间归档” continues the same fact.
+    const competingObject = !explicit && (EXPLICIT_OBJECT_PATTERN.test(clause) || OTHER_RETRACTION.test(trimmed) ||
+      !EXPLANATION.test(trimmed) && (STORAGE_MENTION.test(clause) || startsOtherSchedule(clause)))
     const continuation = /[,，]/u.test(previousSeparator) && !competingObject
-    const hasEntity = explicit || (inherited && continuation)
+    const preceding = clauses.at(-1)
+    const retraction = preceding?.hasEntity && RETRACTION.exec(trimmed)
+    const withdrawsPrevious = retraction && (!/^(?:端口|监听)/u.test(retraction[1] ?? '') || /端口|监听/u.test(preceding.text))
+    const hasEntity = explicit || (inherited && continuation) || Boolean(withdrawsPrevious)
     if (trimmed !== '') clauses.push({ text: clause, hasEntity })
     const separator = pieces[index + 1] ?? ''
     if (/[.;；。!?？\n]/u.test(separator)) inherited = false
@@ -468,6 +553,23 @@ export function recallEvidenceClauses(content, entityTerms) {
   return Array.isArray(entityTerms) && entityTerms.length > 0
     ? clausesWithEntityContext(content, entityTerms).filter(clause => clause.hasEntity).map(clause => clause.text)
     : splitFactClauses(content)
+}
+
+// The count in a display caption, or a threshold for a different metric,
+// cannot establish a requested minimum or maximum. Keep the full quote.
+const SCORE_METRIC = /置信度|相似度|准确率|命中率|召回率|覆盖率|通过率|成功率|错误率|得分/u
+const SCORE_QUESTION = /有最[低高](?:要求|标准)|需要多[高低]|阈值$/u
+const SCORE_EVIDENCE = /^(?:的)?(?:阈值|门槛|标准|要求)?(?:应当|必须|须|要求|需要)?\s*(?:(最[低高]|至少|至多|不[得能]?[低高]于|不[得能]?超过|[大小]于(?:等于)?|达到|定为|是|为|[:：≥≤<>]=?)?\s*\d+(?:\.\d+)?\s*%?\s*(以上|以下)?|不设|无(?:需|限制|要求)|没有(?:设定)?(?:下限|上限|限制|要求))/u
+function statedBound(clause, query, metric) {
+  if (/[？?]|示例|如果|假设|未确认|已作废|废弃|不再|不是|建议|尚未|未定/u.test(clause)) return false
+  const at = clause.indexOf(metric)
+  if (at < 0) return false
+  const match = SCORE_EVIDENCE.exec(clause.slice(at + metric.length))
+  if (!match) return false
+  const [, prefix = '', suffix] = match
+  if (/最低|需要多高/u.test(query) && (suffix === '以下' || /最高|至多|高于|超过|小于|[≤<]/u.test(prefix))) return false
+  if (/最高|需要多低/u.test(query) && (suffix === '以上' || /最低|至少|低于|达到|大于|[≥>]/u.test(prefix))) return false
+  return true
 }
 
 /** Reject a child-query match that belongs to a different value attribute. */
@@ -484,7 +586,11 @@ export function matchesRecallAttribute(hit, query, detailName, entityTerms, quan
   const clauses = recallEvidenceClauses(hit?.record?.content, entityTerms)
   if (detailName) {
     const fact = detailKinds.find(kind => kind.name === detailName)?.fact
-    return clauses.some(clause => fact?.test(clause))
+    return clauses.some(clause => fact?.test(clause) &&
+      // A reason may cite a competing job's schedule. Preserve the reason
+      // without borrowing that job's clock for the requested one.
+      !(detailName === 'clock' && EXPLANATION.test(clause) && startsOtherSchedule(clause) &&
+        !matchesRecallEntity({ record: { content: clause } }, entityTerms)))
   }
   // A requested dimension or rate must have its own unit. Another property of
   // the same object, such as TV memory or the broadband bill, is not evidence.
@@ -512,10 +618,14 @@ export function matchesRecallAttribute(hit, query, detailName, entityTerms, quan
     const amount = new RegExp(String.raw`(?<![\p{L}\d.])(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*${unit}s?\b`, 'iu')
     return clauses.some(clause => amount.test(clause))
   }
+  const metric = SCORE_QUESTION.test(query) && SCORE_METRIC.exec(query)?.[0]
+  if (metric) return clauses.some(clause => statedBound(clause, query, metric))
   const queryFamilies = valueAttributeFamilies(query)
   if (queryFamilies.length === 0) return clauses.length > 0
   for (const clause of clauses) {
     const factFamilies = valueAttributeFamilies(clause)
+    if (queryFamilies.length === 1 && queryFamilies[0] === 'endpoint' &&
+        /端口/u.test(query) && clause.includes('监听') && statesPortValue(clause, query)) return true
     // An unqualified bound question (e.g. upload limit) can name a size,
     // count or duration bound; the unit belongs to the evidence, not the query.
     if (queryFamilies.length === 1 && queryFamilies[0] === 'bound' &&
@@ -594,8 +704,10 @@ function requestedDetail(part) {
   return detailKinds.find(detail => detail.ask.test(part))
 }
 
-function entityResidueForPart(part) {
+export function entityResidueForPart(part) {
   const text = String(part ?? '').normalize('NFKC')
+    .replace(POLITE_QUESTION, '')
+    .replace(OBJECT_POSSESSIVE, '$1')
   const category = text.replace(PREFERENCE_CATEGORY_PREFIX, '')
   // A preference question must match its category. Match the unit named in
   // the evidence, without treating conversational words as entity anchors.
@@ -608,6 +720,7 @@ function entityResidueForPart(part) {
     .replace(/\b(?:as of\s+)?\d+\s*(?:hours?|days?|weeks?|months?|years?)\s+ago\b/giu, ' ')
     .replace(/(?:现在|当前|当时|当初|以前|之前|曾经|过去|去年|上个月|上周|原来|旧版|此前|上一版)/gu, ' ')
     .replace(/(?:发布|部署|迁移|启动|运行|上线)[前后]/gu, ' ')
+    .replace(/(?:需要多[高低]|有最[低高](?:要求|标准)|是哪一个)/gu, ' ')
     // Separate grammatical particles before bigram tokenization: "日志各"
     // must not create an object anchor "志各", nor "列的" from "队列的".
     .replace(/(?:分别|各自|到底|究竟|目前|具体|每日|每天|用了|用的|在哪里|哪里|叫什么|改用|各|该负责人|该人员|该人|此人|这个人|前者|上述人员|何人|哪位|哪个人|什么人|是谁|的)/gu, ' ')
@@ -619,6 +732,7 @@ function entityResidueForPart(part) {
           /[a-z0-9_]/iu.test(original[offset + match.length] ?? ''))) return match
       return ' '
     })
+    .replace(PROJECT_OBJECT, (phrase, name) => genericProjectNames.has(name) ? phrase : name)
     .replace(/(?:项目|工程)/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -631,17 +745,35 @@ export function recallSubjectTerms(part) {
     !ENGLISH_SUBJECT_FILLER.has(term) && (!network || !NETWORK_SCOPE_FILLER.has(term))))]
 }
 
+// Retain both the phase and the operation. A modal and verb before an
+// object (“上线前需要执行…”) are not part of the object's name.
+const STAGED_ACTION = /^((?:发布|部署|迁移|启动|运行|上线)[前后])(?:是否)?(?:需要|必须|应该|要)(?:先)?(?:执行|运行|对)([\p{L}\p{N}_-]{2,24}?)(?:做什么|做哪些操作)?(?:吗|呢)?[?？]?$/u
+const STAGED_LABEL = /^((?:发布|部署|迁移|启动|运行|上线)[前后])([\p{L}\p{N}_-]{2,16}(?:迁移|备份|校验|清理|回滚|同步|检查|升级))$/u
+const NAMED_SCORE = new RegExp('^([\\p{L}\\p{N}_-]{2,16}?)(?:的)?(' + SCORE_METRIC.source + ')阈值$', 'u')
+const SCOPED_BOUND = /^([\p{L}\p{N}_-]{2,16})(?:里|中)([\p{Script=Han}]{2,5})有最[低高](?:要求|标准)(?:吗)?[?？]?$/u
+
 // Root queries usually contain retrieval vocabulary, not a fully named entity.
 // Only apply a strict root anchor when the user gave a proper-name token or an
 // explicit Chinese object name; all other terms remain ordinary search terms.
 export function recallAnchorTerms(part) {
+  const state = /设备|主机|服务/u.test(part) && STATUS_QUERY.exec(part.replace(POLITE_QUESTION, ''))
+  if (state && !EXPLICIT_OBJECT_PATTERN.test(state.input.slice(state[0].length))) {
+    return [state[1].replaceAll('、', '或') + '的' + state[2]]
+  }
+  const scoped = NAMED_SCORE.exec(part) ?? SCOPED_BOUND.exec(part)
+  if (scoped && SCORE_METRIC.exec(scoped[2])?.[0] === scoped[2] &&
+      !/项目|工程|请问|查一下|当前|现在|之前|以前|过去|原来|当时|如何|怎么|是否/u.test(scoped[1])) {
+    return [scoped[1].toLowerCase(), scoped[2]]
+  }
+  const action = STAGED_ACTION.exec(part) ?? STAGED_LABEL.exec(part)
+  if (action && !/哪|什么|几|如何|多久|多少|怎么|和|与/u.test(action[2])) return [action[1], action[2].toLowerCase()]
   const text = entityResidueForPart(part)
   const terms = new Set()
   const identifiers = /^[A-Za-z][A-Za-z0-9_.-]*$/u.test(text)
     ? /\b[A-Za-z][A-Za-z0-9_.-]{1,}\b/gu : /\b[A-Z][A-Za-z0-9_.-]{1,}\b/gu
   for (const match of text.matchAll(identifiers)) terms.add(match[0].toLowerCase().replace(/\.$/u, ''))
-  for (const match of text.matchAll(/[\p{Script=Han}]{1,6}(?:路由器|快照|设备|服务|任务|组件|系统|作业|主机|模块|数据库|缓存|日志|队列|容器|集群|接口|账号)/gu)) {
-    terms.add(match[0].toLowerCase())
+  for (const match of text.matchAll(OBJECT_ANCHORS)) {
+    if (!GENERIC_STORAGE.test(match[0])) terms.add(match[0])
   }
   return [...terms]
 }
@@ -845,13 +977,18 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
   const adviceContext = !followUp ? adviceSourceQuestion(controls.questionText) : null
   if (adviceContext) return [{ query: root, role: 'root', entityTerms: [], searchQuery: adviceContext.searchQuery, personalQuestion: adviceContext }]
   const plan = []
+  const detailsByQuery = new Map()
   const add = (value, role, entityTerms = [], detail) => {
     const normalized = String(value ?? '').replace(/\s+/gu, ' ').trim()
-    if (normalized !== '' && !plan.some((item) => item.query === normalized && (!detail || item.detail === detail.name))) {
-      plan.push({ query: normalized, role, entityTerms, ...(detail ? { detail: detail.name } : {}) })
-    }
+    if (!normalized) return
+    const seen = detailsByQuery.get(normalized)
+    if (seen && (!detail || seen.has(detail.name))) return
+    if (seen) seen.add(detail.name)
+    else detailsByQuery.set(normalized, new Set([detail?.name]))
+    plan.push({ query: normalized, role, entityTerms, ...(detail ? { detail: detail.name } : {}) })
   }
   let parts = compoundRecallParts(root)
+  if (!followUp && parts.length > 1 && !isHistoricalQuery(root)) parts = bindSettingParts(parts)
   const isCompound = parts.length > 0
   if (!parts.length && requestedDetail(root)) parts.push(root)
   add(root, 'root', isCompound ? [] : recallAnchorTerms(root))
@@ -872,7 +1009,8 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
     const bareSubject = /^[A-Za-z][A-Za-z0-9_.-]*$/u.test(subject) ||
       /^[\p{Script=Han}]{1,12}(?:项目|工程)(?:的)?\s*[A-Za-z][A-Za-z0-9_.-]*$/u.test(part.trim()) ||
       recallAnchorTerms(part).some(term => term === subject.toLowerCase())
-    return partFamilies[index].length === 0 && sharedAttribute !== null && bareSubject
+    return partFamilies[index].length === 0 && sharedAttribute !== null && bareSubject &&
+      !requestedDetail(part) && !settingField(part)
       ? `${part} ${sharedAttribute}` : part
   })
   const details = parts.map(requestedDetail)
@@ -886,7 +1024,7 @@ export function recallQueryPlan(query, previousQuery, followUp, { calendar = tru
     if (details[i]?.name === 'name') {
       subject = details[i].ask.exec(parts[i])?.groups.subject ?? ''
     } else if (details[i]) {
-      subject = parts[i].split(details[i].ask)[0]
+      subject = parts[i].split(details[i].ask)[0].replace(OBJECT_POSSESSIVE, '$1')
         .replace(/^(?:我们|这个|本|当前)?项目的?/u, '')
         .replace(/(?:每天|每日|现在|当时|当初|这次|具体|安排在|定在|的)/gu, ' ')
         .trim()
@@ -1216,7 +1354,10 @@ export function compileMemoryContext(ranked, options = {}) {
     const compact = text => text.replace(/\s+/gu, ' ').slice(0, 80)
     const questions = [...new Set([...bundle.conflicts].map(({ query }) => compact(query)))].join(' · ')
     const statements = [...bundle.conflicts].map(({ query, alternatives }) => {
-      const citations = alternatives.map(({ id, value }) => `${value}（${compact(costs.get(id)?.item.record.noteFile ?? '')}）`)
+      const citations = alternatives.map(({ id, value }) => {
+        const file = costs.get(id)?.item.record.noteFile
+        return file ? value + '（' + compact(file) + '）' : value
+      })
       return `「${compact(query)}」的现行值无法确认，各来源分别记录 ${citations.join('、')}`
     })
     const warning = `- [现行来源不一致] 核对结果：${statements.join('；')}。`
@@ -1236,9 +1377,19 @@ export function compileMemoryContext(ranked, options = {}) {
 
   // Reserve an evidence bundle for each answerable slot before optional context.
   // A relation only buys coverage when its supporting fact fits in the same block.
-  const uncovered = new Set(slots.map((slot, index) => slot.length && !slot.some(id => ids.includes(id)) ? index : null)
-    .filter(index => index !== null))
-  while (uncovered.size > 0) {
+  // Invert once instead of scanning every question for every possible answer.
+  // A repeated id in one slot or in both halves of a relation counts only once.
+  const byEvidence = new Map()
+  const uncovered = new Set()
+  for (const [index, slot] of slots.entries()) {
+    if (!slot.length || ids.length && slot.some(id => ids.includes(id))) continue
+    uncovered.add(index)
+    for (const id of slot) {
+      if (!byEvidence.has(id)) byEvidence.set(id, new Set())
+      byEvidence.get(id).add(index)
+    }
+  }
+  while (uncovered.size > 0 && ids.length < maxItems) {
     let best = null
     for (const row of costs.values()) {
       const { record, relationFromId } = row.item
@@ -1246,16 +1397,23 @@ export function compileMemoryContext(ranked, options = {}) {
       const support = costs.get(relationFromId)
       if (relationFromId && !ids.includes(relationFromId) &&
           (!support || (support.item.relationFromId && !ids.includes(support.item.relationFromId)))) continue
-      const bundle = support && !ids.includes(relationFromId) ? [support, row] : [row]
-      const bundleIds = bundle.map(entry => entry.item.record.id)
-      const covered = [...uncovered].filter(index => slots[index].some(id => bundleIds.includes(id)))
-      const cost = bundle.reduce((total, entry) => total + entry.tokens, 0)
-      if (covered.length === 0 || ids.length + bundle.length > maxItems || tokens + cost > maxTokens) continue
-      if (best === null || cost / covered.length < best.cost / best.covered.length) best = { bundle, covered, cost }
+      const pair = support && !ids.includes(relationFromId)
+      const cost = row.tokens + (pair ? support.tokens : 0)
+      if (ids.length + (pair ? 2 : 1) > maxItems || tokens + cost > maxTokens) continue
+      const covered = byEvidence.get(record.id)
+      const extra = pair ? byEvidence.get(relationFromId) : null
+      let count = 0
+      if (covered) for (const index of covered) if (uncovered.has(index)) count++
+      if (extra) for (const index of extra) if (uncovered.has(index) && !covered?.has(index)) count++
+      if (count && (best === null || cost / count < best.cost / best.count)) {
+        best = { bundle: pair ? [support, row] : [row], count, cost }
+      }
     }
     if (best === null) break
-    for (const row of best.bundle) append(row)
-    for (const slot of best.covered) uncovered.delete(slot)
+    for (const row of best.bundle) {
+      append(row)
+      for (const slot of byEvidence.get(row.item.record.id) ?? []) uncovered.delete(slot)
+    }
   }
 
   const useProfile = profileLines.slice(0, profileLimit)

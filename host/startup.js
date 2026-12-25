@@ -9,7 +9,7 @@ import { crc32 } from 'node:zlib'
 import { packCacheParts, unpackCache } from './cache-binary.js'
 import { capturePrefixes, planCacheAppends, replayCacheAppends } from './cache-replay.js'
 import { newestRows } from './lexical-rebuild.js'
-import { CACHE_FILE, hotRecord, packRecords, unpackRecords } from './cache-records.js'
+import { CACHE_FILE, hotRecord, packRecords, packRecordChunks, unpackRecords } from './cache-records.js'
 import { advanceProfileView, prepareProfileView, profileViewResult } from './profile.js'
 import { MemoryIndex } from './search.js'
 import { fileStamp, MemoryStore, PURGED_IDS_FILE } from './store.js'
@@ -44,6 +44,10 @@ function graphView(records, metrics) {
 function encodeCache(store, index, graph, profile, stamp) {
   const scopes = store.snapshot(), prefixes = capturePrefixes(store.root, stamp, scopes)
   const packed = packRecords(scopes, index.cacheSnapshot(), graph)
+  return encodeParts(packed, prefixes, profile, stamp)
+}
+
+function encodeParts(packed, prefixes, profile, stamp) {
   const packedProfile = profile.bytes ? profile : { bytes: serialize(profile), nextFutureAt: profile.nextFutureAt }
   const parts = packCacheParts({ ...packed, profile: packedProfile })
   const checksum = parts.reduce((value, part) => crc32(part, value), 0)
@@ -116,7 +120,7 @@ function writeCache(file, parts) {
 }
 
 /** Open fully searchable data; cache failures always fall back to the authority. */
-export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevoke = null, onRecovery = () => {} }) {
+export function openMemoryRuntime({ root, backgroundStartup = false, clock = () => Date.now(), onRecallRevoke = null, onRecovery = () => {} }) {
   const started = performance.now()
   const store = new MemoryStore({ root, clock, onRecallRevoke }).open()
   const index = new MemoryIndex({ accelerateRebuild: true, beforeSearch: ensureIndexSize })
@@ -128,7 +132,7 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
 
   function indexRevision(record) {
     if (record?.status === 'deleted') index.remove(record.id)
-    else if (record) index.upsert(record)
+    else if (record) index.revise(record)
   }
 
   const loadCache = () => {
@@ -253,6 +257,56 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
     })
   }
 
+  // The cold host already owns the current records and a packed Rust
+  // index. Avoid a second full read and rebuild in a separate V8 heap.
+  async function firstCheckpoint() {
+    const base = stamp, start = performance.now()
+    const current = () => !disposed && base === stamp && !graphDirty && !profileDirty && !timer
+    let published = false
+    metrics.backgroundBuilds++
+    try {
+      const scopes = store.snapshot()
+      const parts = packRecordChunks(scopes, index.cacheSnapshot(), graph)
+      let result = parts.next()
+      while (!result.done) {
+        await yieldToHost()
+        if (!current()) return
+        result = parts.next()
+      }
+      await yieldToHost()
+      if (!current() || fileStamp(cacheFile) !== null) return
+      const prefixes = capturePrefixes(root, base, scopes)
+      if (!prefixes) {
+        if (current() && !same(base, authorityStamp(store))) scheduleCache()
+        return
+      }
+      await yieldToHost()
+      if (!current()) return
+      const encoded = encodeParts(result.value, prefixes, profile, base)
+      await yieldToHost()
+      if (!current()) return
+      const saved = publishCache(store, encoded, base, null)
+      if (!saved) return
+      checkpoint = saved
+      metrics.backgroundWrites++
+      metrics.cacheWriteMs = performance.now() - start
+      published = true
+    } catch {
+      // The JSONL is still authoritative. Normal writes will retry caching.
+    } finally {
+      if (!published) metrics.backgroundDiscards++
+    }
+  }
+
+  const largeCache = () => index.size >= 8192 ||
+    store.stats().some(scope => scope.records >= 8192 || scope.bytes >= 8 * 1024 * 1024)
+
+  // A cold desktop can yield while encoding its first checkpoint. Keep the
+  // worker threshold for later refreshes and the synchronous one-shot API.
+  const deferFirst = () => backgroundStartup && !hadCache && !checkpoint &&
+    metrics.backgroundBuilds === 0 && (index.size >= 1024 || largeCache()) &&
+    index.rebuildBackend === 'rust-wasm'
+
   const scheduleCache = () => {
     if (timer !== null) clearTimeout(timer)
     timer = setTimeout(() => {
@@ -263,7 +317,11 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
         if (timer !== null) { clearTimeout(timer); timer = null }
         if (checkpoint?.cacheStamp && checkpoint.cacheStamp === fileStamp(cacheFile) &&
             planCacheAppends(checkpoint, stamp, store.snapshot())) return
-        if (index.size >= 8192 || store.stats().some(scope => scope.records >= 8192 || scope.bytes >= 8 * 1024 * 1024)) {
+        if (!graphDirty && !profileDirty && deferFirst()) {
+          void firstCheckpoint()
+          return
+        }
+        if (largeCache()) {
           refreshLargeCache()
           return
         }
@@ -367,7 +425,11 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
 
   } else {
     rebuild()
-    if (saveCache() && hadCache) onRecovery('cache-rebuilt')
+    // The live index is already complete. The first disk checkpoint is
+    // optional and can run after the host starts accepting turns.
+    // Keep repair notifications and synchronous one-shot clients unchanged.
+    if (backgroundStartup && !hadCache && (deferFirst() || largeCache()) && !store.stats().some(s => s.corrupt)) scheduleCache()
+    else if (saveCache() && hadCache) onRecovery('cache-rebuilt')
   }
   armProfile()
 
@@ -461,15 +523,11 @@ export function openMemoryRuntime({ root, clock = () => Date.now(), onRecallRevo
     onRecallRevoke,
     onChange(event) {
       if (event.type === 'refresh') {
-        const previous = new Map((event.previousRecords ?? []).map(record => [record.id, record]))
-        const current = new Map((event.records ?? []).map(record => [record.id, record]))
-        for (const [id, record] of previous) {
-          const next = current.get(id)
-          if (!next) index.remove(id)
-          else if (next.revision !== record.revision || next.content !== record.content || next.contentHash !== record.contentHash ||
-            next.status !== record.status || next.topic !== record.topic || JSON.stringify(next.tags) !== JSON.stringify(record.tags)) index.upsert(next)
+        const current = event.state.records
+        for (const old of event.previousRecords) {
+          if (old.status !== 'deleted' && !current.has(old.id)) index.remove(old.id)
         }
-        for (const [id, record] of current) if (!previous.has(id)) index.upsert(record)
+        for (const row of event.records) indexRevision(row)
         expectedSize = index.size
         profileDirty = true
         graphDirty = true
