@@ -120,9 +120,19 @@ impl Engine {
         let at = now();
         let lock = self.root.join(".memory3/maintenance.lock");
         ensure!(!lock.is_symlink(), "maintenance path");
-        let file = fs::File::options().create(true).append(true).open(lock)?;
-        if file.try_lock().is_err() {
-            return Ok(Decision::Ready(json!({"state":"waiting"})));
+        // Windows cannot lock an append-only handle. Never truncate an active lock file.
+        let file = fs::File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Ok(Decision::Ready(json!({"state":"waiting"})));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         let prev: Option<i64> = self
             .db

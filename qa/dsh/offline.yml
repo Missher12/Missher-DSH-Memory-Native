@@ -1,0 +1,32 @@
+
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: llm-pi-ai
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: agent-default-model
+  config:
+    provider: memory-fixture
+    model: fixed
+- id: dsh-memory
+  config:
+    extraction:
+      provider: memory-fixture
+      model: fixed
+    capture:
+      enabled: true
+      autoRetry: true
+      minTurnChars: 200
+    inject:
+      maxTokens: 1000
+      enabled: true
+    maintenance:
+      enabled: false
+- insert:
+    - id: memory-qa-adapter
+      name: '@memory-qa/fixed-adapter'
+- id: hmr
+  disabled: true

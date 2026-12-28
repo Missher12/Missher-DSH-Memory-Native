@@ -85,6 +85,8 @@ checksums in the lockfiles. Identical notices are reproduced once.
 | jiff | 0.2.46 | Unlicense OR MIT | 6, 7, 8 |
 | jiff-core | 0.1.8 | Unlicense OR MIT | 6, 7, 8 |
 | jiff-static | 0.2.46 | Unlicense OR MIT | 6, 7, 8 |
+| jiff-tzdb | 0.1.10 | Unlicense OR MIT | 6, 7, 8 |
+| jiff-tzdb-platform | 0.1.3 | Unlicense OR MIT | 6, 7, 8 |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | 4, 18 |
 | libc | 0.2.192 | MIT OR Apache-2.0 | 11, 42 |
 | libloading | 0.8.9 | ISC | 43 |
@@ -657,7 +659,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### 6
 
-aho-corasick-1.1.5/COPYING, jiff-0.2.46/COPYING, jiff-core-0.1.8/COPYING, jiff-static-0.2.46/COPYING, memchr-2.8.4/COPYING
+aho-corasick-1.1.5/COPYING, jiff-0.2.46/COPYING, jiff-core-0.1.8/COPYING, jiff-static-0.2.46/COPYING, jiff-tzdb-0.1.10/COPYING, jiff-tzdb-platform-0.1.3/COPYING, memchr-2.8.4/COPYING
 
 ~~~~text
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -667,7 +669,7 @@ You may use this code under the terms of either license.
 
 ### 7
 
-aho-corasick-1.1.5/LICENSE-MIT, jiff-0.2.46/LICENSE-MIT, jiff-core-0.1.8/LICENSE-MIT, jiff-static-0.2.46/LICENSE-MIT, memchr-2.8.4/LICENSE-MIT
+aho-corasick-1.1.5/LICENSE-MIT, jiff-0.2.46/LICENSE-MIT, jiff-core-0.1.8/LICENSE-MIT, jiff-static-0.2.46/LICENSE-MIT, jiff-tzdb-0.1.10/LICENSE-MIT, jiff-tzdb-platform-0.1.3/LICENSE-MIT, memchr-2.8.4/LICENSE-MIT
 
 ~~~~text
 The MIT License (MIT)
@@ -695,7 +697,7 @@ THE SOFTWARE.
 
 ### 8
 
-aho-corasick-1.1.5/UNLICENSE, jiff-0.2.46/UNLICENSE, jiff-core-0.1.8/UNLICENSE, jiff-static-0.2.46/UNLICENSE, memchr-2.8.4/UNLICENSE
+aho-corasick-1.1.5/UNLICENSE, jiff-0.2.46/UNLICENSE, jiff-core-0.1.8/UNLICENSE, jiff-static-0.2.46/UNLICENSE, jiff-tzdb-0.1.10/UNLICENSE, jiff-tzdb-platform-0.1.3/UNLICENSE, memchr-2.8.4/UNLICENSE
 
 ~~~~text
 This is free and unencumbered software released into the public domain.

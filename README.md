@@ -1,12 +1,19 @@
-# Memory 3.0.0
+# Memory 3.0
 
 在 DeepSeek Harness 中保留项目决定、偏好和来源，换个会话后仍可查阅。记忆存放在本机。Rust 引擎处理存储、索引、历史检索、提炼队列和回退导出。JavaScript 负责连接 DSH、调用宿主提供的模型和显示设置页。
 
 ## 安装与升级
 
-本次发布面向 **Intel Mac**，支持 DSH **0.4.0-rc.1** 和 **0.3.0-rc.4**。在 [v3.0.0 发布页](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.0) 下载 `dsh-memory-3.0.0-darwin-x64.tgz`。安装包自带引擎，不需要安装 Rust。
+按操作系统选择 [GitHub Releases](https://github.com/Missher12/Missher-DSH-Memory-Native/releases) 中的安装包。两种平台面向 DSH **0.4.0-rc.1** 和 **0.3.0-rc.4**，都自带本地引擎。
 
-1. 等当前任务结束，备份记忆目录、设置和会话。可先用 `shasum -a 256 dsh-memory-3.0.0-darwin-x64.tgz` 核对发布页列出的摘要。
+| 平台 | 安装包 | 核对 SHA-256 |
+|---|---|---|
+| Windows x64 | `dsh-memory-3.0.1-win32-x64.tgz` | `Get-FileHash .\dsh-memory-3.0.1-win32-x64.tgz -Algorithm SHA256` |
+| Intel Mac | [dsh-memory-3.0.0-darwin-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/dsh-memory-3.0.0-darwin-x64.tgz) | `shasum -a 256 dsh-memory-3.0.0-darwin-x64.tgz` |
+
+Windows 补丁为本地时区查询提供 IANA 数据，并修复维护备份的文件锁。Intel Mac 仍使用已发布的 3.0.0 安装包，无需切换。
+
+1. 等当前任务结束，备份记忆目录、设置和会话。下载后与同版 `SHA256SUMS` 核对。
 2. 在 DSH 插件管理器中选择本地安装包。已有 2.x 时，使用原来的配置和数据目录，避免同时启用两份插件。
 3. 打开「设置 → 记忆」，检查总数、生效数、提炼任务和本地语义检索状态。首次启动需要导入历史数据，语义索引会在后台准备。
 4. 在记忆列表里搜索一条熟悉的记录并查看来源。需要验证跨会话召回时，在同一项目的另一个会话提问，并检查召回明细。
@@ -25,18 +32,20 @@
 
 ## 从源码构建
 
-使用原生 x86_64 Node.js 22.19 或更高版本、Python 3.9 或更高版本、支持 2024 edition 的稳定版 Rust 及 Xcode 命令行工具。发布验证使用 Node.js 24.22.3 和 Rust 1.100.1。请在项目根目录执行，首次构建允许 Cargo 获取锁文件中列出的依赖。
+使用 x64 Node.js 24.22.3、Python 3.9 或更高版本和稳定版 Rust。Windows 需 MSVC C++ 构建工具及 Windows SDK，macOS 需 Xcode 命令行工具。Windows 请用 python 代替 python3。请在项目根目录执行，首次构建允许 Cargo 获取锁文件中列出的依赖。
 
 ```sh
 python3 scripts/build-native.py
 node scripts/test-release.mjs
 ```
 
-输出位于 `dist/darwin-x64/plugin` 和 `dist/darwin-x64/release`。如需再次构建，用 `--output` 指定新的目录。依赖已缓存时可加 `--offline`。默认使用 gzip。正式包用 Python `zopfli==0.2.3.post1` 和 `--compact`，两种压缩方式使用相同的 tar 内容。工具链、签名和压缩方式会影响安装包摘要。
+输出位于 `dist/<平台>/plugin` 和 `dist/<平台>/release`。平台为 `win32-x64` 或 `darwin-x64`。如需再次构建，用 `--output` 指定新的目录。依赖已缓存时可加 `--offline`。默认使用 gzip。Intel Mac 3.0.0 包用 Python `zopfli==0.2.3.post1` 和 `--compact`，两种压缩方式使用相同的 tar 内容。工具链、签名和压缩方式会影响安装包摘要。
 
 前端由 `client-src` 和面板接口表生成。源码中随附运行所需的词法索引 WASM。可在安装 Rust 的 `wasm32-unknown-unknown` 目标后，运行 `python3 scripts/build-lexical-wasm.py` 重新构建并核对它。Rust 原生依赖和第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ### 测试
+
+Rust 测试会拒绝经过符号链接的临时目录。在 macOS 下可先执行 `export TMPDIR="$(cd "$TMPDIR" && pwd -P)"`。Windows 双宿主测试使用同一份正式压缩包，入口见 [Windows 工作流](.github/workflows/windows-compatibility.yml) 和 [离线会话测试](qa/dsh/host.mjs)。测试以临时配置启动真实 DSH Web 宿主，独立检查来源、备份、索引、跨会话注入、项目隔离与删除后的持久状态。模型由本地测试适配器提供。
 
 ```sh
 (cd native && cargo test --workspace --locked)

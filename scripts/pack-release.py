@@ -80,7 +80,7 @@ def main():
             'use fresh staging and output paths')
     platform, arch = target.split('-')
     meta = json.loads(read(ROOT, 'package.json'))
-    require(meta['name'] == '@missher/dsh-memory' and meta['version'] == '3.0.0', 'package identity')
+    require(meta['name'] == '@missher/dsh-memory' and meta['version'] == '3.0.1', 'package identity')
     meta.update(os=[platform], cpu=[arch])
     meta.pop('scripts', None)
     contents = {f: read(ROOT, f) for f in RUNTIME}

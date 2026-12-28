@@ -10,7 +10,9 @@ on:
       - native/**
       - bridge/**
       - client-src/**
-      - scripts/build-client.mjs
+      - scripts/**
+      - qa/dsh/**
+      - cordis.patch.yml
       - .github/workflows/windows-compatibility.yml
   workflow_dispatch:
 
@@ -20,7 +22,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 24
     strategy:
       fail-fast: false
       matrix:
@@ -45,3 +47,46 @@ jobs:
       - name: Test the semantic worker
         working-directory: native
         run: cargo test --manifest-path semantic/Cargo.toml --locked
+
+
+  package:
+    name: Windows x64 / DSH offline integration
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Build one Windows archive
+        run: |
+          rustc -vV
+          python scripts/build-native.py
+      - name: Install both pinned DSH hosts without lifecycle scripts
+        run: |
+          foreach ($version in @('0.3.0-rc.4', '0.4.0-rc.1')) {
+            $sdk = Join-Path $env:RUNNER_TEMP "dsh-$version"
+            New-Item -ItemType Directory -Path $sdk -ErrorAction Stop | Out-Null
+            npm install --prefix "$sdk" --ignore-scripts --no-fund --no-audit --save-exact "@deepseek-ai/dsh@$version"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: DSH 0.3.0-rc.4 / extraction, restart, recall, isolation, forgetting
+        run: node qa/dsh/host.mjs "$env:RUNNER_TEMP/dsh-0.3.0-rc.4" 0.3.0-rc.4 dist/win32-x64/release
+      - name: DSH 0.4.0-rc.1 / same archive with automatic failure recovery
+        if: ${{ !cancelled() && hashFiles('dist/win32-x64/release/*.tgz') != '' }}
+        run: node qa/dsh/host.mjs "$env:RUNNER_TEMP/dsh-0.4.0-rc.1" 0.4.0-rc.1 dist/win32-x64/release --retry
+      - name: Retain tested archive and file hashes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-win32-x64
+          path: |
+            dist/win32-x64/release/dsh-memory-*-win32-x64.tgz
+            dist/win32-x64/release/package.json
+          if-no-files-found: error
+          retention-days: 7

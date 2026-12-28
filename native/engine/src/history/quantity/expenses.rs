@@ -297,6 +297,23 @@ pub(crate) fn request(i: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn year_to_date_respects_the_request_zone_at_new_year() {
+        let query = "How much have we spent on book purchases this year?";
+        let at = chrono::DateTime::parse_from_rfc3339("2025-12-31T16:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        for (zone, last, first) in [
+            ("UTC", 2025, 2025),
+            ("Asia/Shanghai", 2025, 2026),
+            ("America/Los_Angeles", 2025, 2025),
+            ("Pacific/Kiritimati", 2026, 2026),
+        ] {
+            assert_eq!(plan(query, at - 1, zone).unwrap()["year"], last);
+            assert_eq!(plan(query, at, zone).unwrap()["year"], first);
+        }
+        assert!(plan(query, at, "unknown/nonzone").is_none());
+    }
+    #[test]
     fn duplicate_receipts_conflicts_and_refunds_never_inflate_subtotals() {
         let plan = plan(
             "How much have we spent on book purchases this year?",

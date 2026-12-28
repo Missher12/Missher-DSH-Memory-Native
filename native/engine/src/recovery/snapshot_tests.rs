@@ -105,6 +105,22 @@ fn interrupted_verification_never_publishes_and_does_not_touch_other_directories
 }
 
 #[test]
+fn maintenance_waits_for_an_owner_and_resumes_after_release() -> Result<()> {
+    let (_home, mut engine) = open()?;
+    let lock = engine.root.join(".memory3/maintenance.lock");
+    fs::write(&lock, b"preserve")?;
+    for _ in 0..4 {
+        let owner = plan(&mut engine)?;
+        let next = engine.maintenance_plan(&json!({"phase":"heavy","idleMs":7200000}))?;
+        assert!(matches!(next, maintenance::Decision::Ready(v) if v["state"] == "waiting"));
+        drop(owner);
+        assert_eq!(fs::read(&lock)?, b"preserve");
+    }
+    assert_eq!(entries(&engine)?, 0);
+    Ok(())
+}
+
+#[test]
 fn maintenance_cannot_publish_stale_snapshots_or_archive_outside_their_revision_set() -> Result<()>
 {
     let (_home, mut e) = open()?;

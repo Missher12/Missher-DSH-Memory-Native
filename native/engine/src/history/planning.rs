@@ -377,11 +377,17 @@ mod tests {
     }
     #[test]
     fn optional_wait_never_shortens_an_explicit_history_request() {
+        let dir = tempfile::Builder::new().prefix("项目 memory ").tempdir().unwrap();
+        let cwd = dir.path();
         for n in 4..9 {
             for state in ["loading", "ready"] {
                 for suffix in ["", "同时回忆上次的约定。"] {
                     let q = format!("DSH-{}\n我们已决定，归档保留一年。{suffix}", "a".repeat(n));
-                    let p=route(&json!({"session":{"id":"x","cwd":"/"},"messages":[{"role":"user","content":q}],"modelState":state})).unwrap();
+                    let p = route(&json!({
+                        "session": {"id":"x", "cwd":cwd},
+                        "messages": [{"role":"user", "content":q}],
+                        "modelState":state
+                    })).unwrap();
                     assert_eq!(p["short"], suffix.is_empty() && state != "ready");
                     if n < 8 {
                         assert_eq!(p["query"], q)
