@@ -1,7 +1,16 @@
 node_modules/
 /client.js
-dist/
+/dist/
+/bin/
+/.lab/
+/evidence/
+**/target/
 .DS_Store
 *.log
 *.tgz
+*.sqlite*
+__pycache__/
+*.pyc
+.env
+.env.*
 docs/tasks/

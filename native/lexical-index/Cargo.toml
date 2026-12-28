@@ -7,7 +7,3 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
-[profile.release]
-lto = true
-panic = "abort"
-strip = true

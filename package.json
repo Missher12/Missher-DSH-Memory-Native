@@ -1,6 +1,6 @@
 {
   "name": "@missher/dsh-memory",
-  "version": "2.0.8",
+  "version": "3.0.0",
   "private": true,
   "description": "Local-first long-term memory for DeepSeek Harness: automatic capture, context injection and a native management panel.",
   "type": "module",
@@ -23,16 +23,15 @@
   "files": [
     "index.js",
     "client.js",
-    "host",
-    "local-server.js",
+    "host/panel-methods.js",
+    "bridge",
+    "bin",
+    "locale",
     "web",
+    "local-server.js",
     "cordis.patch.yml",
-    "locale/*.json",
     "icon.svg",
-    "README.md",
-    "LOCAL-SHARING.md",
-    "THIRD_PARTY_NOTICES.md",
-    "vendor"
+    "THIRD_PARTY_NOTICES.md"
   ],
   "dsh": {
     "bundle": {
@@ -49,7 +48,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "^0.2.1-rc.4 || ^0.3.0-rc.1"
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.1-rc.4 || ^0.3.0-rc.1 || 0.4.0-rc.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-typert-protocol": {
@@ -60,13 +59,8 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "test": "node --test tests/*.test.js",
-    "bench": "node scripts/bench-recall.mjs",
-    "eval": "node scripts/eval-recall.mjs",
-    "lexical:build": "python3 scripts/build-lexical-wasm.py",
-    "pack": "python3 scripts/pack-plugin.py",
-    "prepare": "node scripts/build-client.mjs",
-    "client:build": "node scripts/build-client.mjs",
+    "build": "python3 scripts/build-native.py",
+    "test": "node scripts/test-release.mjs",
     "client:check": "node scripts/build-client.mjs --check"
   }
 }

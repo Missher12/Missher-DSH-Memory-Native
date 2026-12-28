@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.wasm binary
+# Preserve verbatim license text from locked crate archives.
+THIRD_PARTY_NOTICES.md text eol=lf whitespace=-blank-at-eol
+# Keep exact manifest bytes used to build the published Rust artifacts.
+native/Cargo.toml text eol=lf whitespace=-blank-at-eof
+native/lexical-index/Cargo.toml text eol=lf whitespace=-blank-at-eof

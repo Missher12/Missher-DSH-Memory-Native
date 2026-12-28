@@ -3,6 +3,7 @@
 
 mod column;
 mod query;
+mod vector;
 use column::Column;
 
 use std::cell::RefCell;

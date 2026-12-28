@@ -1,136 +1,71 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { clearLocalSharingState, readLocalSharingState, startLocalSharing, standaloneNodeExecutable,
-  statusLocalSharing, stopLocalSharing, writeLocalSharingReady } from './host/local-sharing-process.js'
-import { createLocalSharingService } from './host/local-sharing.js'
-import { handleClaudeHook, handleCodexHook } from './host/local-sharing-hooks.js'
-import { createLocalSharingHttpServer } from './host/local-sharing-http.js'
-import { serveLocalMcp } from './host/local-sharing-mcp.js'
-import { projectIdentity } from './host/paths.js'
-
-const ENTRY = fileURLToPath(import.meta.url)
-
-function argumentsOf(argv) {
-  const [command, ...rest] = argv
-  const options = {}
-  for (let index = 0; index < rest.length; index += 1) {
-    const value = rest[index]
-    if (!value.startsWith('--')) throw new Error(`unexpected argument: ${value}`)
-    const key = value.slice(2)
-    const next = rest[index + 1]
-    if (next === undefined || next.startsWith('--')) throw new Error(`missing value for --${key}`)
-    options[key] = next
-    index += 1
+// Stdio transport only. Operations, visibility, provenance and scope are Rust-owned.
+import {Engine} from './bridge/process.js'
+import {createInterface} from 'node:readline'
+import {resolve,dirname,basename,join} from 'node:path'
+import {lstatSync,readFileSync,realpathSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+const [cmd,...flags]=process.argv.slice(2)
+const options=new Map()
+for(let n=0;n<flags.length;n+=2){
+ if(!flags[n].startsWith('--')||!flags[n+1])throw Error('invalid CLI options')
+ options.set(flags[n].slice(2),flags[n+1])
+}
+const root=options.get('root')??process.env.DSH_MEMORY_ROOT
+if(!root)throw Error('--root required')
+const project=resolve(options.get('project')??process.cwd())
+// Derive the DSH identity only from this explicit root or --profile-dir.
+// A marker alone must never let one profile impersonate another.
+function profileFor(dir){
+ const file=join(dir,'data-owner.json')
+ const info=lstatSync(file,{throwIfNoEntry:false})
+ if(!info)return
+ if(!info.isFile()||info.size>4096)throw Error('invalid owner marker')
+ const owner=JSON.parse(readFileSync(file,'utf8'))
+ if(owner.kind!=='profile')return
+ const parent=dirname(dir)
+ const profileDir=options.has('profile-dir')?resolve(options.get('profile-dir')):
+   basename(dir)==='dsh-memory'?(basename(dirname(parent))==='profiles'?parent:join(parent,'profiles/desktop')):undefined
+ if(!profileDir)throw Error('custom DSH root requires --profile-dir')
+ const canonical=realpathSync.native(profileDir)
+ if(createHash('sha256').update(canonical).digest('hex')!==owner.identity||
+    options.has('profile')&&options.get('profile')!==owner.identity)throw Error('DSH profile mismatch')
+ return {name:basename(canonical),dir:canonical,home:dirname(dirname(canonical))}
+}
+if(cmd==='export-v2'&&(!options.has('dest')||
+ !lstatSync(join(resolve(root),'.memory3/memory.sqlite'),{throwIfNoEntry:false})?.isFile()))
+ throw Error('export-v2 requires an existing Memory 3 root and --dest')
+const e=new Engine({dataDir:resolve(root)},profileFor(resolve(root)))
+const output=value=>{if(value!=null)process.stdout.write(JSON.stringify(value)+'\n')}
+const send=payload=>e.request('local',{command:cmd,project,entry:import.meta.filename,node:process.execPath,payload})
+try{
+ if(cmd==='export-v2'){
+  output(await e.request('rollback',{dest:resolve(options.get('dest'))},undefined,24*60*60*1000))
+ }else if(cmd==='mcp'){
+  for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
+   let payload
+   try{payload=JSON.parse(line);output(await send(payload))}
+   catch{output({jsonrpc:'2.0',id:payload?.id??null,error:{code:payload?-32602:-32700,message:'invalid request'}})}
   }
-  return { command, options }
-}
-
-function memoryRoot(options) {
-  const root = options.root ?? process.env.DSH_MEMORY_ROOT
-  if (typeof root !== 'string' || root.trim() === '') throw new Error('provide --root or set DSH_MEMORY_ROOT')
-  return resolve(root)
-}
-
-function profileIdentity(root, supplied) {
-  if (supplied) return supplied
-  const owner = JSON.parse(readFileSync(resolve(root, 'data-owner.json'), 'utf8'))
-  if (owner?.version !== 1 || typeof owner.identity !== 'string') throw new Error('the selected DSH memory root has no valid data-owner marker')
-  return owner.identity
-}
-
-async function hook(command, root) {
-  const chunks = []
-  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk))
-  const input = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  const projectKey = typeof input?.cwd === 'string' ? projectIdentity(input.cwd).key : null
-  const service = createLocalSharingService({ root, projectKey })
-  try {
-    const output = command === 'claude-hook'
-      ? await handleClaudeHook({ service, root, input })
-      : await handleCodexHook({ service, root, input })
-    process.stdout.write(`${JSON.stringify(output)}\n`)
-  } finally { service.close() }
-}
-
-async function serve(root, identity, instanceId) {
-  const state = readLocalSharingState(root)
-  if (!state || state.instanceId !== instanceId || state.profileIdentity !== identity) {
-    throw new Error('local sharing service state does not match this process')
+ }else if(['codex-hook','claude-hook'].includes(cmd)){
+  let bytes=0;const data=[]
+  for await(const chunk of process.stdin){
+   bytes+=chunk.length
+   if(bytes>1024*1024)throw Error('hook input too large')
+   data.push(chunk)
   }
-  let server
-  server = createLocalSharingHttpServer({ root, profileIdentity: identity, token: state.token, instanceId,
-    onStop: () => { void server.close() },
-    onListening: address => writeLocalSharingReady(root, instanceId, address.port),
-    onClose: () => clearLocalSharingState(root, instanceId),
+  const payload=JSON.parse(Buffer.concat(data))
+  output(await e.request('local',{command:cmd,payload,project:options.has('project')?project:payload.cwd}))
+ }else if(cmd==='print-config')output(await send({}))
+ else if(['start','status','stop','serve'].includes(cmd)){
+  const action=cmd==='serve'?'start':cmd
+  output(await e.request('panel',{method:'localSharing',input:{action}}))
+  if(action==='start')await new Promise(done=>{
+   const finish=()=>{clearInterval(check);done()}
+   const check=setInterval(async()=>{
+    try{if(!(await e.request('panel',{method:'localSharing',input:{action:'status'}})).running)finish()}catch{finish()}
+   },1000)
+   for(const event of ['SIGTERM','SIGINT'])process.once(event,finish)
   })
-  try { await server.listen() }
-  catch (error) { await server.close(); throw error }
-}
-
-function printClientConfig(root, projectPath) {
-  const node = standaloneNodeExecutable()
-  const args = [ENTRY, 'mcp', '--root', root, '--project', projectPath]
-  const quote = value => JSON.stringify(value)
-  const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`
-  const quoteHookArgument = process.platform === 'win32'
-    ? value => `"${String(value).replaceAll('"', '""')}"`
-    : shellQuote
-  const hookCommand = command => [node, ENTRY, command, '--root', root].map(quoteHookArgument).join(' ')
-  const hookEntry = command => ({ type: 'command', command: hookCommand(command), timeout: 20 })
-  const output = {
-    claudeMcpJson: { mcpServers: { dsh_memory: { type: 'stdio', command: node, args } } },
-    codexConfigToml: `[mcp_servers.dsh_memory]\ncommand = ${quote(node)}\nargs = [${args.map(quote).join(', ')}]\n`+
-      'startup_timeout_sec = 20\n',
-    claudeHooksJson: { hooks: {
-      UserPromptSubmit: [{ hooks: [hookEntry('claude-hook')] }],
-      Stop: [{ hooks: [hookEntry('claude-hook')] }],
-    } },
-    codexHooksJson: { hooks: {
-      UserPromptSubmit: [{ hooks: [hookEntry('codex-hook')] }],
-      Stop: [{ hooks: [hookEntry('codex-hook')] }],
-    } },
-  }
-  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`)
-}
-
-async function main() {
-  const { command, options } = argumentsOf(process.argv.slice(2))
-  const root = memoryRoot(options)
-  if (command === 'start') {
-    const result = await startLocalSharing({ root, profileIdentity: profileIdentity(root, options.profile) })
-    process.stdout.write(`${JSON.stringify(result)}\n`)
-  } else if (command === 'stop') {
-    process.stdout.write(`${JSON.stringify(await stopLocalSharing(root))}\n`)
-  } else if (command === 'status') {
-    process.stdout.write(`${JSON.stringify(await statusLocalSharing(root))}\n`)
-  } else if (command === 'print-config') {
-    const projectPath = resolve(options.project ?? process.cwd())
-    printClientConfig(root, projectPath)
-  } else if (command === 'serve') {
-    if (!options.profile || !options.instance) throw new Error('serve requires --profile and --instance')
-    await serve(root, options.profile, options.instance)
-  } else if (command === 'mcp') {
-    const projectPath = resolve(options.project ?? process.cwd())
-    const service = createLocalSharingService({ root, projectKey: projectIdentity(projectPath).key })
-    try { await serveLocalMcp({ service, client: options.client ?? 'local' }) }
-    finally { service.close() }
-  } else if (command === 'claude-hook' || command === 'codex-hook') {
-    await hook(command, root)
-  } else {
-    throw new Error('usage: local-server.js {start|stop|status|print-config|mcp|claude-hook|codex-hook}')
-  }
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === ENTRY) {
-  main().catch(error => {
-    const event = process.argv[2]
-    if (event === 'claude-hook' || event === 'codex-hook') {
-      process.stdout.write(`${JSON.stringify({ systemMessage: `DSH Memory hook unavailable: ${error.message}` })}\n`)
-    } else {
-      process.stderr.write(`${error.message}\n`)
-      process.exitCode = 1
-    }
-  })
-}
+ }else throw Error('unknown command')
+}finally{await e.close()}

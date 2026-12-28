@@ -7,10 +7,10 @@ on:
       - host/**
       - index.js
       - package.json
-      - tests/**
-      - scripts/check-platform-storage.mjs
-      - scripts/check-local-embedding.mjs
-      - vendor/yaml/**
+      - native/**
+      - bridge/**
+      - client-src/**
+      - scripts/build-client.mjs
       - .github/workflows/windows-compatibility.yml
   workflow_dispatch:
 
@@ -34,15 +34,14 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
-      - name: Compare native storage behavior with 1.5.0
-        run: node scripts/check-platform-storage.mjs --baseline ae1fc4e2c50487cb456576544361abcc1e40f679
-      - name: Capture, recall, forgetting and persistence
-        run: node --test --test-timeout=30000 tests/persistence.test.js tests/atomic-replacement.test.js tests/settings.test.js tests/storage-boundary.test.js tests/capture.test.js tests/capture-internal-evidence.test.js tests/source-passages.test.js tests/recall.test.js tests/semantic-index.test.js tests/health.test.js tests/embedding.test.js tests/obsidian-auto.test.js tests/obsidian-reading.test.js
-      - name: Large recovery and recall fixtures
-        run: node --test --test-concurrency=2 --test-timeout=180000 tests/backup-recovery.test.js tests/recall-completeness.test.js tests/evidence-integration.test.js
-      - name: Concurrent writes, atomic batches and cross-client project paths
-        # Node applies the timeout to the entire file, including the long-session fixtures.
-        run: node --test --test-timeout=90000 tests/store.test.js tests/recall-report-store.test.js tests/recall-report-lifecycle.test.js tests/local-sharing.test.js
-      - name: Real WASM model under a Unicode and space-containing path
-        if: ${{ !cancelled() }}
-        run: node scripts/check-local-embedding.mjs
+      - name: Assemble the settings client and check the host bridge
+        run: |
+          node scripts/build-client.mjs
+          node scripts/build-client.mjs --check
+          node --check index.js
+      - name: Test storage, migration, recall and the lexical index
+        working-directory: native
+        run: cargo test --workspace --locked
+      - name: Test the semantic worker
+        working-directory: native
+        run: cargo test --manifest-path semantic/Cargo.toml --locked
