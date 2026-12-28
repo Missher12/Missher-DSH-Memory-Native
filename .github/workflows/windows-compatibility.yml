@@ -7,6 +7,7 @@ on:
       - host/**
       - index.js
       - package.json
+      - packaging/README.md
       - native/**
       - bridge/**
       - client-src/**

@@ -46,6 +46,7 @@ function check(){
   assert.equal(digest(join(root,name)),readFileSync(join(root,'bin',bin+'.sha256'),'utf8').trim())
  }
  assert.equal(report.files['client.js'],digest(join(src,'client.js')))
+ assert.equal(report.files['README.md'],digest(join(src,'packaging','README.md')))
 }
 check()
 const home=mkdtempSync(join(realpathSync(tmpdir()),'DSH 临时测试 '+randomUUID().slice(0,8)+'-'))

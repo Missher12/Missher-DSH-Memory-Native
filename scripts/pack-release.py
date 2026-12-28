@@ -80,10 +80,12 @@ def main():
             'use fresh staging and output paths')
     platform, arch = target.split('-')
     meta = json.loads(read(ROOT, 'package.json'))
-    require(meta['name'] == '@missher/dsh-memory' and meta['version'] == '3.0.1', 'package identity')
+    require(meta['name'] == '@missher/dsh-memory' and meta['version'] == '3.0.2', 'package identity')
     meta.update(os=[platform], cpu=[arch])
     meta.pop('scripts', None)
     contents = {f: read(ROOT, f) for f in RUNTIME}
+    # DSH reads the root README. Ship only the bilingual user guide.
+    contents['README.md'] = read(ROOT, 'packaging/README.md')
     require(contents['bridge/v2/lexical-rebuild.wasm'][:8] == b'\0asm\x01\0\0\0', 'bad wasm')
     contents['package.json'] = (json.dumps(meta, indent=2, ensure_ascii=False) + '\n').encode()
     ext = '.exe' if platform == 'win32' else ''

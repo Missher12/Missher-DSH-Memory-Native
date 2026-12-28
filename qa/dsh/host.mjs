@@ -116,6 +116,15 @@ async function launch(){
   const panel=(m,input={})=>call('dshMemory/'+m,{input})
   const bundle=(await call('pluginManager/listBundles')).find(b=>b.name===name)
   assert(bundle?.enabled&&bundle.version===pkg.version)
+  for(const language of ['zh-CN','en']){
+    const doc=await call('pluginManager/readBundleDetail',{name,language,options:{npmFileSources:[]}})
+    assert.equal(doc.status,'found',language)
+    assert.equal(doc.origin,'readme')
+    assert.equal(doc.path,'README.md')
+    assert.equal(doc.markdown.trim(),read(join(moduleDir,'README.md')).trim())
+    assert.match(doc.markdown,language==='zh-CN'?/设置 → 记忆/:/Settings → Memory/)
+  }
+  result.bundleDetail=['zh-CN','en']
   const plugins=await call('pluginManager/listPlugins')
   for(const n of [name,'@memory-qa/fixed-adapter'])assert.equal(plugins.find(p=>p.moduleName===n)?.fiberPhase,'active',n)
   const stats=await panel('stats')

@@ -8,10 +8,10 @@
 
 | 平台 | 安装包 | 核对 SHA-256 |
 |---|---|---|
-| Windows x64 | `dsh-memory-3.0.1-win32-x64.tgz` | `Get-FileHash .\dsh-memory-3.0.1-win32-x64.tgz -Algorithm SHA256` |
-| Intel Mac | [dsh-memory-3.0.0-darwin-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/dsh-memory-3.0.0-darwin-x64.tgz) | `shasum -a 256 dsh-memory-3.0.0-darwin-x64.tgz` |
+| Windows x64 | [dsh-memory-3.0.2-win32-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/dsh-memory-3.0.2-win32-x64.tgz) | `Get-FileHash .\dsh-memory-3.0.2-win32-x64.tgz -Algorithm SHA256` |
+| Intel Mac | [dsh-memory-3.0.2-darwin-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/dsh-memory-3.0.2-darwin-x64.tgz) | `shasum -a 256 dsh-memory-3.0.2-darwin-x64.tgz` |
 
-Windows 补丁为本地时区查询提供 IANA 数据，并修复维护备份的文件锁。Intel Mac 仍使用已发布的 3.0.0 安装包，无需切换。
+3.0.2 在安装包内附上中英文使用说明，DSH 插件管理器可离线显示详情。Windows 延续 3.0.1 的时区查询和自动备份文件锁修复。
 
 1. 等当前任务结束，备份记忆目录、设置和会话。下载后与同版 `SHA256SUMS` 核对。
 2. 在 DSH 插件管理器中选择本地安装包。已有 2.x 时，使用原来的配置和数据目录，避免同时启用两份插件。
