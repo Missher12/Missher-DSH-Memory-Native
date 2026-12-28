@@ -2,6 +2,22 @@
 
 <h1>DSH Memory · 本地长期记忆</h1>
 
+</div>
+
+## Memory 3.0.0 · Intel Mac
+
+支持 **DSH 0.4.0-rc.1** 和 **0.3.0-rc.4**。记忆、历史修订和来源保存在本机。安装包自带 Rust 引擎。
+
+[下载 3.0.0 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/dsh-memory-3.0.0-darwin-x64.tgz) · [校验与发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.0) · [升级、数据与回退指南](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v3.0.0/README.md) · [3.0.0 源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.0)
+
+请在任务空闲时备份记忆、设置和会话，再用 DSH 插件管理器安装。首次升级会导入历史记录并建立索引。降级前请先导出并核对新增记录。自动提炼可能产生模型费用。
+
+## 历史版本与原有文档
+
+以下内容保留旧版界面、性能测试和数据格式说明。新版安装步骤请看上方的 3.0.0 指南。
+
+<div align="center">
+
 <p>2.0.8 实测 · 在 Intel Mac 上，5 万条合成记忆建好索引后，242 次检索从 1,658.26 毫秒缩短到 366.56 毫秒。相较本地优化版 2.0.7，耗时减少 77.9%。</p>
 
 <p><strong>已支持 DSH（0.3.0-rc.4）</strong> · <a href="https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.8/dsh-memory-2.0.8.tgz">下载 Memory 2.0.8 安装包</a></p>
@@ -23,7 +39,7 @@
 ---
 
 <!-- current-source -->
-当前正式版 **2.0.8** · [分支 `codex/memory-evidence-navigation`](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation)。[同版正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.8)。
+历史原生版 **2.0.8** · [2.0.8 源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v2.0.8)。[同版正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.8)。
 <!-- /current-source -->
 
 ## 功能一览
@@ -81,7 +97,7 @@
 
 在设置中指定 vault 与同步文件夹，只同步该目录下的知识笔记。知识笔记支持双向同步；冲突保留双方版本，旧版本保留历史，已遗忘内容不会因为旧笔记再次出现。自动同步只在 DSH 运行时执行。
 
-阅读入口位于 `<vault>/<同步文件夹>/阅读/首页.md`，按决策、知识、偏好、经验及项目、主题组织，保留原句和来源。“我的补充”会保留；阅读层可重新生成，不反向作为新记忆导入。可先看[虚构示例库](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/codex/memory-evidence-navigation/docs/demo/obsidian-vault/README.md)，再决定是否连接自己的 vault。
+阅读入口位于 `<vault>/<同步文件夹>/阅读/首页.md`，按决策、知识、偏好、经验及项目、主题组织，保留原句和来源。“我的补充”会保留；阅读层可重新生成，不反向作为新记忆导入。可先看[虚构示例库](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v2.0.8/docs/demo/obsidian-vault/README.md)，再决定是否连接自己的 vault。
 
 <!-- existing-screenshots -->
 ### 界面示例
@@ -134,7 +150,7 @@ Memory 侧重事实、偏好、决定、来源和知识；MSE 侧重长期纠正
 <details>
 <summary>知识笔记能和 Obsidian 配合吗？</summary>
 
-可在支持的设置中指定 vault 和同步文件夹，按当前开发版说明启用同步。仅处理指定的 DSH 目录，冲突需要检查，不把整个个人 vault 当作无差别同步目标。
+可在支持的设置中指定 vault 和同步文件夹，按历史版本说明启用同步。仅处理指定的 DSH 目录，冲突需要检查，不把整个个人 vault 当作无差别同步目标。
 
 </details>
 
@@ -144,11 +160,11 @@ Memory 侧重事实、偏好、决定、来源和知识；MSE 侧重长期纠正
 
 ## 升级与数据
 
-当前原生正式版为 2.0.8，维护源码位于 codex/memory-evidence-navigation；main 保留 1.0.0 历史源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
+2.0.8 的存储说明适用于旧版。main 保留 1.0.0 历史源码及首页说明。JSONL 是权威记录，派生索引可重建；升级不能通过删除记忆库来替代迁移。
 <!-- /readme-expansion -->
 
 ## 详细文档
 
-[当前开发版说明](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/codex/memory-evidence-navigation/README.md) · [设计说明](../docs/design.md) · [验证记录](../docs/verification.md) · [相关方案调研](../docs/memory-landscape.md)
+[历史版本说明](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v2.0.8/README.md) · [设计说明](../docs/design.md) · [验证记录](../docs/verification.md) · [相关方案调研](../docs/memory-landscape.md)
 
 原有功能细节、配置、截图与验证记录保留在上述文档中，历史结论按其注明的版本理解。

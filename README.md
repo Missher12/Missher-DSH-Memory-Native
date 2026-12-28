@@ -1,5 +1,17 @@
 # DSH Memory
 
+## Memory 3.0.0 · Intel Mac
+
+支持 **DSH 0.4.0-rc.1** 和 **0.3.0-rc.4**。记忆、历史修订和来源保存在本机。安装包自带 Rust 引擎。
+
+[下载 3.0.0 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/dsh-memory-3.0.0-darwin-x64.tgz) · [校验与发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.0) · [升级、数据与回退指南](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v3.0.0/README.md) · [3.0.0 源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.0)
+
+请在任务空闲时备份记忆、设置和会话，再用 DSH 插件管理器安装。首次升级会导入历史记录并建立索引。降级前请先导出并核对新增记录。自动提炼可能产生模型费用。
+
+## 历史版本与原有文档
+
+以下内容保留旧版界面、性能测试和数据格式说明。新版安装步骤请看上方的 3.0.0 指南。
+
 **2.0.8 实测** · 在 Intel Mac 上，5 万条合成记忆建好索引后，242 次检索从 1,658.26 毫秒缩短到 366.56 毫秒。相较本地优化版 2.0.7，耗时减少 77.9%。
 
 **已支持 DSH（0.3.0-rc.4）** · [下载 Memory 2.0.8 安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v2.0.8/dsh-memory-2.0.8.tgz)
@@ -8,9 +20,9 @@ DSH 0.3.0-rc.4 是[官方预发布版](https://github.com/deepseek-ai/deepseek-h
 
 ![Memory Native · 长期记忆（品牌插画）](docs/images/cover-v2.png)
 
-最新原生正式版 **2.0.8** · [源码分支](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/codex/memory-evidence-navigation) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.8)
+历史原生版 **2.0.8** · [历史源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v2.0.8) · [正式安装包](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v2.0.8)
 
-本 `main` 分支保留 1.0.0 源码与下方历史说明；下载最新源码请使用上方开发分支。
+本 `main` 分支保留 1.0.0 源码与下方历史说明。
 本地优先的 DeepSeek Harness 长期记忆插件。自动捕获、按需注入、可视化管理——不依赖外部数据库或云服务。
 
 [仓库](https://github.com/Missher12/Missher-DSH-Memory-Native) · [Releases 下载](https://github.com/Missher12/Missher-DSH-Memory-Native/releases) · [设计文档](docs/design.md) · [验证记录](docs/verification.md)
