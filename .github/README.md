@@ -4,16 +4,16 @@
 
 </div>
 
-## Memory 3.0 · Windows x64 和 Intel Mac
+## Memory 3.0.2 · Windows x64 和 Intel Mac
 
 支持 **DSH 0.4.0-rc.1** 和 **0.3.0-rc.4**。记忆、历史修订和来源保存在本机。安装包自带 Rust 引擎。
 
 | 平台 | 安装包 | 版本说明 |
 |---|---|---|
-| Windows x64 | [dsh-memory-3.0.1-win32-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.1/dsh-memory-3.0.1-win32-x64.tgz) | [发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.1) · [SHA-256](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.1/SHA256SUMS) · [源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.1) |
-| Intel Mac | [dsh-memory-3.0.0-darwin-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/dsh-memory-3.0.0-darwin-x64.tgz) | [发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.0) · [SHA-256](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.0/SHA256SUMS) · [源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.0) |
+| Windows x64 | [dsh-memory-3.0.2-win32-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/dsh-memory-3.0.2-win32-x64.tgz) | [发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.2) · [SHA-256](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/SHA256SUMS) · [源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.2) |
+| Intel Mac | [dsh-memory-3.0.2-darwin-x64.tgz](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/dsh-memory-3.0.2-darwin-x64.tgz) | [发布说明](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/tag/v3.0.2) · [SHA-256](https://github.com/Missher12/Missher-DSH-Memory-Native/releases/download/v3.0.2/SHA256SUMS) · [源码](https://github.com/Missher12/Missher-DSH-Memory-Native/tree/v3.0.2) |
 
-Windows 3.0.1 修复时区查询和自动备份。如果 Windows 提示缺少 `VCRUNTIME140.dll`，请从[微软官方下载页](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170)安装或修复 Visual C++ v14 x64 运行库。Intel Mac 继续使用 3.0.0，无需更换安装包。[升级、数据与回退指南](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v3.0.1/README.md)
+3.0.2 内置中英文使用说明，插件详情可以离线查看。Windows 保留时区查询和自动备份文件锁修复。如果 Windows 提示缺少 `VCRUNTIME140.dll`，请从[微软官方下载页](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170)安装或修复 Visual C++ v14 x64 运行库。[升级、数据与回退指南](https://github.com/Missher12/Missher-DSH-Memory-Native/blob/v3.0.2/README.md)
 
 请在任务空闲时备份记忆、设置和会话，再用 DSH 插件管理器安装。首次升级会导入历史记录并建立索引。降级前请先导出并核对新增记录。自动提炼可能产生模型费用。
 
