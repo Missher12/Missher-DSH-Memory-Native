@@ -22,6 +22,10 @@ const mkdir = d => mkdirSync(d,{recursive:true})
 const sha = data => createHash('sha256').update(data).digest('hex')
 const meta = json(resolve(release,'package.json'))
 const pkg = json(resolve(root,'../../package.json'))
+// Host compatibility releases can reuse a signed engine from an earlier build.
+const engineManifest = read(resolve(root,'../../native/engine/Cargo.toml'))
+const engineVersion = engineManifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
+assert.ok(engineVersion, 'missing memory-engine package version')
 const target = process.platform + '-' + process.arch
 assert.equal(meta.target, target)
 assert.equal(json(join(sdk,'dsh/package.json')).version,version)
@@ -128,7 +132,8 @@ async function launch(){
   const plugins=await call('pluginManager/listPlugins')
   for(const n of [name,'@memory-qa/fixed-adapter'])assert.equal(plugins.find(p=>p.moduleName===n)?.fiberPhase,'active',n)
   const stats=await panel('stats')
-  assert.equal(stats.health.version,pkg.version)
+  assert.equal(stats.health.version,engineVersion)
+  result.engineVersion=stats.health.version
   assert.equal(stats.health.status,'ok',JSON.stringify(stats.health.issues?.map(x=>x.code)))
   assert(stats.captureEnabled&&stats.injectEnabled&&stats.captureAutoRetry)
   return {call,panel}
